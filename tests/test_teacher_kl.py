@@ -76,3 +76,18 @@ def test_teacher_extra_option():
     assert train_m2.parse(["--run", "x"]).teacher_extra == ""
     j = '[{"ckpt": "a.pt", "s_min": 1500, "s_max": 1795}]'
     assert train_m2.parse(["--run", "x", "--teacher", "t.pt", "--teacher-extra", j]).teacher_extra == j
+
+
+def test_teacher_weight_scales_the_kl_per_state():
+    # weight 0 on half the masked states: those are not targeted; weight 1 on the rest: pulled as before
+    pi, obs, lt, batch = _setup(2)
+    mask = np.ones(len(obs), bool)
+    w = np.ones(len(obs), np.float32)
+    w[len(obs) // 2:] = 0.0
+    on, off = w > 0, w == 0
+    before_on, before_off = _kl(pi, obs, lt, on), _kl(pi, obs, lt, off)
+    opt = torch.optim.Adam(pi.parameters(), lr=3e-3)
+    ppo_update(pi, opt, batch, epochs=8, minibatch=64, clip=0.2, vf_coef=0.0, ent_coef=0.0, max_grad_norm=1.0,
+               teacher_logp=lt, teacher_mask=mask, teacher_coef=1.0, teacher_weight=w)
+    assert _kl(pi, obs, lt, on) < 0.5 * before_on
+    assert before_on - _kl(pi, obs, lt, on) > before_off - _kl(pi, obs, lt, off)

@@ -413,7 +413,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--teacher-extra", default="",
                    help='JSON list [{"ckpt": PATH, "s_min": S, "s_max": S}, ...]: more --teacher policies, each on its own '
                         "route s window with the same coefficient (needs --teacher); inside a window the extra teacher's "
-                        "log-probabilities replace the main one's (later entries win). Empty = unchanged")
+                        "log-probabilities replace the main one's (later entries win). An entry's optional \"weight\" "
+                        "multiplies the KL coefficient on its window (default 1). Empty = unchanged")
     p.add_argument("--teacher-s-max", type=float, default=None,
                    help="route arc length up to which the teacher term applies (default: no upper bound, unchanged)")
     p.add_argument("--anchor-mastered", action="store_true",
@@ -1260,10 +1261,13 @@ def main(argv=None) -> int:
             emodel.eval()
             if e.get("camera", "tas") not in ("tas", "own"):
                 raise SystemExit(f"--teacher-extra {e['ckpt']}: camera {e.get('camera')!r} is not tas / own")
+            ew = float(e.get("weight", 1.0))
+            if not ew >= 0:
+                raise SystemExit(f"--teacher-extra {e['ckpt']}: weight {e.get('weight')!r} is not >= 0")
             teacher["extra"].append({"model": emodel, "rms": eck["rms"], "lo": lo / length, "hi": hi / length,
-                                     "n_obs": e_obs, "camera": e.get("camera", "tas")})
-            log.msg(f"teacher-extra {e['ckpt']} (update {eck.get('counters', {}).get('update')}): same KL coef on "
-                    f"route s {lo:g}-{hi:g}")
+                                     "n_obs": e_obs, "camera": e.get("camera", "tas"), "weight": ew})
+            log.msg(f"teacher-extra {e['ckpt']} (update {eck.get('counters', {}).get('update')}): "
+                    + ("same KL coef" if ew == 1.0 else f"KL coef x {ew:g}") + f" on route s {lo:g}-{hi:g}")
 
     anchor, anchor_teachers, AN = None, {}, None
     if a.anchor_mastered:
@@ -1409,7 +1413,7 @@ def main(argv=None) -> int:
 
     def teacher_terms(raw):
         """Teacher log-probabilities on the batch (the teacher's own observation statistics), the route mask, the
-        coefficient of this update."""
+        coefficient of this update, per-state KL multipliers (None when every --teacher-extra weight is 1)."""
         raw_tas = cam_view(raw) if cam_view is not None else raw
         with torch.no_grad():
             r0 = raw_tas if a.teacher_camera == "tas" else raw
@@ -1419,8 +1423,12 @@ def main(argv=None) -> int:
         mask = raw[:, teacher["col"]] >= teacher["lo"]
         if teacher.get("hi") is not None:
             mask &= raw[:, teacher["col"]] <= teacher["hi"]
+        w = None
         for e in teacher.get("extra") or ():
             m = (raw[:, teacher["col"]] >= e["lo"]) & (raw[:, teacher["col"]] <= e["hi"])
+            if e.get("weight", 1.0) != 1.0 or w is not None:
+                w = np.ones(len(raw), np.float32) if w is None else w
+                w[m] = e.get("weight", 1.0)
             if m.any():
                 with torch.no_grad():
                     re_ = raw_tas if e.get("camera", "tas") == "tas" else raw
@@ -1432,7 +1440,7 @@ def main(argv=None) -> int:
         if a.teacher_decay_updates and a.teacher_coef_floor is not None:
             f = min(1.0, (counters["update"] - teacher["u0"]) / a.teacher_decay_updates)
             coef = a.teacher_coef + (a.teacher_coef_floor - a.teacher_coef) * f
-        return lt, mask, coef
+        return lt, mask, coef, w
 
     def watch_entropy(obs_n, raw):
         """Entropy of the current (behaviour) policy on the batch states inside the watched route window."""
@@ -1615,7 +1623,7 @@ def main(argv=None) -> int:
                     sstats["sil_size"] = len(sil)
                 wstats = watch_entropy(batch["obs"], raw) if watch is not None else {}
                 model.train()
-                tl, tm, tc = teacher_terms(raw) if teacher is not None else (None, None, 0.0)
+                tl, tm, tc, tw = teacher_terms(raw) if teacher is not None else (None, None, 0.0, None)
                 akw = {}
                 if anchor is not None:
                     ta0 = time.perf_counter()
@@ -1626,7 +1634,7 @@ def main(argv=None) -> int:
                 tu_ppo = time.perf_counter()
                 ustats = nf_guard.update(u_next, chunks, {"values": np.concatenate(vals)}, model, opt, batch, a.epochs,
                                          a.minibatch, a.clip, a.vf_coef, a.ent_coef, a.max_grad_norm, a.device, gen,
-                                         a.target_kl, teacher_logp=tl, teacher_mask=tm, teacher_coef=tc,
+                                         a.target_kl, teacher_logp=tl, teacher_mask=tm, teacher_coef=tc, teacher_weight=tw,
                                          value_only=updates_this_process < a.value_warmup,
                                          **({"demo_obs": normalize(demo["raw"], rms.state_dict()), "demo_act": demo["act"],
                                              "demo_coef": demo_coef_now()} if demo is not None else {}), **akw, **skw)

@@ -232,7 +232,7 @@ def vtrace(chunk: dict, logp_cur, v_cur, v_last: float, gamma: float, lam: float
 
 def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int, clip: float, vf_coef: float,
                ent_coef: float, max_grad_norm: float, device="cpu", gen=None, target_kl: float | None = None,
-               teacher_logp=None, teacher_mask=None, teacher_coef: float = 0.0,
+               teacher_logp=None, teacher_mask=None, teacher_coef: float = 0.0, teacher_weight=None,
                anchor_logp=None, anchor_weight=None, anchor_coef: float = 0.0, value_only: bool = False,
                demo_obs=None, demo_act=None, demo_coef: float = 0.0, demo_batch: int = 256,
                sil_obs=None, sil_act=None, sil_ret=None, sil_coef: float = 0.0, sil_scale: float = 1.0,
@@ -240,6 +240,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
     """teacher_logp (n, n_act) log-probabilities of a frozen teacher policy on the batch states, teacher_mask (n,) bool:
     the loss gets + teacher_coef * KL(teacher || policy) averaged over the masked states of each minibatch (e.g. keep the
     back half of a level near a faster earlier policy while the front changes); stats teacher_kl / teacher_n.
+    teacher_weight (n,) float, optional: per-state multipliers of that KL inside the mean (None = all 1, unchanged).
 
     anchor_logp (n, n_act) teacher log-probabilities and anchor_weight (n,) row weights summing to 1 (the mastered-state
     anchor, ballrain.train.anchor.row_weights; 0 = not anchored): the loss gets + anchor_coef * sum_r w_r KL_r over the
@@ -264,6 +265,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
     if use_teacher:
         t_logp = torch.as_tensor(teacher_logp, dtype=torch.float32, device=device)
         t_mask = torch.as_tensor(teacher_mask, dtype=torch.bool, device=device)
+        t_w = None if teacher_weight is None else torch.as_tensor(teacher_weight, dtype=torch.float32, device=device)
         stats["teacher_kl"] = []
     use_anchor = anchor_logp is not None and anchor_weight is not None and anchor_coef > 0
     if use_anchor:
@@ -318,7 +320,8 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                 m = t_mask[idx]
                 if bool(m.any()):
                     lt = t_logp[idx][m]
-                    kl_t = (lt.exp() * (lt - logp_all[m])).sum(-1).mean()
+                    kl_r = (lt.exp() * (lt - logp_all[m])).sum(-1)
+                    kl_t = kl_r.mean() if t_w is None else (t_w[idx][m] * kl_r).mean()
                     loss = loss + teacher_coef * kl_t
                     stats["teacher_kl"].append(kl_t.item())
             if use_demo:
