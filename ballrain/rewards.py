@@ -59,6 +59,10 @@ class RewardConfig:
     # charged twice. pickup_death_life: a death also costs one LifeBonus (the game takes the life after the episode).
     pickup_weight: float = 0.0
     pickup_death_life: bool = True
+    # pending_followers_as_points: the small balls following the ball count as collected points from the moment they
+    # appear (20 each), so the pickup reward comes at the pickup, nothing changes when a collect pause turns them into
+    # points, and small balls lost before being collected cost their value then (EnvConfig.collect_invisible)
+    pending_followers_as_points: bool = False
     # potential-based shaping toward the score / life balls still present in the current sector (ballrain.pickups):
     # Phi = pickup_shaping * (1 - min(d, pickup_shaping_range) / pickup_shaping_range), d = distance to the nearest one
     # (Phi = 0 beyond the range, when none is left in the sector and at the end of the episode); F = gamma * Phi' - Phi.
@@ -148,22 +152,27 @@ class Reward:
         self.score = tracker.hs_partial()
         self.checkpoints = tracker.checkpoints
         self.followers = tracker.followers()
-        self.points = tracker.points
+        self.points = tracker.points + (SMALL_BALL_POINTS * self.followers if self.cfg.pending_followers_as_points else 0)
         self.lives = tracker.lives
 
     def _pickup_terms(self, tracker: GameTracker, died: bool, finished: bool) -> dict:
         c = self.cfg
         out = {}
         pts, lives = tracker.points, tracker.lives
+        pend = tracker.followers()
         if finished and tracker.points_at_finish is not None:  # the readout frame (small balls pending counted below)
             pts, lives = tracker.points_at_finish, tracker.lives_at_finish
+            if tracker.followers_at_finish is not None:
+                pend = tracker.followers_at_finish
+        if c.pending_followers_as_points:
+            pts = pts + SMALL_BALL_POINTS * pend
         if self.points is not None:
             dp = pts - self.points
             picked = SMALL_BALL_POINTS * -(-dp // SMALL_BALL_POINTS) if dp > 0 else 0
             dl = max(0, lives - self.lives) * tracker.life_bonus if self.lives is not None else 0
             if picked or dl:
                 out["pickup"] = c.pickup_weight * (picked + dl)
-        if finished:
+        if finished and not c.pending_followers_as_points:  # (with it, pending balls were paid when they appeared)
             pending = tracker.followers_at_finish
             if pending is None:
                 pending = tracker.followers()

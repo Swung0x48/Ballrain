@@ -307,6 +307,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "once per sector at the start record's own pauses (EnvConfig.collect_points, "
                         "ballrain.collect_points; the L1 TAS pauses once before each checkpoint). Not given: the resumed "
                         "checkpoint's choice, else each")
+    p.add_argument("--collect-invisible", action="store_true",
+                   help="the collect pause leaves no trace for the agent: the points input and the pickup reward count "
+                        "the small balls following as collected from the moment they appear (EnvConfig.collect_invisible, "
+                        "RewardConfig.pending_followers_as_points); on stays on across resumes")
     p.add_argument("--teacher-camera", choices=("tas", "own"), default="tas",
                    help="with --own-camera: the camera the --teacher reads (tas: the TAS camera at the row's route s, for "
                         "teachers trained on hand-overs after a TAS camera turn; own: the rows as they are)")
@@ -555,6 +559,8 @@ def make_env_config(a, out_root: Path, ck=None, init=None):
     from ballrain.features import FeatureConfig
     from ballrain.rewards import RewardConfig
     rc = RewardConfig(mode="sr", **json.loads(a.reward))
+    if getattr(a, "collect_invisible", False):
+        rc.pending_followers_as_points = True
     fl = lambda x: tuple(float(v) for v in x.split(",") if v.strip()) if x else ()  # noqa: E731
     from ballrain.path import asset_path, file_sha256, portable_path_dir, resolve_path_dir
     # repo-relative, so remote workers on another machine resolve it in their own checkout, plus the asset's sha256
@@ -626,6 +632,7 @@ def make_env_config(a, out_root: Path, ck=None, init=None):
                      curriculum=cu, features=fc, reward=rc, max_process_frames=200000, world_actions=a.world_actions,
                      own_camera=bool(getattr(a, "own_camera", False)),
                      collect_hold_arrows=bool(getattr(a, "collect_hold_arrows", False)),
+                     collect_invisible=bool(getattr(a, "collect_invisible", False)),
                      collect_points=collect_points_for(a, level=a.level, path_dir=path_dir),
                      auto_collect=a.auto_collect,
                      per_life=not a.no_respawn,
@@ -690,6 +697,7 @@ def main(argv=None) -> int:
         a.pressure = bool(a.pressure or saved.get("pressure"))  # and the contact-pressure block
         a.own_camera = bool(a.own_camera or saved.get("own_camera"))  # the camera inputs never go back to the TAS camera
         a.collect_hold_arrows = bool(a.collect_hold_arrows or saved.get("collect_hold_arrows"))
+        a.collect_invisible = bool(a.collect_invisible or saved.get("collect_invisible"))
         if a.collect_at is None:
             a.collect_at = saved.get("collect_at") or "each"  # an explicit --collect-at wins
         from ballrain.reach_features import is_mechanism_version

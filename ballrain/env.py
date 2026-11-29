@@ -71,6 +71,10 @@ class EnvConfig:
     # TAS hand-overs after a TAS camera turn (ballrain.own_camera); needs world_actions, the "world" feature frame, no
     # camera actions and a start_record (without one the lives start at spawn and keep that camera anyway)
     own_camera: bool = False
+    # collect_invisible: the collect pause leaves no trace in the observation: the "points" counter input counts the
+    # small balls following the ball as already collected (20 each), so it does not jump when a pause collects them
+    # (pair with RewardConfig.pending_followers_as_points, which does the same for the pickup reward)
+    collect_invisible: bool = False
     # an arrow key's force takes Cam_OrientRef at its latest Create: each press, and for held keys the end of each camera
     # turn (the game re-creates them); death and pause shut all forces down (docs/observations.md 5). True (conservative):
     # a key held since before a Cam_OrientRef change, a respawn or an unpause is released for the first frame of the step
@@ -899,6 +903,7 @@ class BallanceEnv(gym.Env):
             self.fx.branch.restore(self._start["branch_id"], self._start["phase"], self._start["branch_s"])
         obs, finfo = self.fx.compute(s.tracker)
         self._apply_own_camera(obs)
+        self._apply_collect_invisible(obs)
         if self.reward.cfg.lane_weight and self.fx.path is not None:
             self.reward.check_lane_window(self.fx.path.length)
         self.reward.begin(s.tracker, self._arc(finfo), pickup_dist=self._pickup_dist())
@@ -916,6 +921,13 @@ class BallanceEnv(gym.Env):
             return False
         arc = self.reward.s
         return arc is not None and any(int(p[0]) == sec and float(arc) >= float(p[1]) for p in pts)
+
+    def _apply_collect_invisible(self, obs) -> None:
+        if self.cfg.collect_invisible and self.session is not None:
+            sl = self.fx.slices().get("points")
+            if sl is not None:
+                from .state import SMALL_BALL_POINTS
+                obs[sl.start] += SMALL_BALL_POINTS * self.session.tracker.followers() / 1000.0  # features: points / 1000
 
     def _apply_own_camera(self, obs) -> None:
         if self._own_cam is not None:
@@ -1018,6 +1030,7 @@ class BallanceEnv(gym.Env):
             extra["pickups_new"] = self.pickups.update(s.tracker, self._ball_pos())
         obs, finfo = self.fx.compute(s.tracker)
         self._apply_own_camera(obs)
+        self._apply_collect_invisible(obs)
         p = finfo.get("path")
         r, terms = self.reward.step(s.tracker, self._arc(finfo), died, finished, terminated,
                                     rebase=bool(p and p.get("jump")), supported=finfo.get("supported", False),
