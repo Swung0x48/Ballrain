@@ -385,8 +385,11 @@ function renderHS(r) {
   $("sr-head").innerHTML = h;
   $("sr-head").querySelectorAll(".gt").forEach((el) => gameText(el, el.textContent, 30));
   const cats = bins.map((x) => `${x.lo}–${x.hi}`);
-  const vals = bins.flatMap((x) => (x.in_range ? [x.p10, x.p90, x.median] : [x.median])).filter((v) => v != null);
-  const lo = Math.min(b.threshold || 4700, ...vals) - 20, hi = Math.max(b.tas || 4740, ...vals) + 10;
+  // axis from the medians and the benchmarks only: a late hand-over bin's p10 is the extrapolation of one missed ball
+  // (x TAS total / remaining time, up to ~4x) and would squash every bar; whiskers past the axis are clipped (table has them)
+  const vals = bins.map((x) => x.median).filter((v) => v != null);
+  const ups = bins.flatMap((x) => (x.in_range ? [x.p90, x.median] : [x.median])).filter((v) => v != null);
+  const lo = Math.min(b.threshold || 4700, ...vals) - 20, hi = Math.max(b.tas || 4740, ...ups) + 10;
   if (window.echarts) {
     const ch = chart("c-sr");
     const benchLine = (v, name, color, pos) => ({ yAxis: v, name, lineStyle: { color, type: "dashed", width: 1.4 }, label: { formatter: `${name} ${v}`, color, position: pos, fontSize: 11, textBorderColor: "#000", textBorderWidth: 2 } });
