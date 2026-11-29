@@ -273,6 +273,7 @@ function renderHighlight() {
   });
   $("hl-at").textContent = (h.recorded_ts != null ? `录制于 ${lt(h.recorded_ts)}（${TZ}）` : h.recorded_at ? `录制于 ${h.recorded_at.slice(5)}（${h.tz}）` : "") + (pending ? " · 有新的回放，暂停后切换" : "");
   const parts = [`<b>${esc(h.run)}</b>${h.level ? " · " + levelName(h.level) : ""}`, h.k > 0 ? `TAS 第 ${num(h.k)} 帧接手` : "从头开始",
+    ...(Number.isFinite(h.hs) ? [`<b>HS ${h.hs}</b>`] : []),
     `<b>${(h.sr_ms / 1000).toFixed(3)} 秒</b>${h.tas_ms ? `（TAS ${(h.tas_ms / 1000).toFixed(3)}）` : ""}`];
   $("hl-cap").innerHTML = parts.join(" · ");
   $("hl-cap").title = `第 ${num(h.update)} 次更新 · 原始尝试 ${h.backend || "—"}${h.episode_ts != null ? " " + lt(h.episode_ts) : h.episode_at ? " " + h.episode_at.slice(5) : ""} · ${h.matched ? "原版游戏复现一致" : "原版游戏复现不一致"}

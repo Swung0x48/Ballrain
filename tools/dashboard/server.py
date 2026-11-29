@@ -190,7 +190,7 @@ def highlight_public() -> dict | None:
            "tz": s("tz", 10), "sr_ms": i("sr_ms"), "k": i("k"), "tas_ms": i("tas_ms"), "backend": s("backend", 32),
            "matched": j.get("matched") is True,
            "duration_s": j.get("duration_s") if isinstance(j.get("duration_s"), (int, float)) else None,
-           "v": i("v"), "level": i("level"),
+           "v": i("v"), "level": i("level"), "hs": i("hs"),
            "recorded_ts": D.ts_from_label(j.get("recorded_at"), j.get("tz")),
            "episode_ts": D.ts_from_label(j.get("episode_at"), j.get("tz")),
            # file names of this recording's set, as its json lists them (never a leftover file)
