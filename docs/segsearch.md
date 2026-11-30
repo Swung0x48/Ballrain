@@ -289,3 +289,16 @@ beam 搜索是随机抽样，不能说明“TAS 附近都试过”。扫描把 A
 - 示范行：`python -m ballrain.segsearch.ownrows`（按 elite 行的方法建，1 真 : 1 计数随机副本），`merge` 抽到约 6000 行。
 - 偶发问题：大量读档后出现过 2 次引擎访问违例（约 1 万次读档）；现在引擎出错就从状态重建，只丢掉那一次试跑。
 - Linux（x87s 引擎，没有进程快照）：`BeamConfig(restore="cold")` 每次试跑开一个新进程，前缀 = 这局的帧 + 节点按键。跨机门禁：`python -m ballrain.segsearch.owngate`。
+
+### s450–740 的交接测试和示范行无效（2026-11-30）
+
+远端 Windows 的代码包少带了 `benchmarks/placements`（只带了 `benchmarks/refpaths-hs`）。所以在那台机器上跑的 env 里，分数球 / 生命球的放置表是空的，`pickups` / `pickups_left` 两组特征（12 维）一直是 0。其余 337 维和 EPYC（带放置表）逐位相同；同一个状态的第一条观测只差这 12 维。因此：
+
+- s450–740 的 12 种子交接测试（Windows，mt47，22/49 通过）**无效**：策略是在看不到分数球的环境里接手的。
+- 示范行文件 `demo-own-s450-740.npz`（5984 行，用于 demo 6dfdac78 和 trial2 分叉试训）**无效**：5984 行的 pickups 特征全为 0（精英块的同类行 75% 以上不为 0）。已作废，不并入。
+- Windows 上的存档比较（mt50_163250、trial2_163250）无效：死亡率 52–58%，EPYC 上同样的状态和种子低得多。
+- EPYC 上的存档比较有效，但它量的是"用错误行训练"的结果：trial2_163400 在 59 局样本外上比 mt50_163500 慢 0.25 s（se 0.10），死亡 36% vs 33%；不能说明正确的行有没有用。
+- **搜索出来的线本身有效**：束搜索、终点检查和冷重放都在引擎层（分数球按引擎事件数），但**没有经过正确的交接验收**。结果原样保留：远端 `C:\ballrain-seg\repo\runtime\segsearch\own\beam-450-740`，本机副本 `runtime/segsearch/own/remote/beam-450-740`。
+- 教训：远端代码包要带全仓库里 env 读的数据目录（`benchmarks/placements`、`benchmarks/refpaths-hs`），交接测试前先和本机比较第一条观测。
+
+**2026-11-30 起段搜索停止**（用户决定，新线改为人类 1/4 速手打）。第二段 s1979–2300 停在 26/81 局，没有做交接测试，结果在 `runtime/segsearch/own/remote/beam-1979-2300`。

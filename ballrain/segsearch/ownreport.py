@@ -13,6 +13,7 @@ import numpy as np
 from .ownline import ref_line
 
 FPS = 264.0
+END_DY = 0.1  # end height vs the life's own end (s450-740: 18/22 within it passed the hand-back, 4/27 beyond it)
 
 
 def end_feats(pos, vel, rp) -> dict:
@@ -65,6 +66,8 @@ def report(out: Path, min_gain: float = 0.15 * FPS) -> dict:
                 why.append(f"score balls {f['extra']}/{s['own_extra']}")
             if f["followers"] != s["own_followers"]:
                 why.append(f"followers {f['followers']}/{s['own_followers']}")
+            if abs(f["pos"][1] - s["own_end"]["pos"][1]) > END_DY:
+                why.append(f"end height {f['pos'][1] - s['own_end']['pos'][1]:+.2f} vs own")
             if f["type"] != s["own_type"]:
                 why.append("ball type")
             if not f.get("cold_same"):

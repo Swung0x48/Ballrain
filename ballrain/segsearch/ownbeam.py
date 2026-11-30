@@ -53,7 +53,9 @@ class BeamConfig:
     mean_edits: float = 1.5
     slack: float = 20.0
     seed: int = 0
-    max_gain_check: int = 3  # branches at the last gate that get the end checks / cold replay
+    max_gain_check: int = 4  # branches at the last gate that get the end checks / cold replay
+    end_dy: float = 0.1  # finals whose end height is within this of the own line's end come first (s450-740: 18/22 of those
+                         # passed the hand-back, 4/27 of the rest)
     lookahead: int = 2  # gates driven past a crossing with the own keys (re-aligned by position at every gate) to score it
     miss_cost: float = 300.0  # score per lookahead gate not reached
     restore: str = "snapshot"  # snapshot: process snapshots (Windows, procsnap); cold: a new process per rollout, prefix = life + node keys
@@ -392,7 +394,8 @@ def beam_state(life: Life, cfg: BeamConfig, label: str, work: Path, log=print, e
                    crashes=crashes,
                    wall=time.perf_counter() - t0, finals=[])
         if len(hist) == len(gates) and hist[-1]["best"] is not None:
-            for c in sorted(nodes, key=lambda c: c.t)[:cfg.max_gain_check]:
+            y_own = float(own["pos"][own["i_b"]][1])
+            for c in sorted(nodes, key=lambda c: (abs(c.pos[1] - y_own) > cfg.end_dy, c.t))[:cfg.max_gain_check]:
                 restore(c)
                 p, v, ty = e.ball()
                 res["finals"].append(dict(t_b=c.t, gain=own["t_b"] - c.t, keys=c.keys.tolist(), extra=c.extra, picks=c.picks,
@@ -443,8 +446,13 @@ def run(rids, cfg: BeamConfig, labels, out: Path, log=print):
     out.mkdir(parents=True, exist_ok=True)
     ctx = mp.get_context("spawn")
     with ProcessPoolExecutor(len(labels), mp_context=ctx) as ex:
+        done0 = {q.stem for q in (out / "states").glob("*.json")} if (out / "states").is_dir() else set()
+        rids = [r for r in rids if r not in done0]
         lives = list(ex.map(load_life, rids, [cfg.sa] * len(rids)))
-    log(f"{len(lives)} lives loaded")
+    done_runs = {q.stem for q in (out / "states").glob("*.json")} if (out / "states").is_dir() else set()
+    if done_runs:  # resumable: states already written are kept
+        lives = [lf for lf in lives if lf.rid not in done_runs]
+    log(f"{len(lives)} lives loaded ({len(done_runs)} done before)")
     mgr = ctx.Manager()
     q = mgr.Queue()
     for lb in labels:

@@ -46,8 +46,9 @@ def life_events_before(life: Life) -> list:
 
 
 def handback(life: Life, keys, picks_after, ckpt: str, label: str, work: Path, seeds, s_until: float,
-             stall_s: float = 8.0, max_steps: int = 8000) -> list:
-    """keys: the line's keys from the state; picks_after: its pickup events [(frame after the state, pos, kind)]."""
+             stall_s: float = 8.0, max_steps: int = 8000, marks=(), counter: bool = True) -> list:
+    """keys: the line's keys from the state; picks_after: its pickup events [(frame after the state, pos, kind)].
+    marks: route positions whose first SR time is recorded too; counter False: the true counters (no randomisation)."""
     import sys
     import torch
     from .ownline import REPO
@@ -65,7 +66,10 @@ def handback(life: Life, keys, picks_after, ckpt: str, label: str, work: Path, s
     keys = np.asarray(keys, np.uint32)
     pf = work / "prefix.bin"
     tas.save_raw(pf, np.concatenate([life.frames[:life.fa], keys_to_frames(keys, life.delta)]))
-    got = pick_names(life_events_before(life) + [(life.fa + f, p, k) for f, p, k in picks_after])
+    if hasattr(life, "got"):  # a SpawnLife: the env's own pickup bookkeeping at its state (keys must be empty)
+        got = list(life.got)
+    else:
+        got = pick_names(life_events_before(life) + [(life.fa + f, p, k) for f, p, k in picks_after])
     ck = torch.load(ckpt, weights_only=False, map_location="cpu")
     a = ck["args"]
     m = ActorCritic(ck["n_obs"], ck["n_act"], tuple(int(x) for x in a["hidden"].split(",")), a["activation"],
@@ -89,19 +93,28 @@ def handback(life: Life, keys, picks_after, ckpt: str, label: str, work: Path, s
             obs, info = env.reset(options={"new_process": True})
             if env.session.frames_done != life.fa + len(keys):
                 raise RuntimeError(f"hand-over at {env.session.frames_done}, expected {life.fa + len(keys)}")
+            if hasattr(life, "pos") and not len(keys):  # restore check of a SpawnLife state
+                p_ = np.asarray(env.session.obs.ball["pos"], float)
+                if not np.array_equal(p_, np.asarray(life.pos, float)):
+                    raise RuntimeError(f"{life.rid}: restored at {p_.tolist()}, the life was at {life.pos}")
             gen = torch.Generator().manual_seed(int(seed))
             crng = np.random.default_rng(int(seed))
             crx = {}
-            if "lives" in SL:
+            if counter and "lives" in SL:
                 crx[SL["lives"]] = ("set", float(crng.choice(COUNTER_RAND["lives"])))
             for k_ in ("sr_s", "points"):
-                if k_ in SL:
+                if counter and k_ in SL:
                     crx[SL[k_]] = ("add", float(crng.uniform(*COUNTER_RAND[k_])))
             sr_at, res, mark, mt = None, "cap", -1e9, 0
             s_now = float(env.reward.s or 0.0)
             s0 = s_now
+            sr0 = float(env.session.tracker.sr_ms)
+            at = {}
             for t in range(max_steps):
                 s_now = float(env.reward.s or 0.0)
+                for mk in marks:
+                    if mk not in at and s_now >= mk:
+                        at[mk] = float(info["sr_ms"]) if "sr_ms" in info else float(env.session.tracker.sr_ms)
                 if s_now >= s_until:
                     sr_at, res = info["sr_ms"], "ok"
                     break
@@ -120,7 +133,8 @@ def handback(life: Life, keys, picks_after, ckpt: str, label: str, work: Path, s
                     res = str(info.get("episode_end") or info.get("end"))
                     break
             out.append(dict(seed=int(seed), res=res, s0=round(s0, 2), s_end=round(s_now, 2),
-                            sr_ms=None if sr_at is None else float(sr_at), points=int(env.session.tracker.points),
+                            sr_ms=None if sr_at is None else float(sr_at), sr0=sr0, marks={str(k): v for k, v in at.items()},
+                            points=int(env.session.tracker.points),
                             followers=int(env.session.tracker.followers()), lives=int(env.session.tracker.lives)))
     finally:
         env.close()
@@ -141,6 +155,30 @@ def paired(state_json: Path, ckpt: str, label: str, work: Path, n: int, s_until:
         out["found"] = handback(life, f["keys"], f["picks"], ckpt, label, Path(work) / "found", seeds, s_until)
         out["gain"] = f["gain"]
     return out
+
+
+def ckpt_eval(rids, ckpts: dict, label: str, work: Path, seeds, sa: float = 450.0, marks=(740.0, 840.0)) -> list:
+    """Main's own arrival states (each life at route s = sa): every checkpoint drives on with the same seeds, with
+    training-style counter randomisation and with the true counters; SR at each mark (paired by life, seed, mode)."""
+    from .ownline import load_life
+    rows = []
+    for rid in rids:
+        life = rid if not isinstance(rid, str) else load_life(rid, sa)
+        rid = life.rid
+        for name, ck in ckpts.items():
+            for counter in (True, False):
+                r = handback(life, np.zeros(0, np.uint32), [], ck, label, Path(work) / label, seeds, max(marks),
+                             marks=marks, counter=counter)
+                for x in r:
+                    rows.append(dict(x, run=rid, ckpt=name, counter=counter))
+    return rows
+
+
+def _ce_job(args):
+    rids, ckpts, label, work, seeds = args
+    rows = ckpt_eval(rids, ckpts, label, work, seeds)
+    (Path(work) / f"ce-{label}.json").write_text(json.dumps(rows, default=float), encoding="utf-8")
+    return rows
 
 
 def _hb_job(args):
@@ -197,8 +235,135 @@ def batch(out: Path, ckpt: str, labels, n: int, s_until: float) -> list:
     return res
 
 
+# ------------------------------------------------------------------------------------------- fresh arrival states
+def spawn_lives(ckpt: str, label: str, work: Path, n: int, sa: float, seed0: int, max_tries: int = 0) -> list:
+    """New lives of `ckpt` from the level start (training-style counter randomisation, temperature 1, a retail ball
+    order drawn from seed0 + i) until route s >= sa; each one that gets there is kept as (frames, ball order, picks):
+    its frame log up to that block, the pickups the env counted, and the ball position there (the restore check)."""
+    import sys
+    import torch
+    from .ownline import REPO
+    if str(REPO / "scripts") not in sys.path:
+        sys.path.insert(0, str(REPO / "scripts"))
+    import eval_m2
+    from .. import instances
+    from ..env import BallanceEnv
+    from ..train.ppo import ActorCritic, normalize
+    from .engine import default_engine
+    instances.LAUNCH_RECIPE = instances.launch_direct
+    torch.set_num_threads(1)
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    ck = torch.load(ckpt, weights_only=False, map_location="cpu")
+    a = ck["args"]
+    m = ActorCritic(ck["n_obs"], ck["n_act"], tuple(int(x) for x in a["hidden"].split(",")), a["activation"],
+                    a.get("actor_heads", "single"))
+    m.load_state_dict(ck["model"]); m.eval()
+    rms = ck["rms"]
+    eng = default_engine()
+    out = []
+    i = 0
+    while len(out) < n and (not max_tries or i < max_tries):
+        seed = seed0 + i
+        i += 1
+        bo = f"retail:{seed}"
+        cfg = eval_m2.build_env_config(ck, str(work / "env"), 0, 200000, backend="headless",
+                                       headless={"binary": str(eng.binary), "root": str(eng.root), "ball_order": bo})
+        cfg.copy = label; cfg.trace = False
+        env = BallanceEnv(cfg)
+        SL = env.fx.slices()
+        try:
+            obs, info = env.reset(options={"new_process": True})
+            gen = torch.Generator().manual_seed(seed)
+            crng = np.random.default_rng(seed)
+            crx = {}
+            if "lives" in SL:
+                crx[SL["lives"]] = ("set", float(crng.choice(COUNTER_RAND["lives"])))
+            for k_ in ("sr_s", "points"):
+                if k_ in SL:
+                    crx[SL[k_]] = ("add", float(crng.uniform(*COUNTER_RAND[k_])))
+            ok = False
+            for t in range(20000):
+                if float(env.reward.s or 0.0) >= sa:
+                    ok = True
+                    break
+                o = np.array(obs, np.float32, copy=True)
+                for s_, (op, v_) in crx.items():
+                    o[s_] = v_ if op == "set" else o[s_] + v_
+                with torch.no_grad():
+                    act = int(m.act(normalize(o, rms), gen=gen)[0])
+                obs, r, term, trunc, info = env.step(act)
+                if term or trunc:
+                    break
+            if ok:
+                s = env.session
+                fr = s.frame_log().copy()
+                if len(fr) != s.frames_done:
+                    raise RuntimeError(f"frame log {len(fr)} frames, frames_done {s.frames_done}")
+                out.append(dict(seed=seed, ball_order=bo, frames=fr, fa=int(s.frames_done),
+                                got=sorted(env.pickups.collected) if env.pickups else [],
+                                pos=np.asarray(s.obs.ball["pos"], float).tolist()))
+        finally:
+            env.close()
+    return out
+
+
+class SpawnLife:
+    """A Life-like start state from spawn_lives (handback() reads frames, fa, ball_order, delta, rid)."""
+
+    def __init__(self, d: dict, tag: str):
+        self.frames, self.fa, self.ball_order = d["frames"], d["fa"], d["ball_order"]
+        self.rid = f"{tag}-{d['seed']}"
+        self.got = list(d["got"])
+        self.pos = d["pos"]
+
+    @property
+    def delta(self) -> float:
+        return float(self.frames["delta"][self.fa - 1])
+
 if __name__ == "__main__":
     import sys
+    if sys.argv[1] == "ckeval":  # ckeval RUNS_FILE OUT_DIR LABELS SEEDS name=ckpt [name=ckpt ...]
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+        rids = [x.strip() for x in open(sys.argv[2], encoding="utf-8") if x.strip()]
+        out, labels = Path(sys.argv[3]), sys.argv[4].split(",")
+        seeds = [int(x) for x in sys.argv[5].split(",")]
+        ckpts = dict(a.split("=", 1) for a in sys.argv[6:])
+        out.mkdir(parents=True, exist_ok=True)
+        with ProcessPoolExecutor(len(labels), mp_context=mp.get_context("spawn")) as ex:
+            allrows = [r for part in ex.map(_ce_job, [(rids[i::len(labels)], ckpts, lb, str(out), seeds)
+                                                      for i, lb in enumerate(labels)]) for r in part]
+        (out / "ckeval.json").write_text(json.dumps(allrows, default=float), encoding="utf-8")
+        raise SystemExit
+    if sys.argv[1] == "spawn":  # spawn CKPT OUT_DIR LABELS N_PER_LABEL SEED0 [SA]
+        import multiprocessing as mp
+        import pickle
+        from concurrent.futures import ProcessPoolExecutor
+        ck, out, labels, n, seed0 = sys.argv[2], Path(sys.argv[3]), sys.argv[4].split(","), int(sys.argv[5]), int(sys.argv[6])
+        sa = float(sys.argv[7]) if len(sys.argv) > 7 else 450.0
+        out.mkdir(parents=True, exist_ok=True)
+        with ProcessPoolExecutor(len(labels), mp_context=mp.get_context("spawn")) as ex:
+            parts = list(ex.map(spawn_lives, [ck] * len(labels), labels, [str(out / "work" / lb) for lb in labels],
+                                [n] * len(labels), [sa] * len(labels), [seed0 + 100000 * i for i in range(len(labels))]))
+        lives = [d for p in parts for d in p]
+        (out / "spawn_lives.pkl").write_bytes(pickle.dumps(lives))
+        print(f"{len(lives)} lives at s {sa}")
+        raise SystemExit
+    if sys.argv[1] == "ckeval-spawn":  # ckeval-spawn LIVES_PKL OUT_DIR LABELS SEEDS name=ckpt ...
+        import multiprocessing as mp
+        import pickle
+        from concurrent.futures import ProcessPoolExecutor
+        lives = [SpawnLife(d, "spawn") for d in pickle.loads(Path(sys.argv[2]).read_bytes())]
+        out, labels = Path(sys.argv[3]), sys.argv[4].split(",")
+        seeds = [int(x) for x in sys.argv[5].split(",")]
+        ckpts = dict(a.split("=", 1) for a in sys.argv[6:])
+        out.mkdir(parents=True, exist_ok=True)
+        with ProcessPoolExecutor(len(labels), mp_context=mp.get_context("spawn")) as ex:
+            allrows = [r for part in ex.map(_ce_job, [(lives[i::len(labels)], ckpts, lb, str(out), seeds)
+                                                      for i, lb in enumerate(labels)]) for r in part]
+        (out / "ckeval.json").write_text(json.dumps(allrows, default=float), encoding="utf-8")
+        raise SystemExit
     if sys.argv[1] == "batch":
         batch(Path(sys.argv[2]), sys.argv[3], sys.argv[4].split(","), int(sys.argv[5]), float(sys.argv[6]))
         raise SystemExit
