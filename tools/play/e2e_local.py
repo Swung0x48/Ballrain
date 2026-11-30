@@ -67,6 +67,7 @@ def main():
     ap.add_argument("--source-copy", type=Path, default=REPO / "runtime/human-agent-01")
     ap.add_argument("--stretch", default="spiral")
     ap.add_argument("--seconds", type=float, default=4.0)
+    ap.add_argument("--launcher", action="store_true", help="run the client through 试玩.cmd")
     ap.add_argument("--browser", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
@@ -123,11 +124,15 @@ def main():
     env["BALLRAIN_WORK_DIR"] = str(work)
     env["BALLRAIN_PLAY_MODCHECK"] = "1"
     env["BROWSER"] = f'"{Path(sys.executable).as_posix()}" "{Path(__file__).resolve().as_posix()}" --browser %s'
-    cmd = [str(pkg / "runtime" / "python.exe"), "-I", "-X", "utf8", str(pkg / "app" / "ballrain_play.py"),
-           "--server", BASE, "--ballance", str(src), "--stretch", a.stretch, "--no-keyboard", str(a.seconds)]
-    print("client:", " ".join(cmd[-8:]), flush=True)
-    r = subprocess.run(cmd, cwd=str(clean), env=env, timeout=1800, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace")
+    args = ["--server", BASE, "--ballance", str(src), "--stretch", a.stretch, "--no-keyboard", str(a.seconds)]
+    if a.launcher:  # the player's way in: the batch file (UTF-8, chcp 65001, %*), stdin = NUL so its pause returns
+        cmd = f'cmd.exe /s /c ""{pkg / "试玩.cmd"}" {subprocess.list2cmdline(args)}"'
+    else:
+        cmd = [str(pkg / "runtime" / "python.exe"), "-I", "-X", "utf8", str(pkg / "app" / "ballrain_play.py"), *args]
+    print("client:", cmd if isinstance(cmd, str) else " ".join(cmd[:3] + args[-6:]), flush=True)
+    r = subprocess.run(cmd, cwd=str(clean), env=env, timeout=1800, capture_output=True, stdin=subprocess.DEVNULL)
+    r.stdout = r.stdout.decode("utf-8", "replace")
+    r.stderr = r.stderr.decode("utf-8", "replace")
     print(r.stdout[-6000:])
     print(r.stderr[-3000:])
     srv.shutdown()

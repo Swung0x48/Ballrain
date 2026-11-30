@@ -62,7 +62,19 @@ def say(msg: str = "") -> None:
     print(msg, flush=True)
 
 
+def drain_console() -> None:
+    """Drop the keys typed while the game had the keyboard (arrows, Q, Enter, F5 ... also reach this console when it
+    has the focus): otherwise the next input() reads them."""
+    try:
+        import msvcrt
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+    except Exception:  # noqa: BLE001  (no console: stdin is a pipe or NUL)
+        pass
+
+
 def ask(prompt: str) -> str:
+    drain_console()
     try:
         return input(prompt).strip()
     except EOFError:
@@ -614,9 +626,11 @@ def main() -> int:
         for i, x in enumerate(items, 1):
             say(f"  {i}. {x['name']}  —— {x.get('where', '')}")
         say("  0. 退出")
-        v = ask("输入编号：")
-        if v in ("", "0"):
+        v = ask("输入编号后按回车：")
+        if v == "0" or (not v and not sys.stdin.isatty()):
             return 0
+        if not v:
+            continue
         if v.isdigit() and 1 <= int(v) <= len(items):
             say("提示：游戏窗口出来后不用点它，按键是全局读取的；玩的时候别在其它程序里打字。")
             run_stretch(api, items[int(v) - 1], args, hashes)
