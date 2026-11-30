@@ -1,5 +1,5 @@
 """Ballrain 试玩工具（玩家端）：从服务端领一个交接点（模型或 TAS 开到的状态），正式版游戏回放到那一帧，然后交给玩家的键盘，
-按 1/4 速度玩；每局逐帧记录，自动上传。
+按正常速度玩（--speed 0.25 等是调试用的慢动作）；每局逐帧记录，自动上传。
 
 Runs from the portable package (BallrainPlay.cmd -> runtime/python.exe -I app/ballrain_play.py) or from the repo
 (.venv python, tests). Everything it writes is under <BALLRAIN_WORK_DIR or ~/.ballrain>/play/:
@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -379,7 +379,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
     k = int(s.frames_done)
     rows = [snapshot(s, -1, 0.0, 0.0)]
     sr0 = rows[0][6]
-    speed = float(args.speed if args.speed is not None else comp.get("speed", 0.25))
+    speed = float(args.speed) if args.speed is not None else 1.0  # normal speed; --speed is a debugging option
     countdown = min(3.0, float(comp.get("countdown", 2)))
     f5, f10 = Edge("f5"), Edge("f10")
     say("  准备")
@@ -557,7 +557,7 @@ def main() -> int:
     ap.add_argument("--server", default=None, help="服务端地址（默认 config.json 里的，或 https://ballrain.swung0x48.com）")
     ap.add_argument("--ballance", type=Path, default=None, help="你的 Ballance 安装目录（只在第一次需要）")
     ap.add_argument("--task", "--stretch", dest="stretch", default=None, help="直接玩这个任务（任务列表里的编号或 id）")
-    ap.add_argument("--speed", type=float, default=None, help="速度（默认按服务端，一般 0.25）")
+    ap.add_argument("--speed", type=float, default=None, help="调试用：游戏速度倍数（默认 1 = 正常速度，0.25 = 1/4 慢动作）")
     ap.add_argument("--hidden", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-keyboard", type=float, default=0.0, help=argparse.SUPPRESS)  # tests: no key reads, F5 after S s
     ap.add_argument("--token-stdin", action="store_true", help=argparse.SUPPRESS)

@@ -112,7 +112,7 @@ def test_flow(play):
         c = json.loads(r.body)
         raw = zlib.decompress(base64.b64decode(c["prefix_zb64"]))
         assert hashlib.sha256(raw).hexdigest() == c["prefix_sha256"] and c["prefix_frames"] == 100
-        assert c["task"] == c["stretch"] == "a" and c["speed"] == 0.25
+        assert c["task"] == c["stretch"] == "a" and c["speed"] == 1.0
         seen.append(c["expect_pos"][2])
     assert sorted(seen[:3]) == [0, 1, 2] and sorted(seen[3:]) == [0, 1, 2]
     assert sorted(r["served"] for r in app.store.q("SELECT served FROM life_served")) == [2, 2, 2]

@@ -1,5 +1,5 @@
 """The hand-over play service (server side): expert players play stretches of level 1 from states our model (or a TAS
-prefix) reached, at 1/4 speed, and their runs come back as training demonstrations.
+prefix) reached, at normal speed, and their runs come back as training demonstrations.
 
 Public paths (behind the tunnel, under PATH = /v1/game):
 - GET/POST /v1/game/login, GET /v1/game/oauth/callback: the forum login of the pool gateway (ballrain.pool.server_app,
@@ -280,7 +280,7 @@ class PlayApp:
                      prefix_frames=int(life["frames"]), prefix_sha256=sha,
                      prefix_zb64=base64.b64encode(zlib.compress(raw, 9)).decode("ascii"),
                      expect_pos=[float(x) for x in life["expect_pos"]], tol=float(s.get("tol", 1e-6)),
-                     replay_tries=int(s.get("replay_tries", 4)), speed=float(s.get("speed", 0.25)),
+                     replay_tries=int(s.get("replay_tries", 4)), speed=float(s.get("speed", 1.0)),
                      countdown=float(s.get("countdown", 2)), delta_ms=float(s.get("delta_ms", 3.7878787517547607)))
 
     # ------------------------------------------------------------------------------------------ records
