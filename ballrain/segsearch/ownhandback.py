@@ -143,8 +143,65 @@ def paired(state_json: Path, ckpt: str, label: str, work: Path, n: int, s_until:
     return out
 
 
+def _hb_job(args):
+    sj, ckpt, out, n, s_until, q = args
+    label = q.get()
+    try:
+        r = paired(Path(sj), ckpt, label, Path(out) / "hb-work" / label, n, s_until)
+    except Exception as ex:  # noqa: BLE001
+        r = dict(run=Path(sj).stem, error=repr(ex)[:300])
+    finally:
+        q.put(label)
+    (Path(out) / "handback").mkdir(exist_ok=True)
+    (Path(out) / "handback" / f"{Path(sj).stem}.json").write_text(json.dumps(r, default=float), encoding="utf-8")
+    return r
+
+
+def summarize(r: dict) -> dict:
+    """Paired by seed: survival, and SR at s_until (found - own) over seeds where both arrived."""
+    own = {x["seed"]: x for x in r.get("own", [])}
+    fnd = {x["seed"]: x for x in r.get("found", [])}
+    d = [(fnd[s]["sr_ms"] - own[s]["sr_ms"]) / 1000.0 for s in own if s in fnd and own[s]["sr_ms"] and fnd[s]["sr_ms"]]
+    so = sum(x["res"] == "ok" for x in own.values())
+    sf = sum(x["res"] == "ok" for x in fnd.values())
+    mo = np.mean([x["sr_ms"] for x in own.values() if x["sr_ms"]]) / 1000 if so else None
+    mf = np.mean([x["sr_ms"] for x in fnd.values() if x["sr_ms"]]) / 1000 if sf else None
+    d = np.asarray(d)
+    loo = max((np.delete(d, i).mean() for i in range(len(d))), default=None) if len(d) > 1 else None
+    return dict(run=r["run"], gain_frames=r.get("gain"), n=len(own), ok_own=so, ok_found=sf, mean_own=mo, mean_found=mf,
+                paired_mean=float(d.mean()) if len(d) else None, paired_median=float(np.median(d)) if len(d) else None,
+                worst_leave_one_out=None if loo is None else float(loo),
+                passed=bool(len(d) and sf >= so and d.mean() < 0 and loo is not None and loo < 0))
+
+
+def batch(out: Path, ckpt: str, labels, n: int, s_until: float) -> list:
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    out = Path(out)
+    rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    sjs = [out / "states" / f"{r['run']}.json" for r in rep["rows"] if r["accepted"]]
+    sjs = [s for s in sjs if not (out / "handback" / s.name).is_file()]  # resumable: done states are kept
+    ctx = mp.get_context("spawn")
+    q = ctx.Manager().Queue()
+    for lb in labels:
+        q.put(lb)
+    res = []
+    with ProcessPoolExecutor(len(labels), mp_context=ctx) as ex:
+        for r in ex.map(_hb_job, [(str(s), ckpt, str(out), n, s_until, q) for s in sjs]):
+            sm = summarize(r) if "error" not in r else dict(run=r["run"], error=r["error"])
+            res.append(sm)
+            print(json.dumps(sm, default=float), flush=True)
+    allr = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((out / "handback").glob("*.json"))]
+    res = [summarize(r) if "error" not in r else dict(run=r["run"], error=r["error"]) for r in allr]
+    (out / "handback.json").write_text(json.dumps(res, indent=1, default=float), encoding="utf-8")
+    return res
+
+
 if __name__ == "__main__":
     import sys
+    if sys.argv[1] == "batch":
+        batch(Path(sys.argv[2]), sys.argv[3], sys.argv[4].split(","), int(sys.argv[5]), float(sys.argv[6]))
+        raise SystemExit
     r = paired(Path(sys.argv[1]), sys.argv[2], sys.argv[3], Path(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6]))
     Path(sys.argv[4]).mkdir(parents=True, exist_ok=True)
     (Path(sys.argv[4]) / "handback.json").write_text(json.dumps(r, default=float), encoding="utf-8")

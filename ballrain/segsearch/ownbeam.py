@@ -20,6 +20,7 @@ of the given own lines, with a margin), then replayed cold in a fresh process (i
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +56,7 @@ class BeamConfig:
     max_gain_check: int = 3  # branches at the last gate that get the end checks / cold replay
     lookahead: int = 2  # gates driven past a crossing with the own keys (re-aligned by position at every gate) to score it
     miss_cost: float = 300.0  # score per lookahead gate not reached
+    restore: str = "snapshot"  # snapshot: process snapshots (Windows, procsnap); cold: a new process per rollout, prefix = life + node keys
 
 
 @dataclass
@@ -93,9 +95,12 @@ class Engine:
         self.pids = []
 
     def boot(self, life: Life, extra_keys=None):
-        from ..client import SessionConfig
+        from ..client import AgentSession, SessionConfig
         from ..headless import HeadlessLauncher
-        from .snapsession import SnapSession
+        if os.name == "nt":  # process snapshots (procsnap) exist only on Windows
+            from .snapsession import SnapSession
+        else:
+            SnapSession = AgentSession
         self.close()
         fr = life.frames[:life.fa]
         if extra_keys is not None and len(extra_keys):
@@ -284,14 +289,25 @@ def spread_select(cands: list, k: int, k_speed: int) -> list:
 
 
 def beam_state(life: Life, cfg: BeamConfig, label: str, work: Path, log=print, eng: EngineSpec | None = None) -> dict:
-    from .procsnap import SnapshotError
+    from ..client import SessionError
+    from ..transport import TransportError
+    if os.name == "nt":
+        from .procsnap import SnapshotError
+    else:
+        class SnapshotError(RuntimeError):
+            pass
+    # a refused load, or the engine dying (seen: access violations after thousands of loads, 2026-11-29): rebuild the
+    # engine from the state and the current nodes' keys, drop the one rollout
+    engine_errors = (SnapshotError, SessionError, TransportError, OSError, TimeoutError)
     rng = np.random.default_rng(cfg.seed + life.fa)
+    crashes = []
     e = Engine(eng or default_engine(), label, Path(work) / label)
     t0 = time.perf_counter()
     n_roll = 0
     try:
         e.boot(life)
-        root_img = e.s.save()
+        cold = cfg.restore == "cold"
+        root_img = None if cold else e.s.save()
         own = own_line(e, life, cfg.sb, cfg.radius_b)
         gates = make_gates(own, cfg)
         y_floor = float(own["pos"][:, 1].min()) - 10.0
@@ -301,7 +317,17 @@ def beam_state(life: Life, cfg: BeamConfig, label: str, work: Path, log=print, e
         nodes = [root]
         hist = []
 
-        def rebuild():
+        def restore(nd):
+            if cold:
+                e.boot(life, nd.keys)
+            else:
+                e.s.load(nd.img)
+
+        def rebuild(why):
+            crashes.append(repr(why)[:120])
+            log(f"{life.rid}: engine rebuilt after {why!r:.120}")
+            if cold:
+                return None
             e.boot(life)
             img = e.s.save()
             for nd in nodes:
@@ -323,34 +349,36 @@ def beam_state(life: Life, cfg: BeamConfig, label: str, work: Path, log=print, e
                         else aligned_own_keys(own, nd.pos, nd.t_frames, L))
                 for j in range(m):
                     cont = base if j == 0 else mutate(base, rng, cfg.window, 1 + rng.poisson(cfg.mean_edits))
-                    try:
-                        e.s.load(nd.img)
-                    except SnapshotError:
-                        root_img = rebuild()
-                        e.s.load(nd.img)
-                    tc, end, n, extra, p, v = run_to_gate(e, nd, cont, g, need, cfg, y_floor)
                     n_roll += 1
-                    if tc is not None:
-                        c = BNode(None, tc, p, v, extra, picks=e.picks_out, parent=nd, cont=cont, n_used=n,
-                                  anchor=nd.anchor and j == 0)
-                        c.t_frames = nd.t_frames + n
-                        c.score = (tc - g.t_own) + (lookahead(e, c.t_frames, p, v, extra, gates, gi, own, own_extra_at, cfg,
-                                                              y_floor) if cfg.lookahead else 0.0)
-                        cands.append(c)
+                    try:
+                        restore(nd)
+                        tc, end, n, extra, p, v = run_to_gate(e, nd, cont, g, need, cfg, y_floor)
+                        if tc is not None:
+                            c = BNode(None, tc, p, v, extra, picks=e.picks_out, parent=nd, cont=cont, n_used=n,
+                                      anchor=nd.anchor and j == 0)
+                            c.t_frames = nd.t_frames + n
+                            c.score = (tc - g.t_own) + (lookahead(e, c.t_frames, p, v, extra, gates, gi, own, own_extra_at,
+                                                                  cfg, y_floor) if cfg.lookahead else 0.0)
+                            cands.append(c)
+                    except engine_errors as ex:
+                        root_img = rebuild(ex)
             if not cands:
                 hist.append(dict(gate=gi, s=g.s, own=g.t_own, best=None, n=0))
                 log(f"{life.rid}: no branch crosses gate {gi} (s {g.s:.0f}); stop")
                 break
             nodes_new = spread_select(cands, cfg.k, cfg.k_speed)
             for c in nodes_new:  # snapshot each kept branch at its crossing
-                try:
-                    e.s.load(c.parent.img)
-                except SnapshotError:
-                    root_img = rebuild()
-                    e.s.load(c.parent.img)
-                e.step(c.cont[:c.n_used])
+                for attempt in range(0 if cold else 3):
+                    try:
+                        e.s.load(c.parent.img)
+                        e.step(c.cont[:c.n_used])
+                        c.img = e.s.save()
+                        break
+                    except engine_errors as ex:
+                        if attempt == 2:
+                            raise
+                        root_img = rebuild(ex)
                 c.keys = np.r_[c.parent.keys, c.cont[:c.n_used]].astype(np.uint32)
-                c.img = e.s.save()
             for nd in nodes:
                 nd.img = None
             nodes = nodes_new
@@ -361,10 +389,11 @@ def beam_state(life: Life, cfg: BeamConfig, label: str, work: Path, log=print, e
                 f"(anchor {next((c.t for c in nodes if c.anchor), float('nan')) - g.t_own:+.1f}; {n_roll} rollouts, {time.perf_counter() - t0:.0f} s)")
         res = dict(run=life.rid, fa=life.fa, own_tb=own["t_b"], own_extra=int(own["extra"][own["i_b"]]),
                    own_followers=own["followers"], own_type=own["type"], gates=len(gates), hist=hist, rollouts=n_roll,
+                   crashes=crashes,
                    wall=time.perf_counter() - t0, finals=[])
         if len(hist) == len(gates) and hist[-1]["best"] is not None:
             for c in sorted(nodes, key=lambda c: c.t)[:cfg.max_gain_check]:
-                e.s.load(c.img)
+                restore(c)
                 p, v, ty = e.ball()
                 res["finals"].append(dict(t_b=c.t, gain=own["t_b"] - c.t, keys=c.keys.tolist(), extra=c.extra, picks=c.picks,
                                           followers=int(e.s.tracker.followers()), type=ty, pos=p.tolist(), vel=v.tolist()))
