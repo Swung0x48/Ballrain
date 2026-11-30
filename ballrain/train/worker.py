@@ -168,6 +168,16 @@ class WorkerSpec:
     # (uniform offsets added)}, raw feature units. Level-start processes keep their true counters. L1 r7: TAS starts
     # always see 3 lives, and a from-spawn life with fewer took the 小节-4 spiral corners fatally. getattr-read
     counter_rand: dict = field(default_factory=dict)
+    # window death (off when empty): {"s": [lo, hi], "fee": F, "ema": a}. A BallOff whose route s before the fatal step
+    # is in [lo, hi) costs the fixed fee F and nothing else: the step's death, death_refund and pickup_death_life terms
+    # are taken out (term "window_death" = -F) and the life ends as a truncation, bootstrapped with the value a survivor
+    # carries at that point of the route: this worker's running mean (rate a, default 0.05) of the critic's value at a
+    # living ball's first step into each "bin"-unit route bin of the window (default 5), taken for the death's bin (the
+    # nearest bin with a sample; none yet: the value of the pre-death row) instead of a terminal with value 0, so the lost
+    # future is not charged and a death mid-window does not skip the rest of the window's time cost.
+    # Deaths outside the window are unchanged; the episode end stays "BallOff".
+    # A stretch specialist's opt-in (user 2026-11-29: lower death cost, cut at death). getattr-read
+    window_death: dict = field(default_factory=dict)
     wall_gap: float = 0.1
     wall_max_ny: float = 0.5
     wall_min_rise: float = 2.0
@@ -234,6 +244,45 @@ def wall_push_hit(push, walls, cos_min: float = 0.5) -> bool:
     return any(float(np.dot(push, -w)) >= cos_min for w in walls)
 
 
+WINDOW_DEATH_TERMS = ("death", "death_refund", "pickup_death_life")
+
+
+def window_death_adjust(wd: dict, term: bool, end, s_before, r: float, terms: dict | None):
+    """WorkerSpec.window_death on one env step: (reward, reward terms, hit). Off (empty wd), no death, or a death outside
+    the window: the inputs unchanged and hit False. A BallOff with s_before in [lo, hi): the death terms taken out of the
+    reward, the fee charged instead (term "window_death"), hit True (the caller turns the terminal into a truncation)."""
+    if not wd or not term or end != "BallOff" or s_before is None:
+        return r, terms, False
+    lo, hi = (float(x) for x in wd["s"])
+    if not lo <= float(s_before) < hi:
+        return r, terms, False
+    t = dict(terms or {})
+    drop = sum(float(t.pop(k, 0.0)) for k in WINDOW_DEATH_TERMS)
+    fee = float(wd.get("fee", 0.0))
+    t["window_death"] = -fee
+    return r - drop - fee, t, True
+
+
+def window_death_ema(boot, value: float, rate: float):
+    """Running mean of the critic's value in one route bin (WorkerSpec.window_death "ema")."""
+    return float(value) if boot is None else (1.0 - rate) * boot + rate * float(value)
+
+
+def window_death_bin(wd: dict, s) -> int | None:
+    """The window's route bin of s (WorkerSpec.window_death "bin", default 5 units), None outside [lo, hi)."""
+    if s is None:
+        return None
+    lo, hi = (float(x) for x in wd["s"])
+    return int((float(s) - lo) // float(wd.get("bin", 5.0))) if lo <= float(s) < hi else None
+
+
+def window_death_boot(boot: dict, b: int, fallback: float) -> float:
+    """Survivor value for a death in bin b: that bin's running mean, else the nearest bin's, else the fallback."""
+    if not boot:
+        return float(fallback)
+    return float(boot[min(boot, key=lambda k: (abs(k - b), k))])
+
+
 def stall_age(ep, frame, s, branch, speed, progress, pause_speed, hard_limit, window, rules=DEFAULT_RULES):
     """Age in game frames. Never compare odometers across a route switch."""
     if s is not None and (branch != ep.stall_branch or s > ep.mark_s + progress):
@@ -290,6 +339,7 @@ class _Episode:
         self.probes_seen: set = set()
         self.last_probe = None
         self.gates_hit: set = set()
+        self.wd_bins: set = set()  # WorkerSpec.window_death: window bins this life has entered alive (one value sample each)
         self.splits: list = []  # (sector reached, t_agent s, t_ref s, bonus)
         self.max_sector_seen = self.d["start_sector"]
         self.seg = None  # (agent IGT ms at the segment start, TAS IGT ms at the segment start)
@@ -405,6 +455,7 @@ class Worker:
         self.version = -1
         self.rms = None
         self.stop = False
+        self._wd_boot: dict = {}  # WorkerSpec.window_death: route bin -> running mean of a survivor's critic value
 
     # ---------------------------------------------------------------------------------------- env
     def _make_env(self):
@@ -927,6 +978,14 @@ class Worker:
                     continue
                 frames += int(info2.get("frames_done", f0)) - f0
                 past_cp = ep.max_sector > ep.d["start_sector"]  # before this step: the sector the row was observed in
+                wd = getattr(sp, "window_death", None)
+                wd_hit = False
+                if wd:
+                    r, wterms, wd_hit = window_death_adjust(wd, term, info2.get("episode_end"), s_before, r,
+                                                            info2.get("reward_terms"))
+                    if wd_hit:
+                        info2["reward_terms"] = wterms
+                        ep.d["window_death"] = 1
                 ep.step(a, r, info2, self.fx_info)
                 if (sp.zones or sp.wall_push_rate) and not term and self.env.session is not None:
                     sh = self._zone_wall(ep, a, s_before, int(info2.get("frames_done", f0)) - f0)
@@ -1001,6 +1060,15 @@ class Worker:
                             ep.ret += pen
                             ep.terms["stall_penalty"] = ep.terms.get("stall_penalty", 0.0) + pen
                             term, trunc = True, False
+                if wd:
+                    if wd_hit and term:  # the death in the window: a truncation bootstrapped with a survivor's value
+                        term, trunc = False, True
+                    elif not (term or trunc):
+                        wb = window_death_bin(wd, self.env.reward.s)
+                        if wb is not None and wb not in ep.wd_bins:
+                            ep.wd_bins.add(wb)
+                            self._wd_boot[wb] = window_death_ema(self._wd_boot.get(wb), (self.np_policy or self.model).value(
+                                normalize(obs2, self.rms)), float(wd.get("ema", 0.05)))
                 buf["raw"][t] = obs
                 if sp.start_tags:
                     self._tag_row(buf, t, ep, past_cp)
@@ -1008,7 +1076,10 @@ class Worker:
                 buf["rewards"][t], buf["terminated"][t] = r, term
                 buf["truncated"][t] = trunc and not term
                 if trunc and not term:
-                    buf["trunc_values"][t] = (self.np_policy or self.model).value(normalize(obs2, self.rms))
+                    if wd_hit:
+                        buf["trunc_values"][t] = window_death_boot(self._wd_boot, window_death_bin(wd, s_before), float(v))
+                    else:
+                        buf["trunc_values"][t] = (self.np_policy or self.model).value(normalize(obs2, self.rms))
                 t += 1
                 if term or trunc:
                     skip = self._skip_respawn(end, info2)

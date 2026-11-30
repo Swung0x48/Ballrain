@@ -375,6 +375,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help='JSON {"frames": [lo, hi], "steps": [a, b], "p": p}: a TAS start handed over at a record frame in '
                         "[lo, hi] is, with probability p, followed by a + random(b - a) uniformly random actions before the "
                         "policy takes over (real engine states beside the TAS line; WorkerSpec.perturb_starts). Off when empty")
+    p.add_argument("--window-death", default="",
+                   help='JSON {"s": [lo, hi], "fee": F, "ema": a}: a BallOff with route s in [lo, hi) costs only the fee F '
+                        "(no death / refund / lost-life terms) and ends as a truncation bootstrapped with a survivor's "
+                        "value at that point of the route, a per-worker running mean per route bin "
+                        "(WorkerSpec.window_death; episodes.csv column window_death). Off when empty")
     p.add_argument("--rail-gate", default="",
                    help='JSON {"s": route arc length, "below": TAS frame}: truncate (bootstrapped, end gate_truncate) a 灏忚妭-1 '
                         'life not started at or after "below" once it reaches route s (WorkerSpec.rail_gate)')
@@ -719,6 +724,8 @@ def main(argv=None) -> int:
     log = Logger(run_dir, a.resume)
     if a.perturb_starts:  # the perturbed starts' record (WorkerSpec.perturb_starts) in episodes.csv; off: columns unchanged
         log.cols["episodes"] = EP_COLS + ["perturb_frame", "perturb_actions"]
+    if a.window_death:  # the opt-in window death (WorkerSpec.window_death); off: columns unchanged
+        log.cols["episodes"] = log.cols["episodes"] + ["window_death"]
     if json.loads(a.reward).get("lane_weight"):  # the opt-in lane term (RewardConfig.lane_weight); off: columns unchanged
         log.cols["episodes"] = log.cols["episodes"] + ["r_lane"]
     if a.slow_fail:  # the opt-in slow-split failure (WorkerSpec.slow_fail); off: columns unchanged
@@ -885,6 +892,7 @@ def main(argv=None) -> int:
                           wall_max_progress=a.wall_max_progress, wall_push_everywhere=a.wall_push_everywhere,
                           zone_stall_exempt=a.zone_stall_exempt, rail_gate=json.loads(a.rail_gate) if a.rail_gate else {},
                           perturb_starts=json.loads(a.perturb_starts) if a.perturb_starts else {},
+                          window_death=json.loads(a.window_death) if a.window_death else {},
                           respawn_level_starts=a.respawn_level_starts,
                           counter_rand=json.loads(a.counter_rand) if a.counter_rand else {},
                           launcher_factory=FakeLauncher if a.fake else None,
@@ -947,6 +955,8 @@ def main(argv=None) -> int:
             template["worker"]["actor_heads"] = a.actor_heads
         if a.slow_fail:  # (only then: the template, and its id, stay as before with it off)
             template["worker"]["slow_fail"] = json.loads(a.slow_fail)
+        if a.window_death:  # (only then: the template, and its id, stay as before with it off)
+            template["worker"]["window_death"] = json.loads(a.window_death)
         if a.anchor_mastered:  # (only then: the template, and its id, stay as before with the anchor off)
             template["worker"]["start_tags"] = True
         if getattr(env_cfg, "branch_assets", None):
