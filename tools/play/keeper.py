@@ -149,7 +149,11 @@ def main():
     ap.add_argument("--grace", type=float, default=600.0)
     ap.add_argument("--once", action="store_true")
     a = ap.parse_args()
-    log(f"keeper start (every {a.every:g} s, batch {a.batch})")
+    if sys.platform == "win32":  # below normal; the engines it starts inherit it (CreateProcess without a class flag)
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+    log(f"keeper start (every {a.every:g} s, batch {a.batch}, one engine at a time, below-normal priority)")
     while True:
         made = 0
         try:
