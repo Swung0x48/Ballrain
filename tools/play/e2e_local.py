@@ -106,11 +106,11 @@ def main():
                                     f'client_secret = "dev-secret"\n[pool]\npublic_base_url = "{BASE}"\n', encoding="utf-8")
     (data / "play.toml").write_text(f'[play]\npublic_base_url = "{BASE}"\nport = {PORT}\nforum_config = "{(data / "pool.toml").as_posix()}"\n'
                                     f'data_dir = "{(data / "d").as_posix()}"\n', encoding="utf-8")
-    t = json.loads((REPO / "runtime/play/stretches.json").read_text(encoding="utf-8"))
-    for s in t["stretches"]:
+    t = json.loads((REPO / "runtime/play/tasks.json").read_text(encoding="utf-8"))
+    for s in t["tasks"]:
         s["lives"] = str((REPO / "runtime/play" / s["lives"]).resolve())
     (data / "d").mkdir()
-    (data / "d" / "stretches.json").write_text(json.dumps(t, ensure_ascii=False), encoding="utf-8")
+    (data / "d" / "tasks.json").write_text(json.dumps(t, ensure_ascii=False), encoding="utf-8")
     logs = []
     app = PlayApp(load_play_config(data / "play.toml"), log=logs.append)
     srv = make_server(app, "127.0.0.1", PORT)

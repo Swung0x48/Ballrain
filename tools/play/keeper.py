@@ -1,0 +1,172 @@
+"""Rolling stock of hand-over prefixes for the play service (ballrain.play.server): requests never wait for a model run.
+
+Every --every seconds, for each enabled task of runtime/play/tasks.json that has a "generate" block:
+  "generate": {"ckpt": "runtime/frozen-ckpts/mt50-ckpt_*.pt",  # a file or a glob: the newest match (mtime) is current
+               "handover_s": 440, "policy_from": 968, "temperature": 1.0, "label": "hlw-64",
+               "fresh": 10,        # keep this many never-served lives of the current checkpoint ready
+               "max_served": 3,    # retire a life after it was handed out this many times
+               "max_lives": 60}    # at most this many lives in the index (most served retired first)
+- generate up to --batch new lives (make_lives.policy_lives: the headless contact-pressure engine, ball order retail)
+  while the current checkpoint has fewer than "fresh" unserved lives; one engine at a time, tasks in turn;
+- retire lives served max_served times, and lives of an older checkpoint once the current one has "fresh" lives;
+  never the last life of a task. Retired entries leave index.json at once; their files move to <lives>/retired/
+  after --grace seconds (a request that read the old index can still read the file).
+Served counts come from the service's state.sqlite3 (table life_served), read only.
+
+    .venv/Scripts/python.exe tools/play/keeper.py [--every 60] [--once]
+Log: runtime/play/keeper.log. Stop: by its PID (runtime/play/pids.txt).
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import sqlite3
+import sys
+import time
+import traceback
+from argparse import Namespace
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import make_lives  # noqa: E402
+
+DATA = REPO / "runtime/play"
+
+
+def log(msg: str) -> None:
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    with (DATA / "keeper.log").open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def current_ckpt(spec: str) -> Path | None:
+    p = Path(spec)
+    p = p if p.is_absolute() else REPO / p
+    if any(c in spec for c in "*?["):
+        m = [Path(x) for x in glob.glob(str(p))]
+        return max(m, key=lambda x: x.stat().st_mtime) if m else None
+    return p if p.is_file() else None
+
+
+def served_counts(lives_rel: str) -> dict:
+    db = DATA / "state.sqlite3"
+    if not db.is_file():
+        return {}
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        return {r[0]: r[1] for r in con.execute("SELECT sha256, served FROM life_served WHERE lives = ?", (lives_rel,))}
+    except sqlite3.OperationalError:  # no table yet
+        return {}
+    finally:
+        con.close()
+
+
+def write_index(d: Path, lives: list) -> None:
+    tmp = d / "index.tmp"
+    tmp.write_text(json.dumps(lives, indent=1), encoding="utf-8")
+    tmp.replace(d / "index.json")
+
+
+def sweep(d: Path, grace: float) -> None:
+    """Move files of retired entries to retired/ after the grace period."""
+    rp = d / "retired.json"
+    pend = json.loads(rp.read_text(encoding="utf-8")) if rp.is_file() else {}
+    keep = {}
+    for f, t in pend.items():
+        if time.time() - t >= grace:
+            src = d / f
+            if src.is_file():
+                (d / "retired").mkdir(exist_ok=True)
+                src.replace(d / "retired" / f)
+        else:
+            keep[f] = t
+    rp.write_text(json.dumps(keep), encoding="utf-8")
+
+
+def retire(d: Path, lives: list, gone: list, why: str) -> list:
+    if not gone:
+        return lives
+    names = {x["file"] for x in gone}
+    rest = [x for x in lives if x["file"] not in names]
+    write_index(d, rest)
+    rp = d / "retired.json"
+    pend = json.loads(rp.read_text(encoding="utf-8")) if rp.is_file() else {}
+    pend.update({f: time.time() for f in names})
+    rp.write_text(json.dumps(pend), encoding="utf-8")
+    log(f"{d.name}: retired {len(gone)} ({why}), {len(rest)} left")
+    return rest
+
+
+def tend(task: dict, batch: int, grace: float) -> int:
+    """One pass over one task; returns the number of new lives generated."""
+    g = task["generate"]
+    d = (DATA / task["lives"]).resolve()
+    d.mkdir(parents=True, exist_ok=True)
+    sweep(d, grace)
+    ck = current_ckpt(g["ckpt"])
+    if ck is None:
+        log(f"{task['id']}: no checkpoint matches {g['ckpt']}")
+        return 0
+    idx = d / "index.json"
+    lives = json.loads(idx.read_text(encoding="utf-8")) if idx.is_file() else []
+    served = served_counts(task["lives"])
+    n = lambda x: served.get(x["sha256"], 0)  # noqa: E731
+    lives = retire(d, lives, [x for x in lives if n(x) >= int(g.get("max_served", 3))][: max(0, len(lives) - 1)],
+                   "served out")
+    cur = [x for x in lives if x.get("ckpt") == ck.name]
+    fresh = [x for x in cur if n(x) == 0]
+    want = int(g.get("fresh", 10))
+    if len(fresh) >= want:
+        old = [x for x in lives if x.get("ckpt") != ck.name and x.get("kind") == "policy"]
+        lives = retire(d, lives, old, f"checkpoint {ck.name} has {len(fresh)} fresh")
+        cap = int(g.get("max_lives", 60))
+        if len(lives) > cap:
+            lives = retire(d, lives, sorted(lives, key=n, reverse=True)[: len(lives) - cap], f"over {cap}")
+        return 0
+    k = min(batch, want - len(fresh))
+    log(f"{task['id']}: {len(fresh)}/{want} fresh lives of {ck.name}; generating {k}")
+    a = Namespace(ckpt=ck, handover_s=float(g["handover_s"]), policy_from=int(g.get("policy_from", 968)),
+                  lives=len(lives) + k, max_tries=4 * k + 4, temperature=float(g.get("temperature", 1.0)), seed=None,
+                  hl_label=str(g.get("label", "hlw-64")))
+    before = len(lives)
+    try:
+        make_lives.policy_lives(a, d)
+    finally:  # the headless run dirs of this batch (frame logs, events): not needed once the lives are saved
+        import shutil
+        shutil.rmtree(REPO / "runtime/play/work" / d.name, ignore_errors=True)
+    after = len(json.loads(idx.read_text(encoding="utf-8"))) if idx.is_file() else 0
+    log(f"{task['id']}: +{after - before} lives ({after} in index)")
+    return after - before
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--every", type=float, default=60.0)
+    ap.add_argument("--batch", type=int, default=3, help="new lives per task per pass (tasks take turns)")
+    ap.add_argument("--grace", type=float, default=600.0)
+    ap.add_argument("--once", action="store_true")
+    a = ap.parse_args()
+    log(f"keeper start (every {a.every:g} s, batch {a.batch})")
+    while True:
+        made = 0
+        try:
+            t = json.loads((DATA / "tasks.json").read_text(encoding="utf-8"))
+            for task in t["tasks"]:
+                if task.get("enabled", True) and task.get("generate"):
+                    try:
+                        made += tend(task, a.batch, a.grace)
+                    except Exception as e:  # noqa: BLE001  (one task's failure does not stop the others)
+                        log(f"{task['id']}: {type(e).__name__}: {e}\n{traceback.format_exc(limit=4)}")
+        except Exception as e:  # noqa: BLE001
+            log(f"pass failed: {type(e).__name__}: {e}")
+        if a.once:
+            break
+        if not made:
+            time.sleep(a.every)
+
+
+if __name__ == "__main__":
+    main()

@@ -9,6 +9,7 @@
 |---|---|---|
 | 服务端 | `ballrain/play/server.py` | `python -m ballrain.play.server serve`，本机 127.0.0.1:8097，隧道路径 `https://ballrain.swung0x48.com/v1/game/*` |
 | 交接前缀 | `tools/play/make_lives.py` | 冻结检查点在无头引擎（contact-pressure，球序 retail）里从 TAS 第 968 帧开到 s ≥ S，存每条命的按键；或者 TAS 前 K 帧 |
+| 滚动更新 | `tools/play/keeper.py` | 常驻：每个任务保持若干条当前检查点、没发出去过的交接，用旧了的和旧检查点的退役（见下） |
 | 玩家端 | `tools/play/client/ballrain_play.py` | 登录、复制游戏、菜单、回放 + 核对交接点、键盘接管、记录、上传 |
 | 打包 | `tools/play/build_package.py` | 自带 Python 运行时的文件夹 + zip（`runtime/play/dist/`） |
 | 端到端测试 | `tools/play/e2e_local.py` | 假论坛 + 本机服务端（8197 端口，隧道不转发）+ 干净文件夹里的包，环境变量清空 |
@@ -18,17 +19,22 @@
 - `GET/POST /v1/game/login`、`GET /v1/game/oauth/callback`：和算力池网关同一套论坛 OAuth 登录（页面、领取条件、令牌格式都相同，
   `PoolApp.PATH` 换成 `/v1/game`），但账号和令牌存在 `runtime/play/state.sqlite3`，和算力池令牌互不影响。
   论坛应用要登记回调地址 `https://ballrain.swung0x48.com/v1/game/oauth/callback`。
-- `GET /v1/game/stretches`（令牌）：菜单（id、名称、地图位置、速度、倒数）和参照游戏文件哈希。
-- `POST /v1/game/completions`（令牌）：`{"protocol": 1, "type": "completion_request", "stretch": id}` → 一个交接：
+- `GET /v1/game/tasks`（令牌）：任务列表（id、名称、地图位置、速度、倒数、现成的交接数 `ready`）和参照游戏文件哈希；客户端显示它，由玩家选。
+  `/v1/game/stretches` 是 0.1.0 客户端用的同一个列表。
+- `POST /v1/game/completions`（令牌）：`{"protocol": 1, "type": "completion_request", "task": id}`（0.1.0 发 `stretch`）→ 这个任务的一个交接：
   前缀帧（zlib + base64）、sha256、交接点球位置 `expect_pos`、容差、回放次数、速度、倒数。前缀是哪一种（模型的命 / TAS）由服务端决定，
-  从该段准备好的命里随机抽一条。
+  请求进来时不生成任何东西：从这个任务现成的命里取被发出次数最少的一条（`life_served` 表计数）。
 - `POST /v1/game/records`（令牌，`X-Completion-Id`）：一局的 zip（`round.npz`、`round.json`、`round.tas`），存到
   `runtime/play/records/<论坛 ID>/`，`runtime/play/records.jsonl` 记一行。服务端不解压。
 
 ## 服务端数据（`runtime/play/`，不进 git：前缀都以 HS01_4740 TAS 的帧开头）
 
 - `config.toml`：`[play] public_base_url / port / forum_config（论坛应用的 id 和密钥从这个文件的 [forum] 读）/ redirect_uri`。
-- `stretches.json`：段落表，改了立即生效（按修改时间重读）；`lives/<段>/index.json` + `<sha256>.bin`：每条命。
+- `tasks.json`：任务表，改了立即生效（按修改时间重读）；`lives/<任务>/index.json` + `<sha256>.bin`：每条命。
+- 模型任务带 `generate`：`ckpt`（文件或通配，取修改时间最新的，例如 `runtime/frozen-ckpts/mt50-ckpt_*.pt`）、`handover_s`、
+  `policy_from`、`label`（无头标签 hlw-64..68）、`fresh`（保持多少条当前检查点、还没发出去的命，默认 10）、`max_served`（发出这么多次后退役，
+  默认 3）、`max_lives`（索引上限，默认 60）。`keeper.py` 每分钟一轮、一次只跑一个引擎、各任务轮流每轮最多生成 3 条；
+  退役的条目立即离开 index.json，文件 10 分钟后才移到 `retired/`（正在读旧索引的请求还能读到文件）；任务至少留一条。
 - 换模型、换交接点、加段落：重新跑 `make_lives.py`、改 `stretches.json`，玩家端不用更新。
 
 ## 玩家端

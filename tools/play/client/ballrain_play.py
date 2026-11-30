@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -386,7 +386,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
     for c in range(int(countdown), 0, -1):
         say(f"  准备 ... {c}")
         time.sleep(1.0)
-    say("  开始！（F5 = 换一个交接点重来，F10 = 回菜单）")
+    say("  开始！（F5 = 换一个交接点重来，F10 = 回任务列表）")
     period = (1.0 / (264.0 * speed)) if speed > 0 else 0.0
     one = tas.make_frames([DELTA], [0])
     end, n, late = None, 0, 0
@@ -450,12 +450,12 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
         s.close(kill=True)
     arr = {f: np.asarray(c, dt) for f, c, dt in zip(FIELDS, list(zip(*rows)), DTYPES)}
     np.savez_compressed(run_dir / "round.npz", **arr, start_frame=k, delta_ms=np.float32(DELTA), speed=speed,
-                        end_reason=str(end), mode="handover", stretch=comp["stretch"], prefix_sha256=comp["prefix_sha256"])
+                        end_reason=str(end), mode="handover", task=comp["task"], prefix_sha256=comp["prefix_sha256"])
     tas.save(run_dir / "round.tas", frames)
     last_sr = arr["sr_ms"][-1]
     sr_ms = (float(sr_fin) if (end == "LevelFinish" and sr_fin is not None) else float(last_sr)) - sr0
     fin = arr["ball_pos"][arr["ball_found"]][-1] if arr["ball_found"].any() else None
-    summary = {"client_version": VERSION, "completion_id": comp["completion_id"], "stretch": comp["stretch"],
+    summary = {"client_version": VERSION, "completion_id": comp["completion_id"], "task": comp["task"],
                "prefix_sha256": comp["prefix_sha256"], "prefix_frames": int(comp["prefix_frames"]),
                "handover_frame": k, "expect_pos": comp["expect_pos"],
                "handover_pos": [round(float(x), 6) for x in arr["ball_pos"][0]], "replay_tries": tries,
@@ -504,8 +504,9 @@ def flush_outbox(api: Api) -> None:
 
 
 # ================================================================================================ main menu
-def get_completion(api: Api, stretch: str) -> tuple[dict, Path]:
-    c = api.post_json("/completions", {"type": "completion_request", "stretch": stretch, "client_version": VERSION})
+def get_completion(api: Api, task: str) -> tuple[dict, Path]:
+    c = api.post_json("/completions", {"type": "completion_request", "task": task, "client_version": VERSION})
+    c.setdefault("task", c.get("stretch", task))
     raw = zlib.decompress(base64.b64decode(c["prefix_zb64"]))
     if hashlib.sha256(raw).hexdigest() != c["prefix_sha256"] or len(raw) != 8 * int(c["prefix_frames"]):
         raise ServerError("下载的交接数据校验失败")
@@ -535,7 +536,7 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
             return
         if sm["_restart"]:
             continue
-        say("  F5 = 再来一局（新的交接点），F10 = 回菜单")
+        say("  F5 = 再来一局（新的交接点），F10 = 回任务列表")
         f5, f10 = Edge("f5"), Edge("f10")
         while True:
             if f5():
@@ -555,7 +556,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Ballrain 试玩工具")
     ap.add_argument("--server", default=None, help="服务端地址（默认 config.json 里的，或 https://ballrain.swung0x48.com）")
     ap.add_argument("--ballance", type=Path, default=None, help="你的 Ballance 安装目录（只在第一次需要）")
-    ap.add_argument("--stretch", default=None, help="直接玩这一段（菜单里的编号或 id）")
+    ap.add_argument("--task", "--stretch", dest="stretch", default=None, help="直接玩这个任务（任务列表里的编号或 id）")
     ap.add_argument("--speed", type=float, default=None, help="速度（默认按服务端，一般 0.25）")
     ap.add_argument("--hidden", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-keyboard", type=float, default=0.0, help=argparse.SUPPRESS)  # tests: no key reads, F5 after S s
@@ -602,9 +603,9 @@ def main() -> int:
     # 3. menu
     while True:
         try:
-            m = api._req("GET", "/stretches")
+            m = api._req("GET", "/tasks")
         except ServerError as e:
-            say(f"读不到段落列表：{e}")
+            say(f"读不到任务列表：{e}")
             if "token" in str(e).lower() or "令牌" in str(e):
                 (PLAY / "token").unlink(missing_ok=True)
                 say("令牌失效了，下次启动会重新登录。")
@@ -613,18 +614,20 @@ def main() -> int:
         bad = [f for f, h in ref.items() if hashes.get(f) not in (None, h) and f in hashes]
         if bad:
             say(f"提醒：你的游戏文件和我们的参照不完全一样（{', '.join(bad)}），回放可能对不上；照样可以玩。")
-        items = m["stretches"]
+        items = m.get("tasks") or []
         if args.stretch:
             st = next((x for i, x in enumerate(items, 1) if args.stretch in (x["id"], str(i))), None)
             if st is None:
-                say(f"没有这一段：{args.stretch}")
+                say(f"没有这个任务：{args.stretch}")
                 return 5
             run_stretch(api, st, args, hashes)
             return 0
         say("")
-        say("选一段来玩（第 1 关）：")
+        say("任务列表（第 1 关）：选一个来玩")
+        if not items:
+            say("  （服务端暂时没有可玩的任务）")
         for i, x in enumerate(items, 1):
-            say(f"  {i}. {x['name']}  —— {x.get('where', '')}")
+            say(f"  {i}. {x['name']}  —— {x.get('where', '')}" + (f"（{x['ready']} 个交接点）" if x.get("ready") else ""))
         say("  0. 退出")
         v = ask("输入编号后按回车：")
         if v == "0" or (not v and not sys.stdin.isatty()):

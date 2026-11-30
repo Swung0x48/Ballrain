@@ -5,19 +5,22 @@ Public paths (behind the tunnel, under PATH = /v1/game):
 - GET/POST /v1/game/login, GET /v1/game/oauth/callback: the forum login of the pool gateway (ballrain.pool.server_app,
   same pages, rules and token format), with its own account / token store (runtime/play/state.sqlite3): a play token
   is not a pool token and logging in here does not end a pool login.
-- GET  /v1/game/stretches (token): the menu (id, Chinese name, where on the map, speed, countdown) and the reference
-  hashes of the game files the replays were checked with.
-- POST /v1/game/completions (token): {"type": "completion_request", "stretch": id, "client_version": v} -> one
-  hand-over: the prefix frames (zlib + base64 of the headerless 8-byte frames, ballrain.tas.save_raw), its sha256, the
-  expected ball position at the hand-over, tolerance, retail replay tries, speed, countdown. The backend chooses
-  what the prefix is: a life of the model driven on the headless engine (a random one of the stretch's prepared lives)
-  or a TAS prefix; the client never knows the difference.
+- GET  /v1/game/tasks (token): the task list the client shows for the player to choose from (id, Chinese name, where
+  on the map, speed, countdown, how many hand-overs are ready) and the reference hashes of the game files.
+  /v1/game/stretches is the same list under its 0.1.0 name.
+- POST /v1/game/completions (token): {"type": "completion_request", "task": id, "client_version": v} -> one hand-over of
+  that task: the prefix frames (zlib + base64 of the headerless 8-byte frames, ballrain.tas.save_raw), its sha256, the
+  expected ball position at the hand-over, tolerance, retail replay tries, speed, countdown. Nothing is generated per
+  request: the prefix is one of the task's prepared lives (the least served one; ballrain.play.keeper keeps a stock of
+  fresh lives of the current checkpoint and retires used and outdated ones), or a TAS prefix. 0.1.0 clients send
+  "stretch" for "task".
 - POST /v1/game/records (token, X-Completion-Id): one finished round as a zip (npz + json + .tas), stored under
   runtime/play/records/<forum id>/ and listed in records.jsonl. Never extracted here.
 
 Data the backend decides (runtime/play/, never in git: the prefixes contain TAS frames):
-  stretches.json  {"version": 1, "game_files": {name: sha256}, "stretches": [{"id", "name", "where", "level", "speed",
-                   "countdown", "lives": "<dir relative to runtime/play>", "enabled": true}]}
+  tasks.json  {"version": 2, "game_files": {name: sha256}, "tasks": [{"id", "name", "where", "level", "speed",
+               "countdown", "lives": "<dir relative to runtime/play>", "enabled": true,
+               "generate": {...} (policy tasks: what ballrain.play.keeper generates)}]}
   <lives dir>/index.json  [{"file": "<sha256>.bin", "sha256", "frames", "expect_pos": [x, y, z], ...metadata}]
 Both are re-read when their mtime changes (no restart to change what is served).
 
@@ -69,6 +72,9 @@ PLAY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS completions (
     completion_id TEXT PRIMARY KEY, forum_id INTEGER NOT NULL, stretch TEXT NOT NULL, prefix_sha TEXT NOT NULL,
     created INTEGER NOT NULL, client_version TEXT, records INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS life_served (
+    lives TEXT NOT NULL, sha256 TEXT NOT NULL, served INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (lives, sha256));
 CREATE TABLE IF NOT EXISTS records (
     record_id TEXT PRIMARY KEY, completion_id TEXT NOT NULL, forum_id INTEGER NOT NULL, file TEXT NOT NULL,
     size INTEGER NOT NULL, sha256 TEXT NOT NULL, created INTEGER NOT NULL);
@@ -146,7 +152,7 @@ class PlayApp:
         with self.store.lock:
             self.store.db.executescript(PLAY_SCHEMA)
         self.login = LoginApp(self.pcfg, self.store, None, forum or ForumClient(fcfg), clock=clock, log=self.log)
-        self.stretches = _Cached(cfg.data_dir / "stretches.json")
+        self.tasks = _Cached(cfg.data_dir / "tasks.json")
         self._lives: dict = {}
         self.records_dir = cfg.data_dir / "records"
         self.rng = random.Random()
@@ -187,7 +193,7 @@ class PlayApp:
             return self.login.handle(method, inner + (f"?{u.query}" if u.query else ""), headers, body, client)
         hl = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
         try:
-            if u.path == f"{PATH}/stretches" and method == "GET":
+            if u.path in (f"{PATH}/tasks", f"{PATH}/stretches") and method == "GET":
                 self._auth(hl, client)
                 return self.menu()
             if u.path == f"{PATH}/completions" and method == "POST":
@@ -216,16 +222,20 @@ class PlayApp:
 
     # ------------------------------------------------------------------------------------------ menu
     def _table(self) -> dict:
-        t = self.stretches.get()
+        t = self.tasks.get()
         if not t:
-            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="没有可玩的段落（服务端还没有准备）")
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="没有可玩的任务（服务端还没有准备）")
         return t
 
     def menu(self) -> Response:
         t = self._table()
-        items = [{k: s.get(k) for k in ("id", "name", "where", "level", "speed", "countdown")}
-                 for s in t["stretches"] if s.get("enabled", True) and self._life_list(s)]
-        return _json("stretches", stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN)
+        items = []
+        for s in t["tasks"]:
+            n = len(self._life_list(s)) if s.get("enabled", True) else 0
+            if n:
+                items.append({**{k: s.get(k) for k in ("id", "name", "where", "level", "speed", "countdown")}, "ready": n})
+        # "stretches": the same list for 0.1.0 clients
+        return _json("tasks", tasks=items, stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN)
 
     def _life_list(self, s: dict) -> list:
         d = (self.cfg.data_dir / s["lives"]).resolve()
@@ -234,17 +244,29 @@ class PlayApp:
             c = self._lives[str(d)] = _Cached(d / "index.json")
         return c.get() or []
 
+    def _pick(self, lives_dir: str, lives: list) -> dict:
+        """The least served life (random among equals); its served count goes up (the keeper retires lives by it)."""
+        with self.store.lock:
+            served = {r["sha256"]: r["served"] for r in self.store.q(
+                "SELECT sha256, served FROM life_served WHERE lives = ?", (lives_dir,))}
+            low = min(served.get(x["sha256"], 0) for x in lives)
+            life = self.rng.choice([x for x in lives if served.get(x["sha256"], 0) == low])
+            self.store.q("INSERT INTO life_served (lives, sha256, served, last) VALUES (?, ?, 1, ?) ON CONFLICT(lives, sha256) "
+                         "DO UPDATE SET served = served + 1, last = excluded.last", (lives_dir, life["sha256"], self.store.now()))
+        return life
+
     # ------------------------------------------------------------------------------------------ completions
     def complete(self, acct, body: bytes) -> Response:
         o = P.loads_strict(body, JSON_LIMIT)
-        if not isinstance(o, dict) or o.get("type") != "completion_request" or not isinstance(o.get("stretch"), str):
-            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="type completion_request with a stretch id")
+        tid = o.get("task", o.get("stretch")) if isinstance(o, dict) else None
+        if not isinstance(o, dict) or o.get("type") != "completion_request" or not isinstance(tid, str):
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="type completion_request with a task id")
         t = self._table()
-        s = next((x for x in t["stretches"] if x["id"] == o["stretch"] and x.get("enabled", True)), None)
+        s = next((x for x in t["tasks"] if x["id"] == tid and x.get("enabled", True)), None)
         lives = self._life_list(s) if s else []
         if not lives:
-            raise P.ProtocolError(Reason.BAD_MESSAGE, detail=f"没有这个段落：{o['stretch'][:40]}")
-        life = self.rng.choice(lives)
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail=f"没有这个任务，或者它暂时没有可用的交接：{tid[:40]}")
+        life = self._pick(s["lives"], lives)
         d = (self.cfg.data_dir / s["lives"]).resolve()
         raw = (d / life["file"]).read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
@@ -254,7 +276,7 @@ class PlayApp:
         cv = str(o.get("client_version", ""))[:32]
         self.store.q("INSERT INTO completions (completion_id, forum_id, stretch, prefix_sha, created, client_version) "
                      "VALUES (?, ?, ?, ?, ?, ?)", (cid, int(acct["forum_id"]), s["id"], sha, self.store.now(), cv))
-        return _json("completion", completion_id=cid, stretch=s["id"], level=int(s.get("level", 1)),
+        return _json("completion", completion_id=cid, task=s["id"], stretch=s["id"], level=int(s.get("level", 1)),
                      prefix_frames=int(life["frames"]), prefix_sha256=sha,
                      prefix_zb64=base64.b64encode(zlib.compress(raw, 9)).decode("ascii"),
                      expect_pos=[float(x) for x in life["expect_pos"]], tol=float(s.get("tol", 1e-6)),
@@ -295,7 +317,7 @@ class PlayApp:
                                                       len(body), sha, self.store.now()))
         self.store.q("UPDATE completions SET records = records + 1 WHERE completion_id = ?", (cid,))
         line = {"time": stamp, "record_id": rid, "completion_id": cid, "forum_id": int(acct["forum_id"]),
-                "username": acct["username"], "stretch": row["stretch"], "prefix_sha256": row["prefix_sha"],
+                "username": acct["username"], "task": row["stretch"], "prefix_sha256": row["prefix_sha"],
                 "file": str(f.relative_to(self.cfg.data_dir)).replace("\\", "/"), "size": len(body), "sha256": sha,
                 "files": [i.filename for i in infos]}
         with (self.cfg.data_dir / "records.jsonl").open("a", encoding="utf-8") as fh:

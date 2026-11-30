@@ -1,9 +1,12 @@
-"""Play service (ballrain.play.server): login under /v1/game (mock forum), menu, completions (prefix integrity),
-records (auth, completion ownership, zip checks), no /pool routes."""
+"""Play service (ballrain.play.server): login under /v1/game (mock forum), the task list, completions by task (least
+served life first, prefix integrity, 0.1.0 names), records (auth, completion ownership, zip checks), no /pool routes;
+the keeper's retirement rules (tools/play/keeper.py, no engine)."""
 import base64
 import hashlib
 import io
 import json
+import os
+import sqlite3
 import sys
 import urllib.parse
 import zipfile
@@ -32,17 +35,19 @@ def play(tmp_path):
                                         f'data_dir = "{data.as_posix()}"\n')
     lives = data / "lives" / "a"
     lives.mkdir(parents=True)
-    raw = (b"\x00\x00\x80@" + b"\x01\x00\x00\x00") * 100
-    sha = hashlib.sha256(raw).hexdigest()
-    (lives / f"{sha}.bin").write_bytes(raw)
-    (lives / "index.json").write_text(json.dumps([{"file": f"{sha}.bin", "sha256": sha, "frames": 100,
-                                                   "expect_pos": [1, 2, 3]}]))
-    (data / "stretches.json").write_text(json.dumps({"version": 1, "game_files": {"base.cmo": "0" * 64}, "stretches": [
-        {"id": "a", "name": "测试段", "where": "x", "lives": "lives/a"},
+    idx = []
+    for i in range(3):
+        raw = (bytes([0, 0, 0x80, 0x40]) + bytes([i, 0, 0, 0])) * 100
+        sha = hashlib.sha256(raw).hexdigest()
+        (lives / f"{sha}.bin").write_bytes(raw)
+        idx.append({"file": f"{sha}.bin", "sha256": sha, "frames": 100, "expect_pos": [1, 2, i]})
+    (lives / "index.json").write_text(json.dumps(idx))
+    (data / "tasks.json").write_text(json.dumps({"version": 2, "game_files": {"base.cmo": "0" * 64}, "tasks": [
+        {"id": "a", "name": "测试任务", "where": "x", "lives": "lives/a"},
         {"id": "empty", "name": "空", "where": "y", "lives": "lives/none"}]}, ensure_ascii=False), encoding="utf-8")
     app = PlayApp(load_play_config(tmp_path / "play.toml"))
     app.login.rl.rules = {k: (1000.0, 1000) for k in ("login", "poll_addr", "poll", "public", "badauth", "api", "chunk")}
-    yield app, forum, raw
+    yield app, forum
     forum.shutdown()
 
 
@@ -90,18 +95,28 @@ def zipped(files: dict) -> bytes:
 
 
 def test_flow(play):
-    app, forum, raw = play
-    assert call(app, "GET", "/v1/game/stretches").status == 401
+    app, forum = play
+    assert call(app, "GET", "/v1/game/tasks").status == 401
     assert call(app, "GET", "/pool/login").status == 404
     tok = login(app, forum)
-    r = call(app, "GET", "/v1/game/stretches", token=tok)
-    m = json.loads(r.body)
+    r = call(app, "GET", "/v1/game/tasks", token=tok)
     assert r.status == 200, r.body.decode()
-    assert [s["id"] for s in m["stretches"]] == ["a"] and m["game_files"]
-    c = json.loads(call(app, "POST", "/v1/game/completions", {"type": "completion_request", "stretch": "a"}, token=tok).body)
-    assert zlib.decompress(base64.b64decode(c["prefix_zb64"])) == raw and c["prefix_frames"] == 100
-    assert c["expect_pos"] == [1, 2, 3] and c["speed"] == 0.25
-    assert call(app, "POST", "/v1/game/completions", {"type": "completion_request", "stretch": "empty"}, token=tok).status == 400
+    m = json.loads(r.body)
+    assert [s["id"] for s in m["tasks"]] == ["a"] and m["tasks"][0]["ready"] == 3 and m["game_files"]
+    assert json.loads(call(app, "GET", "/v1/game/stretches", token=tok).body)["stretches"] == m["tasks"]  # 0.1.0 name
+    seen = []
+    for i in range(6):  # least served first: each life once, then each twice
+        body = {"type": "completion_request", ("task" if i % 2 else "stretch"): "a"}  # "stretch": 0.1.0 clients
+        r = call(app, "POST", "/v1/game/completions", body, token=tok)
+        assert r.status == 200, r.body.decode()
+        c = json.loads(r.body)
+        raw = zlib.decompress(base64.b64decode(c["prefix_zb64"]))
+        assert hashlib.sha256(raw).hexdigest() == c["prefix_sha256"] and c["prefix_frames"] == 100
+        assert c["task"] == c["stretch"] == "a" and c["speed"] == 0.25
+        seen.append(c["expect_pos"][2])
+    assert sorted(seen[:3]) == [0, 1, 2] and sorted(seen[3:]) == [0, 1, 2]
+    assert sorted(r["served"] for r in app.store.q("SELECT served FROM life_served")) == [2, 2, 2]
+    assert call(app, "POST", "/v1/game/completions", {"type": "completion_request", "task": "empty"}, token=tok).status == 400
     good = zipped({"round.npz": b"x", "round.json": b"{}", "round.tas": b"t"})
     h = {"X-Completion-Id": c["completion_id"]}
     assert call(app, "POST", "/v1/game/records", good, headers=h).status == 401
@@ -109,7 +124,38 @@ def test_flow(play):
     assert r.status == 200, r.body
     assert len(list((app.cfg.data_dir / "records").rglob("*.zip"))) == 1
     line = json.loads((app.cfg.data_dir / "records.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert line["stretch"] == "a" and line["files"] == ["round.npz", "round.json", "round.tas"]
+    assert line["task"] == "a" and line["files"] == ["round.npz", "round.json", "round.tas"]
     for bad in (b"not a zip", zipped({"../evil.npz": b"x"}), zipped({"a.exe": b"x"})):
         assert call(app, "POST", "/v1/game/records", bad, token=tok, headers=h).status == 400
     assert call(app, "POST", "/v1/game/records", good, token=tok, headers={"X-Completion-Id": "unknown-id-123"}).status == 400
+
+
+def test_keeper_retires(tmp_path, monkeypatch):
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "play"))
+    import keeper
+    monkeypatch.setattr(keeper, "DATA", tmp_path)
+    ck = tmp_path / "ck"
+    ck.mkdir()
+    (ck / "m-ckpt_1.pt").write_bytes(b"old")
+    new = ck / "m-ckpt_2.pt"
+    new.write_bytes(b"new")
+    os.utime(new, (2e9, 2e9))  # the newest match is the current checkpoint
+    d = tmp_path / "lives" / "t"
+    d.mkdir(parents=True)
+    lives = []
+    for i, name in enumerate(["m-ckpt_1.pt"] * 2 + ["m-ckpt_2.pt"] * 3):
+        (d / f"{i}.bin").write_bytes(b"x")
+        lives.append({"file": f"{i}.bin", "sha256": f"{i:064x}", "kind": "policy", "ckpt": name})
+    (d / "index.json").write_text(json.dumps(lives))
+    con = sqlite3.connect(tmp_path / "state.sqlite3")
+    con.execute("CREATE TABLE life_served (lives TEXT, sha256 TEXT, served INTEGER, last INTEGER)")
+    con.execute("INSERT INTO life_served VALUES ('lives/t', ?, 3, 0)", (f"{4:064x}",))  # served out
+    con.commit()
+    con.close()
+    task = {"id": "t", "lives": "lives/t", "generate": {"ckpt": str(ck / "m-ckpt_*.pt"), "handover_s": 1, "fresh": 2,
+                                                        "max_served": 3}}
+    assert keeper.tend(task, batch=1, grace=0.0) == 0  # 2 fresh lives of ckpt_2 (2, 3): nothing to generate
+    left = [x["file"] for x in json.loads((d / "index.json").read_text())]
+    assert left == ["2.bin", "3.bin"]  # the served-out life 4 and the old checkpoint's 0, 1 retired
+    keeper.sweep(d, 0.0)
+    assert sorted(p.name for p in (d / "retired").iterdir()) == ["0.bin", "1.bin", "4.bin"]
