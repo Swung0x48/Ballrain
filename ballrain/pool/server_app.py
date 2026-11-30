@@ -159,6 +159,10 @@ PREFETCH_TASKS_PER_INSTANCE = 3  # task_prefetch_v1: open tasks per instance (pl
 
 
 class PoolApp:
+    # the public path of the login pages and cookies (ballrain.play.server serves the same login under its own path,
+    # translating its request paths to /pool/... before handle())
+    PATH = "/pool"
+
     def __init__(self, cfg: PoolConfig, store: Store, policies: PolicySource, forum: ForumClient,
                  clock=time.time, rate_rules: dict | None = None, monotonic=time.monotonic, log=None):
         self.cfg, self.store, self.policies, self.forum = cfg, store, policies, forum
@@ -341,7 +345,7 @@ class PoolApp:
             code = new_user_code()
             self.store.add_login(lid, sec, code)
             return _json("login_started", login_id=lid, poll_secret=sec,
-                         browser_url=f"{self.cfg.public_base_url}/pool/login?login={lid}", user_code=code,
+                         browser_url=f"{self.cfg.public_base_url}{self.PATH}/login?login={lid}", user_code=code,
                          expires_in_s=self.cfg.login_ttl_s, poll_s=2)
         row = self.store.login(msg["login_id"])
         if row is None or not hmac.compare_digest(row["poll_hash"], sha_hex(msg["poll_secret"])):
@@ -365,7 +369,7 @@ class PoolApp:
             return self._page("论坛登录暂不可用", "<p>网关还没有配置论坛应用。</p>", 503)
         state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         self.store.add_state(state, nonce, login_id)
-        ck = (f"{COOKIE}={nonce}; Path=/pool/oauth/callback; Max-Age={self.cfg.login_ttl_s}; HttpOnly; SameSite=Lax"
+        ck = (f"{COOKIE}={nonce}; Path={self.PATH}/oauth/callback; Max-Age={self.cfg.login_ttl_s}; HttpOnly; SameSite=Lax"
               + ("; Secure" if self.cfg.secure_cookies else ""))
         return Response(302, b"", "text/plain; charset=utf-8",
                         [("Location", self.forum.authorize_url(state)), ("Set-Cookie", ck), ("Cache-Control", "no-store")])
@@ -386,8 +390,8 @@ class PoolApp:
         return self._page("Ballrain 算力池：登录",
                           "<p>用 Ballance 社区论坛账号登录，领取算力池令牌。</p>"
                           "<p>领取条件：{c}。网关只保存论坛用户 ID、用户名和昵称，"
-                          "不保存邮箱。</p><p><a href=\"/pool/login?go=1\">用论坛账号登录</a></p>"
-                          .format(c=html.escape(self._rules().describe())))
+                          "不保存邮箱。</p><p><a href=\"{p}/login?go=1\">用论坛账号登录</a></p>"
+                          .format(c=html.escape(self._rules().describe()), p=self.PATH))
 
     def _rules(self):
         from .server_oauth import EligibilityRules
@@ -411,9 +415,9 @@ class PoolApp:
         the login). Someone who sends a player their own login link gets this page, not the player's token."""
         cn, bc = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         self.store.set_login_confirm(lid, cn, bc)
-        ck = (f"{LOGIN_COOKIE}={bc}; Path=/pool/login; Max-Age={self.cfg.login_ttl_s}; HttpOnly; SameSite=Strict"
+        ck = (f"{LOGIN_COOKIE}={bc}; Path={self.PATH}/login; Max-Age={self.cfg.login_ttl_s}; HttpOnly; SameSite=Strict"
               + ("; Secure" if self.cfg.secure_cookies else ""))
-        href = html.escape(f"/pool/login?login={lid}&confirm={cn}")
+        href = html.escape(f"{self.PATH}/login?login={lid}&confirm={cn}")
         r = self._page("Ballrain 算力池：确认登录",
                        "<p>主控程序正在请求用你的论坛账号登录算力池。请核对主控程序上显示的登录代码：</p>"
                        f"<p style=\"font-size:2em;letter-spacing:.15em;font-family:monospace\">{html.escape(code)}</p>"
@@ -489,7 +493,7 @@ class PoolApp:
     def _reason_page(self, reason: dict, status: int) -> Response:
         return self._page("没有领到令牌", f"<p>{html.escape(reason['message'])}</p>"
                                        f"<p style=\"color:#666\">原因码：{html.escape(reason['code'])}</p>"
-                                       "<p><a href=\"/pool/login\">回到登录页</a></p>", status)
+                                       f"<p><a href=\"{self.PATH}/login\">回到登录页</a></p>", status)
 
     # ------------------------------------------------------------------------------------------ hello
     def _check_version(self, v: str):

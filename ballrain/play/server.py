@@ -1,0 +1,337 @@
+"""The hand-over play service (server side): expert players play stretches of level 1 from states our model (or a TAS
+prefix) reached, at 1/4 speed, and their runs come back as training demonstrations.
+
+Public paths (behind the tunnel, under PATH = /v1/game):
+- GET/POST /v1/game/login, GET /v1/game/oauth/callback: the forum login of the pool gateway (ballrain.pool.server_app,
+  same pages, rules and token format), with its own account / token store (runtime/play/state.sqlite3): a play token
+  is not a pool token and logging in here does not end a pool login.
+- GET  /v1/game/stretches (token): the menu (id, Chinese name, where on the map, speed, countdown) and the reference
+  hashes of the game files the replays were checked with.
+- POST /v1/game/completions (token): {"type": "completion_request", "stretch": id, "client_version": v} -> one
+  hand-over: the prefix frames (zlib + base64 of the headerless 8-byte frames, ballrain.tas.save_raw), its sha256, the
+  expected ball position at the hand-over, tolerance, retail replay tries, speed, countdown. The backend chooses
+  what the prefix is: a life of the model driven on the headless engine (a random one of the stretch's prepared lives)
+  or a TAS prefix; the client never knows the difference.
+- POST /v1/game/records (token, X-Completion-Id): one finished round as a zip (npz + json + .tas), stored under
+  runtime/play/records/<forum id>/ and listed in records.jsonl. Never extracted here.
+
+Data the backend decides (runtime/play/, never in git: the prefixes contain TAS frames):
+  stretches.json  {"version": 1, "game_files": {name: sha256}, "stretches": [{"id", "name", "where", "level", "speed",
+                   "countdown", "lives": "<dir relative to runtime/play>", "enabled": true}]}
+  <lives dir>/index.json  [{"file": "<sha256>.bin", "sha256", "frames", "expect_pos": [x, y, z], ...metadata}]
+Both are re-read when their mtime changes (no restart to change what is served).
+
+Run: python -m ballrain.play.server serve [--config runtime/play/config.toml]. config.toml:
+  [play]
+  public_base_url = "https://ballrain.swung0x48.com"
+  port = 8097
+  forum_config = "runtime/pool/config.toml"   # the forum application (client id / secret) is read from its [forum]
+  redirect_uri = "https://ballrain.swung0x48.com/v1/game/oauth/callback"   # registered at the forum
+  min_account_days / min_replies: as the pool's [eligibility] unless set here
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import dataclasses
+import hashlib
+import io
+import json
+import random
+import re
+import secrets
+import sys
+import threading
+import time
+import tomllib
+import zipfile
+import zlib
+from pathlib import Path
+
+from ballrain.pool import protocol as P
+from ballrain.pool.reasons import Reason, payload
+from ballrain.pool.server_app import PoolApp, Response, _error, _safe_error, make_server
+from ballrain.pool.server_config import load_config
+from ballrain.pool.server_oauth import ForumClient
+from ballrain.pool.server_store import Store
+
+PATH = "/v1/game"
+CLIENT_MIN = "0.1.0"
+MAX_RECORD = 16 * 1024 * 1024  # one round: npz ~0.2-1 MB, .tas, json
+MAX_UNZIPPED = 96 * 1024 * 1024
+JSON_LIMIT = 16 * 1024
+RECORD_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,120}")
+RECORD_EXT = (".npz", ".json", ".tas", ".txt")
+ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+REPO = Path(__file__).resolve().parents[2]
+
+PLAY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS completions (
+    completion_id TEXT PRIMARY KEY, forum_id INTEGER NOT NULL, stretch TEXT NOT NULL, prefix_sha TEXT NOT NULL,
+    created INTEGER NOT NULL, client_version TEXT, records INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS records (
+    record_id TEXT PRIMARY KEY, completion_id TEXT NOT NULL, forum_id INTEGER NOT NULL, file TEXT NOT NULL,
+    size INTEGER NOT NULL, sha256 TEXT NOT NULL, created INTEGER NOT NULL);
+"""
+
+
+def _json(kind: str, **fields) -> Response:
+    """A play message (not one of the pool protocol's): {"protocol": 1, "type": kind, ...}."""
+    body = json.dumps({"protocol": P.PROTOCOL_VERSION, "type": kind, **fields}, ensure_ascii=False).encode("utf-8")
+    return Response(200, body, headers=[("Cache-Control", "no-store")])
+
+
+class LoginApp(PoolApp):
+    """The pool gateway's login (pages, OAuth, tokens) under PATH."""
+    PATH = PATH
+
+
+class _Cached:
+    """A JSON file re-read when its mtime changes."""
+
+    def __init__(self, path: Path):
+        self.path, self._m, self._v, self._l = Path(path), None, None, threading.Lock()
+
+    def get(self):
+        with self._l:
+            try:
+                m = self.path.stat().st_mtime_ns
+            except FileNotFoundError:
+                return None
+            if m != self._m:
+                self._v, self._m = json.loads(self.path.read_text(encoding="utf-8")), m
+            return self._v
+
+
+@dataclasses.dataclass
+class PlayConfig:
+    data_dir: Path
+    public_base_url: str
+    redirect_uri: str
+    forum_config: Path
+    port: int = 8097
+    host: str = "127.0.0.1"
+    eligibility: dict = dataclasses.field(default_factory=dict)
+
+
+def load_play_config(path) -> PlayConfig:
+    path = Path(path)
+    raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    pl = raw.get("play", {})
+    public = str(pl.get("public_base_url", "http://127.0.0.1:8097")).rstrip("/")
+    data = Path(pl.get("data_dir", "runtime/play"))
+    fc = Path(pl.get("forum_config", "runtime/pool/config.toml"))
+    return PlayConfig(data_dir=data if data.is_absolute() else REPO / data, public_base_url=public,
+                      redirect_uri=str(pl.get("redirect_uri", f"{public}{PATH}/oauth/callback")),
+                      forum_config=fc if fc.is_absolute() else REPO / fc, port=int(pl.get("port", 8097)),
+                      host=str(pl.get("host", "127.0.0.1")), eligibility=dict(raw.get("eligibility", {})))
+
+
+class PlayApp:
+    def __init__(self, cfg: PlayConfig, forum: ForumClient | None = None, log=None, clock=time.time):
+        self.cfg = cfg
+        self.log = log or (lambda m: None)
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        pc = load_config(cfg.forum_config, pool_dir=cfg.data_dir)  # [forum] (+ eligibility) of the pool's config
+        fcfg = dataclasses.replace(pc.forum, redirect_uri=cfg.redirect_uri,
+                                   debug_log=str(cfg.data_dir / "forum-debug.jsonl") if pc.forum.debug_log else None)
+        el = pc.eligibility
+        if cfg.eligibility and el is not None:
+            el = dataclasses.replace(el, **cfg.eligibility)
+        self.pcfg = dataclasses.replace(pc, pool_dir=cfg.data_dir, public_base_url=cfg.public_base_url, forum=fcfg,
+                                        eligibility=el, min_client_version=CLIENT_MIN,
+                                        trust_forwarded=cfg.public_base_url.startswith("https://") or pc.trust_forwarded,
+                                        learner_hub="", feature_module=None)
+        self.store = Store(cfg.data_dir / "state.sqlite3", clock=clock)
+        with self.store.lock:
+            self.store.db.executescript(PLAY_SCHEMA)
+        self.login = LoginApp(self.pcfg, self.store, None, forum or ForumClient(fcfg), clock=clock, log=self.log)
+        self.stretches = _Cached(cfg.data_dir / "stretches.json")
+        self._lives: dict = {}
+        self.records_dir = cfg.data_dir / "records"
+        self.rng = random.Random()
+
+    # the HTTP layer (ballrain.pool.server_app.serve) calls body_limit, preauth and handle -----------------------
+    @staticmethod
+    def _inner(path: str) -> str | None:
+        """/v1/game/<x> -> /pool/<x> for the login routes, None otherwise."""
+        if path in (f"{PATH}/login", f"{PATH}/oauth/callback"):
+            return "/pool" + path[len(PATH):]
+        return None
+
+    def body_limit(self, method: str, path: str) -> int:
+        if method != "POST":
+            return 0
+        inner = self._inner(path)
+        if inner is not None:
+            return PoolApp.body_limit(method, inner)
+        return {f"{PATH}/completions": JSON_LIMIT, f"{PATH}/records": MAX_RECORD}.get(path, 0)
+
+    def preauth(self, method, path, headers, client=""):
+        if path not in (f"{PATH}/completions", f"{PATH}/records") or self.body_limit(method, path) == 0:
+            return None
+        try:
+            self._auth(headers, client)
+        except P.ProtocolError as e:
+            return _safe_error(e.payload)
+        return None
+
+    def handle(self, method: str, target: str, headers: dict, body: bytes = b"", client: str = "") -> Response:
+        import urllib.parse
+        try:
+            u = urllib.parse.urlsplit(target)
+        except ValueError:
+            return _error(payload(Reason.BAD_MESSAGE, detail="request target"), 400)
+        inner = self._inner(u.path)
+        if inner is not None:
+            return self.login.handle(method, inner + (f"?{u.query}" if u.query else ""), headers, body, client)
+        hl = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        try:
+            if u.path == f"{PATH}/stretches" and method == "GET":
+                self._auth(hl, client)
+                return self.menu()
+            if u.path == f"{PATH}/completions" and method == "POST":
+                _, acct = self._auth(hl, client)
+                return self.complete(acct, body)
+            if u.path == f"{PATH}/records" and method == "POST":
+                _, acct = self._auth(hl, client)
+                return self.record(acct, hl, body)
+            if u.path in (PATH, f"{PATH}/") and method == "GET":
+                return self.login._page("Ballrain 试玩", "<p>这是 Ballrain 试玩工具的服务端。请用试玩工具登录。</p>"
+                                        f"<p><a href=\"{PATH}/login\">用论坛账号登录</a></p>")
+            return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
+        except P.ProtocolError as e:
+            return _safe_error(e.payload)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"internal error on {method} {u.path[:80]}: {type(e).__name__}: {str(e)[:200]}")
+            return _safe_error(lambda: payload(Reason.INTERNAL_ERROR), 500)
+
+    def _auth(self, headers, client):
+        headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        if self.pcfg.trust_forwarded and headers.get("cf-connecting-ip"):
+            client = headers["cf-connecting-ip"][:64]
+        tok, acct = self.login._auth(headers, client)
+        self.login._limit("api", f"acct:{acct['forum_id']}")
+        return tok, acct
+
+    # ------------------------------------------------------------------------------------------ menu
+    def _table(self) -> dict:
+        t = self.stretches.get()
+        if not t:
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="没有可玩的段落（服务端还没有准备）")
+        return t
+
+    def menu(self) -> Response:
+        t = self._table()
+        items = [{k: s.get(k) for k in ("id", "name", "where", "level", "speed", "countdown")}
+                 for s in t["stretches"] if s.get("enabled", True) and self._life_list(s)]
+        return _json("stretches", stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN)
+
+    def _life_list(self, s: dict) -> list:
+        d = (self.cfg.data_dir / s["lives"]).resolve()
+        c = self._lives.get(str(d))
+        if c is None:
+            c = self._lives[str(d)] = _Cached(d / "index.json")
+        return c.get() or []
+
+    # ------------------------------------------------------------------------------------------ completions
+    def complete(self, acct, body: bytes) -> Response:
+        o = P.loads_strict(body, JSON_LIMIT)
+        if not isinstance(o, dict) or o.get("type") != "completion_request" or not isinstance(o.get("stretch"), str):
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="type completion_request with a stretch id")
+        t = self._table()
+        s = next((x for x in t["stretches"] if x["id"] == o["stretch"] and x.get("enabled", True)), None)
+        lives = self._life_list(s) if s else []
+        if not lives:
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail=f"没有这个段落：{o['stretch'][:40]}")
+        life = self.rng.choice(lives)
+        d = (self.cfg.data_dir / s["lives"]).resolve()
+        raw = (d / life["file"]).read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        if sha != life["sha256"] or len(raw) != 8 * int(life["frames"]):
+            raise RuntimeError(f"prefix {life['file']} does not match its index entry")
+        cid = secrets.token_urlsafe(18)
+        cv = str(o.get("client_version", ""))[:32]
+        self.store.q("INSERT INTO completions (completion_id, forum_id, stretch, prefix_sha, created, client_version) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", (cid, int(acct["forum_id"]), s["id"], sha, self.store.now(), cv))
+        return _json("completion", completion_id=cid, stretch=s["id"], level=int(s.get("level", 1)),
+                     prefix_frames=int(life["frames"]), prefix_sha256=sha,
+                     prefix_zb64=base64.b64encode(zlib.compress(raw, 9)).decode("ascii"),
+                     expect_pos=[float(x) for x in life["expect_pos"]], tol=float(s.get("tol", 1e-6)),
+                     replay_tries=int(s.get("replay_tries", 4)), speed=float(s.get("speed", 0.25)),
+                     countdown=float(s.get("countdown", 2)), delta_ms=float(s.get("delta_ms", 3.7878787517547607)))
+
+    # ------------------------------------------------------------------------------------------ records
+    def record(self, acct, headers: dict, body: bytes) -> Response:
+        cid = headers.get("x-completion-id", "")
+        row = self.store.one("SELECT * FROM completions WHERE completion_id = ?", (cid,)) if ID_RE.fullmatch(cid) else None
+        if row is None or int(row["forum_id"]) != int(acct["forum_id"]):
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="未知的交接编号（X-Completion-Id）")
+        if row["records"] >= 50:
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="这次交接的记录太多了")
+        try:
+            z = zipfile.ZipFile(io.BytesIO(body))
+            infos = z.infolist()
+        except zipfile.BadZipFile:
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="记录不是 zip 文件")
+        total = 0
+        for i in infos:
+            n = i.filename
+            if (not RECORD_NAME.fullmatch(n) or n.startswith(".") or not n.endswith(RECORD_EXT)
+                    or i.flag_bits & 0x1 or len(infos) > 16):
+                raise P.ProtocolError(Reason.BAD_MESSAGE, detail=f"记录里有不认识的文件：{n[:60]}")
+            total += i.file_size
+        if total > MAX_UNZIPPED or z.testzip() is not None:
+            raise P.ProtocolError(Reason.BAD_MESSAGE, detail="记录损坏或太大")
+        rid = secrets.token_urlsafe(12)
+        d = self.records_dir / str(int(acct["forum_id"]))
+        d.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.store.now()))
+        f = d / f"{stamp}_{row['stretch']}_{cid[:10]}_{rid}.zip"
+        f.write_bytes(body)
+        sha = hashlib.sha256(body).hexdigest()
+        self.store.q("INSERT INTO records (record_id, completion_id, forum_id, file, size, sha256, created) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?)", (rid, cid, int(acct["forum_id"]), str(f.relative_to(self.cfg.data_dir)),
+                                                      len(body), sha, self.store.now()))
+        self.store.q("UPDATE completions SET records = records + 1 WHERE completion_id = ?", (cid,))
+        line = {"time": stamp, "record_id": rid, "completion_id": cid, "forum_id": int(acct["forum_id"]),
+                "username": acct["username"], "stretch": row["stretch"], "prefix_sha256": row["prefix_sha"],
+                "file": str(f.relative_to(self.cfg.data_dir)).replace("\\", "/"), "size": len(body), "sha256": sha,
+                "files": [i.filename for i in infos]}
+        with (self.cfg.data_dir / "records.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+        self.log(f"record {rid} from {acct['forum_id']} ({row['stretch']}, {len(body)} bytes)")
+        return _json("record_ok", record_id=rid, size=len(body))
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Ballrain hand-over play service")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--config", default=str(REPO / "runtime/play/config.toml"))
+    s.add_argument("--port", type=int, default=None)
+    a = ap.parse_args(argv)
+    cfg = load_play_config(a.config)
+    if a.port:
+        cfg.port = a.port
+    logf = (cfg.data_dir / "server.log")
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+
+    def log(m):
+        with logf.open("a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + m + "\n")
+    app = PlayApp(cfg, log=log)
+    srv = make_server(app, cfg.host, cfg.port)
+    log(f"serving {PATH} on {cfg.host}:{cfg.port} ({cfg.public_base_url})")
+    print(f"serving {PATH} on {cfg.host}:{cfg.port}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

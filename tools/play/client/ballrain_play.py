@@ -1,0 +1,641 @@
+"""Ballrain 试玩工具（玩家端）：从服务端领一个交接点（模型或 TAS 开到的状态），正式版游戏回放到那一帧，然后交给玩家的键盘，
+按 1/4 速度玩；每局逐帧记录，自动上传。
+
+Runs from the portable package (BallrainPlay.cmd -> runtime/python.exe -I app/ballrain_play.py) or from the repo
+(.venv python, tests). Everything it writes is under <BALLRAIN_WORK_DIR or ~/.ballrain>/play/:
+  config.json   the player's Ballance folder, the server address
+  token         the play token (forum login)
+  game/         the player's own Ballance files, copied once, with BML+ 0.3.12, BallancePlayer and BallrainIO on top
+  cache/        downloaded prefixes (<sha256>.bin)
+  runs/<stamp>_<stretch>_<n>/   one round: round.npz, round.json, round.tas (+ the game's run dir files)
+  outbox/       zips not uploaded yet (sent again at the next start)
+  logs/
+Records hold no absolute paths and no Windows user name.
+
+Keys: arrows, Shift (+left/right = camera), Space, Q, Esc, Enter go to the game as in Ballance; F5 = a new hand-over of
+the same stretch; F10 = back to the menu. The keyboard is read globally (GetAsyncKeyState): don't type in other
+programs while playing.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+import zipfile
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if (HERE / "ballrain").is_dir():  # the package: app/ballrain
+    sys.path.insert(0, str(HERE))
+else:  # the repo: tools/play/client -> repo root
+    sys.path.insert(0, str(HERE.parents[2]))
+
+import numpy as np  # noqa: E402
+
+VERSION = "0.1.0"
+DEFAULT_SERVER = "https://ballrain.swung0x48.com"
+API = "/v1/game"
+PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
+DELTA = np.float32(3.7878787517547607)
+
+
+def work_root() -> Path:
+    w = os.environ.get("BALLRAIN_WORK_DIR")
+    return Path(w).expanduser() if w else Path.home() / ".ballrain"
+
+
+PLAY = work_root() / "play"
+
+
+# ================================================================================================ console helpers
+def say(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+def load_cfg() -> dict:
+    p = PLAY / "config.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_cfg(c: dict) -> None:
+    PLAY.mkdir(parents=True, exist_ok=True)
+    (PLAY / "config.json").write_text(json.dumps(c, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+# ================================================================================================ server
+class ServerError(Exception):
+    pass
+
+
+class Api:
+    def __init__(self, base: str, token: str | None):
+        self.base, self.token = base.rstrip("/"), token
+
+    def _req(self, method: str, path: str, body: bytes | None = None, ctype="application/json", headers=None,
+             auth=True, timeout=60.0) -> dict:
+        h = {"User-Agent": f"BallrainPlay/{VERSION}", "Accept": "application/json"}
+        if body is not None:
+            h["Content-Type"] = ctype
+        if auth and self.token:
+            h["Authorization"] = f"Bearer {self.token}"
+        h.update(headers or {})
+        req = urllib.request.Request(self.base + API + path, data=body, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = r.read(8 << 20)
+        except urllib.error.HTTPError as e:
+            data = e.read(1 << 16)
+            try:
+                o = json.loads(data)
+                rs = o.get("reason") or {}
+                raise ServerError(f"{rs.get('message') or rs.get('code') or e.code}（{rs.get('code', e.code)}）") from None
+            except ValueError:
+                raise ServerError(f"服务端返回 HTTP {e.code}") from None
+        except (urllib.error.URLError, OSError, TimeoutError) as e:
+            raise ServerError(f"连不上服务端：{getattr(e, 'reason', e)}") from None
+        return json.loads(data)
+
+    def post_json(self, path, obj, **kw):
+        return self._req("POST", path, json.dumps({"protocol": 1, **obj}).encode("utf-8"), **kw)
+
+
+def login(api: Api) -> str:
+    o = api.post_json("/login", {"type": "login_start", "client_version": VERSION}, auth=False)
+    if o.get("type") != "login_started":
+        raise ServerError(f"登录失败：{o}")
+    say("")
+    say("用 Ballance 论坛账号登录。浏览器会打开登录页，请核对页面上的登录代码和这里的一样：")
+    say(f"    登录代码：{o['user_code']}")
+    say(f"    如果浏览器没有自动打开，请手动打开：{o['browser_url']}")
+    try:
+        webbrowser.open(o["browser_url"])
+    except Exception:  # noqa: BLE001
+        pass
+    t_end = time.time() + float(o.get("expires_in_s", 600))
+    while time.time() < t_end:
+        time.sleep(float(o.get("poll_s", 2)))
+        r = api.post_json("/login", {"type": "login_poll", "login_id": o["login_id"], "poll_secret": o["poll_secret"]},
+                          auth=False)
+        st = r.get("status")
+        if st == "ok":
+            tok = r["token"]
+            (PLAY / "token").write_text(tok, encoding="ascii")
+            u = r.get("user") or {}
+            say(f"登录成功：{u.get('nickname') or u.get('username')}")
+            return tok
+        if st in ("refused", "expired"):
+            rs = r.get("reason") or {}
+            raise ServerError(f"没有登录成功：{rs.get('message', st)}")
+    raise ServerError("登录超时，请重试")
+
+
+# ================================================================================================ game copy
+OVERLAY = "overlay"  # in the package: the files we put on top of the player's game (BML+, BallancePlayer, BallrainIO)
+SKIP_TOP = {"ModLoader", "help"}
+SKIP_FILES = {"BuildingBlocks/BMLPlus.dll", "BuildingBlocks/BML.dll", "BuildingBlocks/Hooks.dll", "BuildingBlocks/Hooks.json",
+              "BuildingBlocks/AngelScript.dll", "Bin/Player.exe", "Bin/Player.ini", "Player.ini"}
+COPY_DIRS = ("3D Entities", "Sounds", "Textures", "Text", "Managers", "Plugins", "RenderEngines", "BuildingBlocks", "Bin")
+COPY_FILES = ("base.cmo", "Database.tdb")
+NON_GAME_DLLS = {"gamenetworkingsockets.dll", "abseil_dll.dll", "libcrypto-3.dll", "libprotobuf.dll"}
+CHECK_FILES = ("base.cmo", "Database.tdb", "3D Entities/Level/Level_01.NMO", "Bin/VxMath.dll", "Bin/CK2.dll",
+               "BuildingBlocks/physics_RT.dll")
+
+
+def sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def overlay_dir() -> Path:
+    for d in (HERE.parent / OVERLAY, HERE / OVERLAY):
+        if d.is_dir():
+            return d
+    raise SystemExit("找不到 overlay 文件夹（试玩包不完整）")
+
+
+def check_ballance_dir(src: Path) -> str | None:
+    if not (src / "base.cmo").is_file() or not (src / "3D Entities").is_dir():
+        return f"{src} 不像是 Ballance 的安装目录（没有 base.cmo 或 3D Entities）"
+    phys = src / "BuildingBlocks" / "physics_RT.dll"
+    if not phys.is_file():
+        return f"{src} 里没有 BuildingBlocks/physics_RT.dll"
+    if sha256(phys) != PHYSICS_RT_SHA256:
+        return "BuildingBlocks/physics_RT.dll 不是 2002 原版（可能被 mod 或补丁替换过），试玩需要原版物理"
+    return None
+
+
+def setup_game(src: Path) -> Path:
+    """Copy the player's own Ballance files into PLAY/game (never touching src), then our overlay on top."""
+    err = check_ballance_dir(src)
+    if err:
+        raise SystemExit(err)
+    dst = PLAY / "game"
+    if dst.exists():
+        shutil.rmtree(dst)
+    tmp = PLAY / "game.tmp"
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    n = 0
+    for f in COPY_FILES:
+        shutil.copy2(src / f, tmp / f)
+        n += 1
+    for d in COPY_DIRS:
+        if not (src / d).is_dir():
+            if d in ("Plugins", "RenderEngines", "Managers", "BuildingBlocks", "Bin", "3D Entities"):
+                raise SystemExit(f"{src} 缺少 {d} 文件夹")
+            continue
+        for p in (src / d).rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(src).as_posix()
+            if rel in SKIP_FILES or p.suffix.lower() in (".log",) or p.name.lower() in NON_GAME_DLLS:
+                continue
+            if d == "Bin" and p.parent != src / "Bin":
+                continue  # only Bin's own files
+            q = tmp / rel
+            q.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, q)
+            n += 1
+    ov = overlay_dir()
+    for p in ov.rglob("*"):
+        if p.is_file():
+            q = tmp / p.relative_to(ov)
+            q.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, q)
+    tmp.rename(dst)
+    say(f"已复制 {n} 个游戏文件到 {dst}，并装上 BML+ / BallancePlayer / BallrainIO")
+    return dst
+
+
+def game_hashes(game: Path) -> dict:
+    return {f: (sha256(game / f) if (game / f).is_file() else None) for f in CHECK_FILES}
+
+
+# ================================================================================================ keyboard
+VK = {"up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27, "shift": 0x10, "space": 0x20, "q": 0x51,
+      "esc": 0x1B, "enter": 0x0D, "f5": 0x74, "f10": 0x79}
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+KEYBOARD_OFF = False
+
+
+def key_down(name: str) -> bool:
+    return False if KEYBOARD_OFF else bool(_user32.GetAsyncKeyState(VK[name]) & 0x8000)
+
+
+def read_game_keys(tas) -> int:
+    k = 0
+    for name, bit in (("up", tas.KEY_UP), ("down", tas.KEY_DOWN), ("left", tas.KEY_LEFT), ("right", tas.KEY_RIGHT),
+                      ("shift", tas.KEY_SHIFT), ("space", tas.KEY_SPACE), ("q", tas.KEY_Q), ("esc", tas.KEY_ESC),
+                      ("enter", tas.KEY_ENTER)):
+        if key_down(name):
+            k |= bit
+    return k
+
+
+class Edge:
+    def __init__(self, name):
+        self.name, self.prev = name, key_down(name)
+
+    def __call__(self) -> bool:
+        now = key_down(self.name)
+        hit = now and not self.prev
+        self.prev = now
+        return hit
+
+
+def wait_until(t_due: float) -> None:
+    while True:
+        d = t_due - time.perf_counter()
+        if d <= 0:
+            return
+        if d > 0.0016:
+            time.sleep(d - 0.0006)
+
+
+# ================================================================================================ one round
+FIELDS = ("frames_done", "ball_pos", "ball_vel", "keys", "cam_ref", "n_contacts", "sr_ms", "sector", "ball_type",
+          "ball_found", "wall_s", "act_ms")
+DTYPES = (np.int64, np.float64, np.float64, np.int32, np.float32, np.int16, np.float64, np.int16, np.uint8, bool,
+          np.float64, np.float32)
+STOP = ("BallOff", "LevelFinish", "GameOver")
+
+
+def ball_pos(s):
+    o = s.tracker.obs
+    b = o.ball if o is not None else None
+    return np.asarray(b["pos"], np.float64) if (b is not None and b["found"]) else np.full(3, np.nan)
+
+
+def snapshot(s, keys: int, t_wall: float, act_ms: float) -> tuple:
+    o = s.tracker.obs
+    b = o.ball if o is not None else None
+    found = bool(b is not None and b["found"])
+    pos = np.asarray(b["pos"], np.float64) if found else np.full(3, np.nan)
+    vel = (np.asarray(b["speed"], np.float64) + np.asarray(b["speed_change"], np.float64)) if found else np.full(3, np.nan)
+    btype = int(b["type"]) if b is not None else 255
+    cam = (np.asarray(o.cams["cams"][0]["matrix"], np.float32).reshape(4, 3) if o is not None and o.cams is not None
+           else np.full((4, 3), np.nan, np.float32))
+    nc = (int((o.mind["gap"] < 0.1).sum()) if len(o.mind) else 0) if (o is not None and o.mind is not None) else -1
+    sr = s.tracker.sr_ms
+    return (int(s.frames_done), pos, vel, int(keys), cam, nc, float(sr) if sr is not None else np.nan,
+            int(s.tracker.sector), btype, found, float(t_wall), float(act_ms))
+
+
+def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool):
+    """Launch the game, replay the prefix, compare the hand-over with expect_pos; a different state: a new process
+    (the retail game orders ball-ball contacts per process), up to replay_tries. Returns (session, tries)."""
+    from ballrain import instances, tas
+    from ballrain.client import AgentSession, GameLauncher, SessionConfig
+    os.environ["BALLRAIN_VISIBLE"] = "0" if hidden else "1"
+    if hidden:
+        os.environ.pop("BALLRAIN_AUDIO", None)
+        os.environ.pop("BALLRAIN_FOCUS", None)
+    else:
+        os.environ["BALLRAIN_AUDIO"] = "1"
+        os.environ["BALLRAIN_FOCUS"] = "1"
+    os.environ["BALLRAIN_NOFOCUS"] = "0"
+    instances.LAUNCH_RECIPE = instances.launch_direct
+    gc = instances.get_copy("game", PLAY)
+    if instances.running_in_copy(gc):
+        raise SystemExit("试玩用的游戏已经在运行，请先关掉它")
+    expect = np.asarray(comp["expect_pos"], np.float64)
+    n_pref = int(comp["prefix_frames"])
+    tries = []
+    for j in range(int(comp.get("replay_tries", 4))):
+        d = run_dir / f"game{j}"
+        sc = SessionConfig(level=int(comp.get("level", 1)), out_dir=d, copy="game", timeout_ms=30 * 60 * 1000,
+                           max_frames=400000, skip_render=False, prefix=prefix, trace=False, launch="direct")
+        s = AgentSession(sc, GameLauncher("game", runtime=PLAY, recipe=instances.launch_direct))
+        t0 = time.perf_counter()
+        s.start()
+        # the intro as BallanceEnv._intro (after a prefix past the spawn it has nothing to do)
+        if not s.tracker.flags.started:
+            s.run_until(0, ["StartLevel"], DELTA)
+        if int(comp.get("level", 1)) == 1 and not s.tracker.flags.cam_nav and not s.ended:
+            pulse = tas.make_frames([DELTA, DELTA], [tas.KEY_Q, 0])
+            for _ in range(200):
+                if s.ended or s.tracker.flags.cam_nav or s.tracker.flags.ball_nav:
+                    break
+                s.act(pulse, repeat=1, stop=["CamNavActive", "BallNavActive", "GameOver"])
+        if not s.tracker.flags.ball_nav and not s.ended:
+            s.run_until(0, ["BallNavActive", "GameOver", "LevelFinish"], DELTA)
+        p = ball_pos(s)
+        dev = float(np.max(np.abs(p - expect))) if np.isfinite(p).all() else float("inf")
+        ok = int(s.frames_done) == n_pref and dev <= float(comp.get("tol", 1e-6))
+        tries.append({"try": j, "frame": int(s.frames_done), "max_abs_dev": dev, "wall_s": round(time.perf_counter() - t0, 1)})
+        say(f"  回放第 {j + 1} 次：帧 {s.frames_done}/{n_pref}，和交接点偏差 {dev:.3g}，{tries[-1]['wall_s']} 秒"
+            + ("" if ok else "（不一致，换一个新进程）"))
+        if ok or j + 1 == int(comp.get("replay_tries", 4)):
+            return s, tries
+        s.stop()
+        s.close(kill=True)
+    raise RuntimeError("unreachable")
+
+
+def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> dict:
+    from ballrain import tas
+    from ballrain.protocol import Ev
+    from ballrain.transport import PeerGone, Timeout
+    say(f"启动游戏，回放到交接点（{comp['prefix_frames']} 帧）……")
+    s, tries = start_game(comp, prefix, run_dir, args.hidden)
+    k = int(s.frames_done)
+    rows = [snapshot(s, -1, 0.0, 0.0)]
+    sr0 = rows[0][6]
+    speed = float(args.speed if args.speed is not None else comp.get("speed", 0.25))
+    countdown = min(3.0, float(comp.get("countdown", 2)))
+    f5, f10 = Edge("f5"), Edge("f10")
+    say("  准备")
+    for c in range(int(countdown), 0, -1):
+        say(f"  准备 ... {c}")
+        time.sleep(1.0)
+    say("  开始！（F5 = 换一个交接点重来，F10 = 回菜单）")
+    period = (1.0 / (264.0 * speed)) if speed > 0 else 0.0
+    one = tas.make_frames([DELTA], [0])
+    end, n, late = None, 0, 0
+    restart = quit_ = False
+    t0 = t_start = time.perf_counter()
+    try:
+        while True:
+            if period:
+                due = t0 + n * period
+                now = time.perf_counter()
+                if now - due > 0.1:
+                    late += 1
+                    t0 += now - due
+                    due = now
+                wait_until(due)
+            if args.no_keyboard and time.perf_counter() - t_start > args.no_keyboard:
+                restart, end = True, "restart"
+                break
+            if f10():
+                quit_, end = True, "quit"
+                break
+            if f5():
+                restart, end = True, "restart"
+                break
+            keys = read_game_keys(tas)
+            one["keys"][0] = keys
+            ev0 = len(s.tracker.events)
+            ta = time.perf_counter()
+            try:
+                s.act(one, repeat=1, stop=STOP)
+            except (PeerGone, Timeout) as e:
+                end = f"game_lost: {type(e).__name__}"
+                s.ended = True
+                break
+            tb = time.perf_counter()
+            n += 1
+            rows.append(snapshot(s, keys, ta - t_start, (tb - ta) * 1000))
+            codes = {c for _, c, _ in s.tracker.events[ev0:]}
+            if Ev.BallOff in codes:
+                end = "BallOff"
+                break
+            if Ev.LevelFinish in codes:
+                end = "LevelFinish"
+                break
+            if Ev.GameOver in codes:
+                end = "GameOver"
+                break
+            if s.ended:
+                end = f"ended:{s.end_reason_name}"
+                break
+    except KeyboardInterrupt:
+        end, quit_ = "ctrl_c", True
+    wall = time.perf_counter() - t_start
+    sr_fin = s.sr_at_levelfinish
+    frames = s.frame_log().copy()
+    try:
+        s.stop()
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        s.close(kill=True)
+    arr = {f: np.asarray(c, dt) for f, c, dt in zip(FIELDS, list(zip(*rows)), DTYPES)}
+    np.savez_compressed(run_dir / "round.npz", **arr, start_frame=k, delta_ms=np.float32(DELTA), speed=speed,
+                        end_reason=str(end), mode="handover", stretch=comp["stretch"], prefix_sha256=comp["prefix_sha256"])
+    tas.save(run_dir / "round.tas", frames)
+    last_sr = arr["sr_ms"][-1]
+    sr_ms = (float(sr_fin) if (end == "LevelFinish" and sr_fin is not None) else float(last_sr)) - sr0
+    fin = arr["ball_pos"][arr["ball_found"]][-1] if arr["ball_found"].any() else None
+    summary = {"client_version": VERSION, "completion_id": comp["completion_id"], "stretch": comp["stretch"],
+               "prefix_sha256": comp["prefix_sha256"], "prefix_frames": int(comp["prefix_frames"]),
+               "handover_frame": k, "expect_pos": comp["expect_pos"],
+               "handover_pos": [round(float(x), 6) for x in arr["ball_pos"][0]], "replay_tries": tries,
+               "replay_matched": bool(tries and tries[-1]["max_abs_dev"] <= float(comp.get("tol", 1e-6))),
+               "end": end, "finished": end == "LevelFinish", "fell": end == "BallOff",
+               "frames": n, "sr_s_from_handover": round(sr_ms / 1000, 3), "final_frame": int(arr["frames_done"][-1]),
+               "final_pos": None if fin is None else [round(float(x), 3) for x in fin],
+               "final_sector": int(arr["sector"][-1]), "speed": speed,
+               "pacing": {"wall_s": round(wall, 3), "fps": round(n / wall, 1) if wall > 0 else None,
+                          "target_fps": round(264.0 * speed, 1) if speed > 0 else None, "rebases_100ms": late},
+               "game_files": hashes, "tas_frames": int(len(frames)),
+               "files": ["round.npz", "round.json", "round.tas"]}
+    (run_dir / "round.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
+    res = "过关" if summary["finished"] else ("掉落" if summary["fell"] else end)
+    say(f"=== {res}：交接后 {n} 帧，SR {summary['sr_s_from_handover']:.3f} 秒，实际 {summary['pacing']['fps']} 帧/秒"
+        f"（目标 {summary['pacing']['target_fps']}）")
+    summary["_restart"], summary["_quit"] = restart, quit_
+    return summary
+
+
+# ================================================================================================ upload
+def pack(run_dir: Path, comp_id: str) -> Path:
+    out = PLAY / "outbox"
+    out.mkdir(parents=True, exist_ok=True)
+    z = out / f"{run_dir.name}__{comp_id}.zip"
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+        for name in ("round.npz", "round.json", "round.tas"):
+            if (run_dir / name).is_file():
+                f.write(run_dir / name, name)
+    return z
+
+
+def flush_outbox(api: Api) -> None:
+    d = PLAY / "outbox"
+    if not d.is_dir():
+        return
+    for z in sorted(d.glob("*.zip")):
+        cid = z.stem.split("__")[-1]
+        try:
+            r = api._req("POST", "/records", z.read_bytes(), ctype="application/zip", headers={"X-Completion-Id": cid})
+        except ServerError as e:
+            say(f"  记录 {z.name} 没传上去（{e}），下次启动时再传")
+            return
+        z.unlink()
+        say(f"  记录已上传（{r.get('size', 0) // 1024} KB）")
+
+
+# ================================================================================================ main menu
+def get_completion(api: Api, stretch: str) -> tuple[dict, Path]:
+    c = api.post_json("/completions", {"type": "completion_request", "stretch": stretch, "client_version": VERSION})
+    raw = zlib.decompress(base64.b64decode(c["prefix_zb64"]))
+    if hashlib.sha256(raw).hexdigest() != c["prefix_sha256"] or len(raw) != 8 * int(c["prefix_frames"]):
+        raise ServerError("下载的交接数据校验失败")
+    cache = PLAY / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    p = cache / f"{c['prefix_sha256']}.bin"
+    p.write_bytes(raw)
+    return c, p
+
+
+def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
+    n = 0
+    while True:
+        try:
+            comp, prefix = get_completion(api, st["id"])
+        except ServerError as e:
+            say(f"领交接点失败：{e}")
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        run_dir = PLAY / "runs" / f"{stamp}_{st['id']}_{n:02d}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        sm = play_round(comp, prefix, run_dir, args, hashes)
+        n += 1
+        pack(run_dir, comp["completion_id"])
+        flush_outbox(api)
+        if sm["_quit"] or (args.no_keyboard and n >= 2):
+            return
+        if sm["_restart"]:
+            continue
+        say("  F5 = 再来一局（新的交接点），F10 = 回菜单")
+        f5, f10 = Edge("f5"), Edge("f10")
+        while True:
+            if f5():
+                break
+            if f10():
+                return
+            time.sleep(0.02)
+
+
+def main() -> int:
+    for st in (sys.stdout, sys.stderr):
+        if hasattr(st, "reconfigure"):
+            try:
+                st.reconfigure(encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
+    ap = argparse.ArgumentParser(description="Ballrain 试玩工具")
+    ap.add_argument("--server", default=None, help="服务端地址（默认 config.json 里的，或 https://ballrain.swung0x48.com）")
+    ap.add_argument("--ballance", type=Path, default=None, help="你的 Ballance 安装目录（只在第一次需要）")
+    ap.add_argument("--stretch", default=None, help="直接玩这一段（菜单里的编号或 id）")
+    ap.add_argument("--speed", type=float, default=None, help="速度（默认按服务端，一般 0.25）")
+    ap.add_argument("--hidden", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--no-keyboard", type=float, default=0.0, help=argparse.SUPPRESS)  # tests: no key reads, F5 after S s
+    ap.add_argument("--token-stdin", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--reinstall", action="store_true", help="重新从 Ballance 目录复制游戏")
+    args = ap.parse_args()
+    global KEYBOARD_OFF
+    if args.no_keyboard:
+        KEYBOARD_OFF, args.hidden = True, True
+    PLAY.mkdir(parents=True, exist_ok=True)
+    cfg = load_cfg()
+    server = args.server or cfg.get("server") or DEFAULT_SERVER
+    say(f"Ballrain 试玩工具 {VERSION}    工作目录：{PLAY}")
+    # 1. game copy
+    game = PLAY / "game"
+    if args.reinstall or not (game / "Bin" / "Player.exe").is_file():
+        src = args.ballance or (Path(cfg["ballance_dir"]) if cfg.get("ballance_dir") else None)
+        while src is None or check_ballance_dir(src):
+            if src is not None:
+                say(check_ballance_dir(src))
+            if args.ballance is not None:
+                return 2
+            v = ask("请输入你的 Ballance 安装目录（有 base.cmo 的那个文件夹，可以把文件夹拖进来）：").strip('"')
+            if not v:
+                return 2
+            src = Path(v)
+        cfg["ballance_dir"] = str(src)
+        save_cfg(cfg)
+        setup_game(src)
+    hashes = game_hashes(game)
+    # 2. token
+    api = Api(server, None)
+    tok = sys.stdin.readline().strip() if args.token_stdin else None
+    if not tok and (PLAY / "token").is_file():
+        tok = (PLAY / "token").read_text(encoding="ascii").strip()
+    if not tok:
+        try:
+            tok = login(api)
+        except ServerError as e:
+            say(str(e))
+            return 3
+    api.token = tok
+    flush_outbox(api)
+    # 3. menu
+    while True:
+        try:
+            m = api._req("GET", "/stretches")
+        except ServerError as e:
+            say(f"读不到段落列表：{e}")
+            if "token" in str(e).lower() or "令牌" in str(e):
+                (PLAY / "token").unlink(missing_ok=True)
+                say("令牌失效了，下次启动会重新登录。")
+            return 4
+        ref = m.get("game_files") or {}
+        bad = [f for f, h in ref.items() if hashes.get(f) not in (None, h) and f in hashes]
+        if bad:
+            say(f"提醒：你的游戏文件和我们的参照不完全一样（{', '.join(bad)}），回放可能对不上；照样可以玩。")
+        items = m["stretches"]
+        if args.stretch:
+            st = next((x for i, x in enumerate(items, 1) if args.stretch in (x["id"], str(i))), None)
+            if st is None:
+                say(f"没有这一段：{args.stretch}")
+                return 5
+            run_stretch(api, st, args, hashes)
+            return 0
+        say("")
+        say("选一段来玩（第 1 关）：")
+        for i, x in enumerate(items, 1):
+            say(f"  {i}. {x['name']}  —— {x.get('where', '')}")
+        say("  0. 退出")
+        v = ask("输入编号：")
+        if v in ("", "0"):
+            return 0
+        if v.isdigit() and 1 <= int(v) <= len(items):
+            say("提示：游戏窗口出来后不用点它，按键是全局读取的；玩的时候别在其它程序里打字。")
+            run_stretch(api, items[int(v) - 1], args, hashes)
+
+
+def _modcheck() -> None:
+    """Tests (BALLRAIN_PLAY_MODCHECK=1): where every loaded module came from, and the interpreter."""
+    d = PLAY / "logs"
+    d.mkdir(parents=True, exist_ok=True)
+    lines = [f"executable {sys.executable}", f"prefix {sys.prefix}", *("path " + p for p in sys.path)]
+    lines += sorted(f"module {n} {getattr(m, '__file__', None)}" for n, m in list(sys.modules.items())
+                    if getattr(m, "__file__", None))
+    (d / "modules.txt").write_text("\n".join(lines), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    try:
+        rc = main()
+    finally:
+        if os.environ.get("BALLRAIN_PLAY_MODCHECK") == "1":
+            _modcheck()
+    sys.exit(rc)

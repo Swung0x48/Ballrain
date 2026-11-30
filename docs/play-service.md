@@ -1,0 +1,53 @@
+# 试玩服务和试玩包（专家玩家的交接示范）
+
+专家玩家从模型（或 TAS）开到的状态接手，用 1/4 速度玩一段；每局逐帧记录（和训练数据一样的字段）并自动上传，作为示范数据。
+本机工具 `runtime/m2-train/s4u-work/handover_play/play_s4.py` 的便携版：玩家电脑上不跑模型、不跑无头引擎，交接前缀由服务端下发。
+
+## 组成
+
+| 部分 | 位置 | 说明 |
+|---|---|---|
+| 服务端 | `ballrain/play/server.py` | `python -m ballrain.play.server serve`，本机 127.0.0.1:8097，隧道路径 `https://ballrain.swung0x48.com/v1/game/*` |
+| 交接前缀 | `tools/play/make_lives.py` | 冻结检查点在无头引擎（contact-pressure，球序 retail）里从 TAS 第 968 帧开到 s ≥ S，存每条命的按键；或者 TAS 前 K 帧 |
+| 玩家端 | `tools/play/client/ballrain_play.py` | 登录、复制游戏、菜单、回放 + 核对交接点、键盘接管、记录、上传 |
+| 打包 | `tools/play/build_package.py` | 自带 Python 运行时的文件夹 + zip（`runtime/play/dist/`） |
+| 端到端测试 | `tools/play/e2e_local.py` | 假论坛 + 本机服务端（8197 端口，隧道不转发）+ 干净文件夹里的包，环境变量清空 |
+
+## 接口（`/v1/game`）
+
+- `GET/POST /v1/game/login`、`GET /v1/game/oauth/callback`：和算力池网关同一套论坛 OAuth 登录（页面、领取条件、令牌格式都相同，
+  `PoolApp.PATH` 换成 `/v1/game`），但账号和令牌存在 `runtime/play/state.sqlite3`，和算力池令牌互不影响。
+  论坛应用要登记回调地址 `https://ballrain.swung0x48.com/v1/game/oauth/callback`。
+- `GET /v1/game/stretches`（令牌）：菜单（id、名称、地图位置、速度、倒数）和参照游戏文件哈希。
+- `POST /v1/game/completions`（令牌）：`{"protocol": 1, "type": "completion_request", "stretch": id}` → 一个交接：
+  前缀帧（zlib + base64）、sha256、交接点球位置 `expect_pos`、容差、回放次数、速度、倒数。前缀是哪一种（模型的命 / TAS）由服务端决定，
+  从该段准备好的命里随机抽一条。
+- `POST /v1/game/records`（令牌，`X-Completion-Id`）：一局的 zip（`round.npz`、`round.json`、`round.tas`），存到
+  `runtime/play/records/<论坛 ID>/`，`runtime/play/records.jsonl` 记一行。服务端不解压。
+
+## 服务端数据（`runtime/play/`，不进 git：前缀都以 HS01_4740 TAS 的帧开头）
+
+- `config.toml`：`[play] public_base_url / port / forum_config（论坛应用的 id 和密钥从这个文件的 [forum] 读）/ redirect_uri`。
+- `stretches.json`：段落表，改了立即生效（按修改时间重读）；`lives/<段>/index.json` + `<sha256>.bin`：每条命。
+- 换模型、换交接点、加段落：重新跑 `make_lives.py`、改 `stretches.json`，玩家端不用更新。
+
+## 玩家端
+
+- 工作目录 `BALLRAIN_WORK_DIR`（默认 `%USERPROFILE%\.ballrain`）下的 `play/`：`game/`（玩家自己的 Ballance 复制一份，再放上
+  BML+ 0.3.12、BallancePlayer、BallrainIO）、`token`、`cache/`、`runs/`、`outbox/`（没传上的 zip，下次启动补传）、`logs/`。
+- 复制游戏时检查 `physics_RT.dll` 是 2002 原版（sha256 e72e4afc…），不是就拒绝；其他文件和参照不同只提醒，并记进每局的 json。
+- 不复制玩家的 `ModLoader/`（别的 mod、TASSupport、TAS 记录），也不复制 BMMO 留下的 protobuf / abseil / OpenSSL / GNS DLL。
+- 回放前缀后比较球位置和 `expect_pos`，不同就换新进程重放（零售版的球-球接触顺序按进程不同），最多 `replay_tries` 次。
+- 记录里只有相对路径，不含本机路径和 Windows 用户名。
+
+## 包里有什么
+
+`runtime/`（CPython，从本机 Python 安装复制，`python3XX._pth` 把 sys.path 固定为 Lib、DLLs、..\app）、`app/`（玩家端、
+`ballrain` 的 client / tas / protocol / transport / instances / audio / state、numpy）、`overlay/`、`licenses/`（Python、NumPy、
+BML+ MIT、BallancePlayer MIT）、`试玩.cmd`、`说明.txt`。不含 Ballance 的游戏文件、TAS、前缀、令牌。打包脚本最后检查这些。
+
+## 还没做 / 限制
+
+- 只测过本机：跨机器的逐位回放（玩家电脑上的正式版回放和无头的交接点一致）没验证过；不一致时照样交接，记 `replay_matched = false`。
+- 依赖 x86 的 VC++ 2015-2022 运行库（BML+ 和 BallrainIO 都要），包里不带。
+- 没有代码签名；杀毒软件可能拦 BallrainIO / Player.exe。
