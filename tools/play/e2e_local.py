@@ -99,7 +99,7 @@ def main():
     from mock_forum import MockForum
     from ballrain.play.server import PlayApp, load_play_config
     from ballrain.pool.server_app import make_server
-    forum = MockForum("cid", "dev-secret", f"{BASE}/v1/game/oauth/callback").serve("127.0.0.1", FORUM_PORT)
+    forum = MockForum("cid", "dev-secret", f"{BASE}/v1/oauth").serve("127.0.0.1", FORUM_PORT)
     data = clean / "server"
     data.mkdir()
     (data / "pool.toml").write_text(f'[forum]\nbase_url = "{forum.base_url}"\nclient_id = "cid"\n'

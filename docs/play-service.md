@@ -14,11 +14,13 @@
 | 打包 | `tools/play/build_package.py` | 自带 Python 运行时的文件夹 + zip（`runtime/play/dist/`） |
 | 端到端测试 | `tools/play/e2e_local.py` | 假论坛 + 本机服务端（8197 端口，隧道不转发）+ 干净文件夹里的包，环境变量清空 |
 
-## 接口（`/v1/game`）
+## 接口（`/v1/game`，登录在 `/v1/oauth`）
 
-- `GET/POST /v1/game/login`、`GET /v1/game/oauth/callback`：和算力池网关同一套论坛 OAuth 登录（页面、领取条件、令牌格式都相同，
-  `PoolApp.PATH` 换成 `/v1/game`），但账号和令牌存在 `runtime/play/state.sqlite3`，和算力池令牌互不影响。
-  论坛应用要登记回调地址 `https://ballrain.swung0x48.com/v1/game/oauth/callback`。
+- 登录：`GET/POST /v1/oauth/login`（登录页；`POST` 是 login_start / login_poll，0.1.x 客户端发到 `/v1/game/login`，同样有效），
+  `GET /v1/oauth` 是论坛 OAuth 的回调地址。和算力池网关同一套论坛 OAuth 登录代码（`PoolApp.PATH` / `CALLBACK_PATH`），
+  但账号和令牌存在 `runtime/play/state.sqlite3`，和算力池令牌互不影响。
+  论坛应用只需登记一个回调地址：`https://ballrain.swung0x48.com/v1/oauth`（用户 2026-11-30 定的统一地址）。
+  算力池网关以后重开时，它的登录也要改到这个地址（现在它还用 `/pool/oauth/callback`，网关没在运行）。
 - `GET /v1/game/tasks`（令牌）：任务列表（id、名称、地图位置、速度、倒数、现成的交接数 `ready`）和参照游戏文件哈希；客户端显示它，由玩家选。
   `/v1/game/stretches` 是 0.1.0 客户端用的同一个列表。
 - `POST /v1/game/completions`（令牌）：`{"protocol": 1, "type": "completion_request", "task": id}`（0.1.0 发 `stretch`）→ 这个任务的一个交接：

@@ -162,6 +162,7 @@ class PoolApp:
     # the public path of the login pages and cookies (ballrain.play.server serves the same login under its own path,
     # translating its request paths to /pool/... before handle())
     PATH = "/pool"
+    CALLBACK_PATH = "/pool/oauth/callback"  # the path of the registered redirect URI (the OAuth cookie is scoped to it)
 
     def __init__(self, cfg: PoolConfig, store: Store, policies: PolicySource, forum: ForumClient,
                  clock=time.time, rate_rules: dict | None = None, monotonic=time.monotonic, log=None):
@@ -369,7 +370,7 @@ class PoolApp:
             return self._page("论坛登录暂不可用", "<p>网关还没有配置论坛应用。</p>", 503)
         state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         self.store.add_state(state, nonce, login_id)
-        ck = (f"{COOKIE}={nonce}; Path={self.PATH}/oauth/callback; Max-Age={self.cfg.login_ttl_s}; HttpOnly; SameSite=Lax"
+        ck = (f"{COOKIE}={nonce}; Path={self.CALLBACK_PATH}; Max-Age={self.cfg.login_ttl_s}; HttpOnly; SameSite=Lax"
               + ("; Secure" if self.cfg.secure_cookies else ""))
         return Response(302, b"", "text/plain; charset=utf-8",
                         [("Location", self.forum.authorize_url(state)), ("Set-Cookie", ck), ("Cache-Control", "no-store")])

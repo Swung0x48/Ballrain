@@ -27,7 +27,7 @@ PUBLIC = "http://127.0.0.1:9"
 
 @pytest.fixture
 def play(tmp_path):
-    forum = MockForum("cid", "dev-secret", f"{PUBLIC}/v1/game/oauth/callback").serve("127.0.0.1", 0)
+    forum = MockForum("cid", "dev-secret", f"{PUBLIC}/v1/oauth").serve("127.0.0.1", 0)
     (tmp_path / "pool.toml").write_text(f'[forum]\nbase_url = "{forum.base_url}"\nclient_id = "cid"\n'
                                         f'client_secret = "dev-secret"\n[pool]\npublic_base_url = "{PUBLIC}"\n')
     data = tmp_path / "d"
@@ -61,24 +61,25 @@ def call(app, method, target, body=b"", token=None, headers=None):
 
 
 def login(app, forum) -> str:
-    r = call(app, "POST", "/v1/game/login", {"protocol": 1, "type": "login_start", "client_version": "0.1.0"})
+    r = call(app, "POST", "/v1/oauth/login", {"protocol": 1, "type": "login_start", "client_version": "0.1.0"})
     ls = json.loads(r.body)
-    assert ls["browser_url"].startswith(f"{PUBLIC}/v1/game/login?login=")
+    assert ls["browser_url"].startswith(f"{PUBLIC}/v1/oauth/login?login=")
     page = call(app, "GET", ls["browser_url"][len(PUBLIC):])
-    assert "Path=/v1/game/login" in dict(page.headers)["Set-Cookie"]
+    assert "Path=/v1/oauth/login" in dict(page.headers)["Set-Cookie"]
     href = page.body.decode().split('<a href="')[1].split('"')[0].replace("&amp;", "&")
-    assert href.startswith("/v1/game/login?")
+    assert href.startswith("/v1/oauth/login?")
     ck = dict(page.headers)["Set-Cookie"].split(";")[0]
     r = call(app, "GET", href, headers={"Cookie": ck})
     assert r.status == 302
     h = dict(r.headers)
-    assert "Path=/v1/game/oauth/callback" in h["Set-Cookie"]
+    assert "Path=/v1/oauth;" in h["Set-Cookie"]
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(h["Location"]).query)
-    assert q["redirect_uri"] == [f"{PUBLIC}/v1/game/oauth/callback"]
+    assert q["redirect_uri"] == [f"{PUBLIC}/v1/oauth"]
     st, back = browser_get(h["Location"] + "&mock_user=eligible")
-    assert st == 302 and back.startswith(f"{PUBLIC}/v1/game/oauth/callback?")
+    assert st == 302 and back.startswith(f"{PUBLIC}/v1/oauth?")
     cb = call(app, "GET", back[len(PUBLIC):], headers={"Cookie": h["Set-Cookie"].split(";")[0]})
     assert cb.status == 200
+    # polled at /v1/game/login, the 0.1.x clients' path
     poll = call(app, "POST", "/v1/game/login", {"protocol": 1, "type": "login_poll", "login_id": ls["login_id"],
                                                 "poll_secret": ls["poll_secret"]})
     st = json.loads(poll.body)

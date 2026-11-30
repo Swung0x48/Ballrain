@@ -1,10 +1,11 @@
 """The hand-over play service (server side): expert players play stretches of level 1 from states our model (or a TAS
 prefix) reached, at normal speed, and their runs come back as training demonstrations.
 
-Public paths (behind the tunnel, under PATH = /v1/game):
-- GET/POST /v1/game/login, GET /v1/game/oauth/callback: the forum login of the pool gateway (ballrain.pool.server_app,
-  same pages, rules and token format), with its own account / token store (runtime/play/state.sqlite3): a play token
-  is not a pool token and logging in here does not end a pool login.
+Public paths (behind the tunnel, under PATH = /v1/game, and the login under OAUTH = /v1/oauth):
+- GET/POST /v1/oauth/login (the login pages; POST login_start / login_poll, also at /v1/game/login for 0.1.x clients),
+  GET /v1/oauth (the OAuth redirect URI registered at the forum): the forum login of the pool gateway
+  (ballrain.pool.server_app, same pages, rules and token format), with its own account / token store
+  (runtime/play/state.sqlite3): a play token is not a pool token and logging in here does not end a pool login.
 - GET  /v1/game/tasks (token): the task list the client shows for the player to choose from (id, Chinese name, where
   on the map, speed, countdown, how many hand-overs are ready) and the reference hashes of the game files.
   /v1/game/stretches is the same list under its 0.1.0 name.
@@ -29,7 +30,7 @@ Run: python -m ballrain.play.server serve [--config runtime/play/config.toml]. c
   public_base_url = "https://ballrain.swung0x48.com"
   port = 8097
   forum_config = "runtime/pool/config.toml"   # the forum application (client id / secret) is read from its [forum]
-  redirect_uri = "https://ballrain.swung0x48.com/v1/game/oauth/callback"   # registered at the forum
+  redirect_uri = "https://ballrain.swung0x48.com/v1/oauth"   # registered at the forum
   min_account_days / min_replies: as the pool's [eligibility] unless set here
 """
 from __future__ import annotations
@@ -59,6 +60,7 @@ from ballrain.pool.server_oauth import ForumClient
 from ballrain.pool.server_store import Store
 
 PATH = "/v1/game"
+OAUTH = "/v1/oauth"
 CLIENT_MIN = "0.1.0"
 MAX_RECORD = 16 * 1024 * 1024  # one round: npz ~0.2-1 MB, .tas, json
 MAX_UNZIPPED = 96 * 1024 * 1024
@@ -88,8 +90,9 @@ def _json(kind: str, **fields) -> Response:
 
 
 class LoginApp(PoolApp):
-    """The pool gateway's login (pages, OAuth, tokens) under PATH."""
-    PATH = PATH
+    """The pool gateway's login (pages, OAuth, tokens): pages under /v1/oauth/login, redirect URI /v1/oauth."""
+    PATH = OAUTH
+    CALLBACK_PATH = OAUTH
 
 
 class _Cached:
@@ -128,7 +131,7 @@ def load_play_config(path) -> PlayConfig:
     data = Path(pl.get("data_dir", "runtime/play"))
     fc = Path(pl.get("forum_config", "runtime/pool/config.toml"))
     return PlayConfig(data_dir=data if data.is_absolute() else REPO / data, public_base_url=public,
-                      redirect_uri=str(pl.get("redirect_uri", f"{public}{PATH}/oauth/callback")),
+                      redirect_uri=str(pl.get("redirect_uri", f"{public}{OAUTH}")),
                       forum_config=fc if fc.is_absolute() else REPO / fc, port=int(pl.get("port", 8097)),
                       host=str(pl.get("host", "127.0.0.1")), eligibility=dict(raw.get("eligibility", {})))
 
@@ -160,10 +163,9 @@ class PlayApp:
     # the HTTP layer (ballrain.pool.server_app.serve) calls body_limit, preauth and handle -----------------------
     @staticmethod
     def _inner(path: str) -> str | None:
-        """/v1/game/<x> -> /pool/<x> for the login routes, None otherwise."""
-        if path in (f"{PATH}/login", f"{PATH}/oauth/callback"):
-            return "/pool" + path[len(PATH):]
-        return None
+        """The login routes as the pool app's paths, None otherwise."""
+        return {f"{OAUTH}/login": "/pool/login", f"{PATH}/login": "/pool/login",  # /v1/game/login: 0.1.x clients
+                OAUTH: "/pool/oauth/callback"}.get(path)
 
     def body_limit(self, method: str, path: str) -> int:
         if method != "POST":
@@ -204,7 +206,7 @@ class PlayApp:
                 return self.record(acct, hl, body)
             if u.path in (PATH, f"{PATH}/") and method == "GET":
                 return self.login._page("Ballrain 试玩", "<p>这是 Ballrain 试玩工具的服务端。请用试玩工具登录。</p>"
-                                        f"<p><a href=\"{PATH}/login\">用论坛账号登录</a></p>")
+                                        f"<p><a href=\"{OAUTH}/login\">用论坛账号登录</a></p>")
             return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
         except P.ProtocolError as e:
             return _safe_error(e.payload)
