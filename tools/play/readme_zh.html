@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ballrain 试玩工具 使用说明</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --fg: #22221f; --muted: #6b6a63; --line: #e3e0d6; --card: #ffffff;
+    --accent: #2f6f4f; --accent-bg: #e8f2ec; --warn: #8a4b00; --warn-bg: #fdf1e0; --code: #f1efe8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1b1b19; --fg: #e8e6df; --muted: #a09e95; --line: #34332f; --card: #232320;
+      --accent: #7cc59d; --accent-bg: #1f3329; --warn: #f0b060; --warn-bg: #3a2c17; --code: #2c2b27;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); line-height: 1.75;
+         font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif; font-size: 16px; }
+  main { max-width: 46rem; margin: 0 auto; padding: 2rem 16px 4rem; }
+  h1 { font-size: 1.75rem; margin: 0 0 .25rem; }
+  .sub { color: var(--muted); margin: 0 0 2rem; }
+  h2 { font-size: 1.2rem; margin: 2.5rem 0 .75rem; padding-bottom: .35rem; border-bottom: 1px solid var(--line); }
+  ol, ul { padding-left: 1.4rem; }
+  li { margin: .35rem 0; }
+  code, kbd { font-family: Consolas, "Cascadia Mono", monospace; font-size: .92em; }
+  code { background: var(--code); padding: .1em .35em; border-radius: 4px; word-break: break-all; }
+  kbd { display: inline-block; min-width: 1.6em; text-align: center; padding: .05em .45em; border: 1px solid var(--line);
+        border-bottom-width: 2px; border-radius: 5px; background: var(--card); }
+  .note { background: var(--accent-bg); border-left: 4px solid var(--accent); padding: .7rem 1rem; border-radius: 6px; margin: 1rem 0; }
+  .warn { background: var(--warn-bg); border-left: 4px solid var(--warn); padding: .7rem 1rem; border-radius: 6px; margin: 1rem 0; }
+  table { border-collapse: collapse; width: 100%; margin: .75rem 0; }
+  th, td { text-align: left; vertical-align: top; padding: .45rem .6rem; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  .steps > li { margin: .8rem 0; }
+  .term { background: var(--code); border-radius: 8px; padding: .8rem 1rem; font-family: Consolas, monospace;
+          font-size: .9em; white-space: pre-wrap; overflow-x: auto; }
+  footer { color: var(--muted); font-size: .9em; margin-top: 3rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Ballrain 试玩工具</h1>
+<p class="sub">版本 __VERSION__ · 第 1 关交接试玩</p>
+
+<p>我们在训练一个玩 Ballance 第 1 关的 AI（Ballrain）。这个工具把你送到 AI 开到的某个位置（比如 U 形弯入口），
+从那一帧起交给你，用 <b>1/4 速度</b>玩完这一段。你玩的每一局都会逐帧记下来，自动上传，作为 AI 学新路线的示范。</p>
+
+<h2>需要准备</h2>
+<ul>
+  <li>Windows 10 / 11（64 位）。</li>
+  <li><b>你自己的 Ballance</b>：游戏文件用你自己的，工具不带游戏文件。<code>BuildingBlocks\physics_RT.dll</code>
+      必须是 2002 原版（装过改物理的补丁就不行）。</li>
+  <li>Visual C++ 2015–2022 运行库（x86）。装过 BML+ 的电脑一般已经有了。</li>
+  <li>Ballance 中文社区论坛（forum.ballance.top）账号：注册满 30 天、至少 5 条回复，用来登录。</li>
+  <li>不用装 Python，工具自带。</li>
+</ul>
+
+<h2>第一次使用</h2>
+<ol class="steps">
+  <li>把压缩包<b>整个解压</b>到任意文件夹（别在压缩软件里直接双击运行）。</li>
+  <li>双击 <code>试玩.cmd</code>，会打开一个黑色的命令行窗口。</li>
+  <li>它会问你的 Ballance 安装目录：输入<b>有 <code>base.cmo</code> 的那个文件夹</b>，或者直接把文件夹拖进窗口，按回车。
+      <div class="note">工具会把游戏<b>复制一份</b>到 <code>%USERPROFILE%\.ballrain\play\game</code>，再装上 BML+ 0.3.12、BallancePlayer
+      和我们的 BallrainIO 模组。<b>你原来的游戏一个文件都不会改</b>，你原来装的其它 mod 也不会被带过去。只在第一次复制，约 200 MB。</div></li>
+  <li>浏览器会自动打开论坛登录页。先<b>核对页面上的登录代码和命令行窗口里显示的一样</b>，再点“继续”，用论坛账号登录。
+      <div class="warn">如果登录链接是别人发给你的，或者代码对不上，不要继续：对方可能想拿到用你的账号登录的令牌。</div></li>
+  <li>登录成功后回到命令行窗口，就能看到任务列表了。以后再打开不用重新登录。</li>
+</ol>
+
+<h2>怎么玩</h2>
+<ol class="steps">
+  <li>命令行窗口里会列出任务，例如：
+<div class="term">任务列表（第 1 关）：选一个来玩
+  1. 螺旋内圈  —— 小节1，箱子前的螺旋钢轨入口（1 个交接点）
+  2. 飞行后的房间  —— 小节1，飞过去落地后进房间（20 个交接点）
+  4. U 形弯  —— 小节3，U 形弯入口（20 个交接点）
+  0. 退出
+输入编号后按回车：</div>
+      输入编号，按回车。</li>
+  <li>游戏窗口会自动打开，快速回放到交接点（10–40 秒，这时不用动）。然后命令行窗口显示
+      <code>准备 ... 2</code>、<code>准备 ... 1</code>、<code>开始！</code>。</li>
+  <li>“开始！”之后就由你操作，游戏以 1/4 速度运行。</li>
+  <li>掉落或者过关时这一局自动结束，记录自动上传。然后按 <kbd>F5</kbd> 再来一局，或者按 <kbd>F10</kbd> 回任务列表。</li>
+</ol>
+
+<h3>按键</h3>
+<table>
+  <tr><th>游戏按键</th><td>和 Ballance 一样：方向键、<kbd>Shift</kbd>（+ 左右 = 转视角）、<kbd>空格</kbd>（抬高视角）、<kbd>Q</kbd>、<kbd>Esc</kbd>（暂停）、<kbd>Enter</kbd>。
+      如果你在游戏设置里改过按键，用你改过的那套。</td></tr>
+  <tr><th><kbd>F5</kbd></th><td>放弃这一局，换一个新的交接点重来（这一局也会记下来上传）。</td></tr>
+  <tr><th><kbd>F10</kbd></th><td>结束，回任务列表。</td></tr>
+</table>
+<div class="warn"><b>按键是全局读取的</b>：游戏窗口不用点，焦点在哪个窗口都一样能玩。但也因此，<b>玩的时候别在别的程序里打字</b>，
+那些按键同样会被读进游戏。</div>
+
+<div class="note">同一个任务每次的交接点不完全一样：AI 每次开得不一样，服务端也会随着 AI 的更新不断换新的交接点。这是故意的，
+你看到的就是 AI 真实会走到的状态。</div>
+
+<h2>记录和隐私</h2>
+<ul>
+  <li>每局结束后自动上传到 <code>ballrain.swung0x48.com</code>。上传的内容是：每一帧的球位置、速度、按键、视角、接触数、计时，
+      加一个可以直接回放的 <code>.tas</code>，以及游戏文件的校验值。</li>
+  <li>不包含你电脑上的路径或 Windows 用户名。服务端只保存你的论坛 ID、用户名和昵称，不保存邮箱。</li>
+  <li>本机也留一份：<code>%USERPROFILE%\.ballrain\play\runs</code>。没传上去的（比如断网）在 <code>outbox</code>，下次启动自动补传。</li>
+</ul>
+
+<h2>常见问题</h2>
+<table>
+  <tr><th>提示 physics_RT.dll 不是 2002 原版</th><td>你的游戏装过改物理的补丁。换一份原版的 Ballance 目录再试。</td></tr>
+  <tr><th>领不到令牌</th><td>登录页会写明原因，常见的是论坛账号注册不满 30 天或回复不到 5 条。</td></tr>
+  <tr><th>令牌失效</th><td>工具会删掉旧令牌，重新打开 <code>试玩.cmd</code> 再登录一次即可。在别处重新登录也会让旧令牌失效。</td></tr>
+  <tr><th>“回放第 N 次 … 不一致，换一个新进程”</th><td>正常现象：游戏每次启动的内部顺序略有不同，偶尔回放会和交接点差一点。工具会自动重开游戏再回放，最多几次；
+      还不一致就照样交给你玩，并在记录里标出来。</td></tr>
+  <tr><th>游戏窗口打不开 / 一闪就没</th><td>先确认装了 Visual C++ 2015–2022 运行库（x86）。杀毒软件可能拦截 BallrainIO 或 Player.exe（没有代码签名），请放行
+      <code>%USERPROFILE%\.ballrain\play\game</code> 文件夹。</td></tr>
+  <tr><th>实际帧率低于 66</th><td>命令行窗口结束时会显示“实际 … 帧/秒（目标 66.0）”。明显偏低说明电脑跟不上，请把这个数字告诉我们。</td></tr>
+  <tr><th>重新复制游戏</th><td>在命令行里运行 <code>试玩.cmd --reinstall</code>。</td></tr>
+</table>
+
+<h2>文件放在哪</h2>
+<table>
+  <tr><th>这个文件夹</th><td>工具本身（自带的 Python 运行时、程序、BML+ / BallancePlayer / BallrainIO、许可证）。</td></tr>
+  <tr><th><code>%USERPROFILE%\.ballrain\play</code></th><td>游戏副本 <code>game</code>、登录令牌 <code>token</code>、记录 <code>runs</code>、待上传 <code>outbox</code>、设置 <code>config.json</code>。
+      想换位置：设置环境变量 <code>BALLRAIN_WORK_DIR</code>，工具只写它下面的 <code>play</code> 子文件夹。</td></tr>
+</table>
+
+<h2>卸载</h2>
+<p>删掉这个文件夹和 <code>%USERPROFILE%\.ballrain\play</code> 即可。工具没有改过你原来的游戏，也没有写注册表。</p>
+
+<footer>
+  第三方软件见 <code>licenses</code> 文件夹：Python（PSF 许可证）、NumPy（BSD）、BML+（MIT）、BallancePlayer（MIT）。
+</footer>
+</main>
+</body>
+</html>

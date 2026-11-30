@@ -5,7 +5,7 @@
 Layout:
   BallrainPlay-<v>/
     试玩.cmd              launcher (runtime\\python.exe app\\ballrain_play.py)
-    说明.txt              Chinese readme
+    说明.html             Chinese usage guide (from tools/play/readme_zh.html)
     runtime/              CPython (copied from this interpreter's base install; python314._pth pins sys.path to
                           Lib, DLLs and ..\\app, so no installed Python, PYTHON* variable or user site is used)
     app/                  ballrain_play.py, the ballrain modules it needs (client, tas, protocol, transport, instances,
@@ -110,48 +110,6 @@ LAUNCHER = ("@echo off\r\nchcp 65001 >nul\r\ntitle Ballrain 试玩\r\n"
             "\"%~dp0runtime\\python.exe\" -I -X utf8 \"%~dp0app\\ballrain_play.py\" %*\r\n"
             "echo.\r\npause\r\n")
 
-README = """Ballrain 试玩工具 {v}
-==========================
-
-这是什么
-  我们在训练一个玩 Ballance 第 1 关的 AI（Ballrain）。这个工具让你从 AI（或 TAS）开到的某个位置接手，
-  用 1/4 速度玩完这一段。你玩的每一局都会逐帧记下来上传，作为 AI 学新路线的示范。
-
-需要
-  - Windows 10 / 11（64 位）。
-  - 你自己的 Ballance（原版文件；BuildingBlocks\\physics_RT.dll 必须是 2002 原版）。
-  - Visual C++ 2015-2022 运行库（x86）。装过 BML+ 的电脑一般已经有了。
-  - Ballance 社区论坛账号（forum.ballance.top，注册满 30 天、至少 5 条回复），用来登录。
-  - 不需要另外装 Python：工具自带。
-
-第一次使用
-  1. 把整个文件夹解压到任意位置，双击「试玩.cmd」。
-  2. 输入你的 Ballance 安装目录（有 base.cmo 的那个文件夹，可以直接把文件夹拖进窗口）。
-     工具会把游戏复制一份到 %USERPROFILE%\\.ballrain\\play\\game，再装上 BML+ 0.3.12、BallancePlayer 和我们的
-     BallrainIO 模组。你原来的游戏一个文件都不会改。
-  3. 浏览器会打开论坛登录页。核对页面上的登录代码和窗口里显示的一样，再继续登录。
-
-怎么玩
-  - 在任务列表里选一个任务（按地图位置命名，后面是现成的交接点数量）。游戏窗口会自动打开，
-    快速回放到交接点（10-40 秒），
-    然后倒数 2 秒，交给你。
-  - 按键和游戏一样：方向键、Shift（+左右 = 转视角）、空格、Q、Esc。
-  - 按键是全局读取的：游戏窗口不用点，但玩的时候不要在别的程序里打字。
-  - F5 = 换一个新的交接点重来；F10 = 回任务列表。掉落或过关后：F5 再来一局，F10 回任务列表。
-  - 每次的交接点不完全一样（AI 每次开得不一样），这是故意的；服务端会随模型更新不断换新的交接点。
-
-记录
-  - 每局自动上传到 ballrain.swung0x48.com。上传的是：每帧的位置、速度、按键、视角，以及一个 .tas。
-    不包含你电脑上的路径或用户名；服务端只记你的论坛 ID、用户名和昵称。
-  - 本机副本在 %USERPROFILE%\\.ballrain\\play\\runs；没传上去的在 outbox，下次启动自动补传。
-  - 想换位置：设置环境变量 BALLRAIN_WORK_DIR（工具只写它下面的 play 子文件夹）。
-
-卸载
-  删掉这个文件夹和 %USERPROFILE%\\.ballrain\\play 即可。
-
-第三方软件（licenses 文件夹）：Python（PSF 许可证）、NumPy（BSD）、BML+（MIT）、BallancePlayer。
-"""
-
 
 def copy_tree(src: Path, dst: Path, skip_dir=lambda p: False, skip_file=lambda p: False) -> None:
     for p in src.rglob("*"):
@@ -214,7 +172,8 @@ def build(source_copy: Path, out: Path) -> Path:
     (lic / "BallancePlayer-LICENSE.txt").write_text(BALLANCEPLAYER_LICENSE.replace("\n", "\r\n"), encoding="utf-8",
                                                    newline="")
     (root / "试玩.cmd").write_bytes(LAUNCHER.encode("utf-8"))
-    (root / "说明.txt").write_text(README.format(v=v).replace("\n", "\r\n"), encoding="utf-8-sig", newline="")
+    html = (REPO / "tools/play/readme_zh.html").read_text(encoding="utf-8").replace("__VERSION__", v)
+    (root / "说明.html").write_text(html, encoding="utf-8")
     check(root)
     z = out / f"BallrainPlay-{v}-windows-x64.zip"
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as f:
@@ -236,7 +195,7 @@ def check(root: Path) -> None:
         rel = p.relative_to(root).as_posix()
         if forbidden_names.search(p.name):
             bad.append(f"name: {rel}")
-        if p.suffix.lower() in (".py", ".txt", ".cmd", ".ini", ".cfg", ".json", ".md", ".toml"):
+        if p.suffix.lower() in (".py", ".txt", ".cmd", ".ini", ".cfg", ".json", ".md", ".toml", ".html"):
             data = p.read_bytes()
             for n in needles:
                 if n.lower() in data.lower():
