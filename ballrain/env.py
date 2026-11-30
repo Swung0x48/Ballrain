@@ -1036,7 +1036,8 @@ class BallanceEnv(gym.Env):
                                     rebase=bool(p and p.get("jump")), supported=finfo.get("supported", False),
                                     pickup_dist=self._pickup_dist(),
                                     s3_features=finfo if self.cfg.level == 2 else None,
-                                    lane_features=finfo if self.reward.cfg.lane_weight else None)
+                                    lane_features=finfo if self.reward.cfg.lane_weight else None,
+                                    action=int(action) if self.reward.cfg.key_switch_cost else None)
         if cam_bad:  # no credit for the episode: its return becomes -death_penalty
             pen = -self.reward.total - self.reward.cfg.death_penalty
             terms = dict(terms, camera_off_quarter=pen)

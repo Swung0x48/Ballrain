@@ -88,6 +88,16 @@ class RewardConfig:
     lane_s: tuple = ()  # (lo, hi) route s; required when lane_weight > 0
     lane_width: float = 0.5  # metres
 
+    # Optional key-switch cost, SR mode, off at key_switch_cost 0 (then the reward is bit-identical to before the term
+    # existed). Inside the route-s window key_switch_s [lo, hi] (the step's s before the move, i.e. where the decision
+    # was taken), a decision whose action index differs from the previous decision's costs key_switch_cost (term
+    # "key_switch"); the first decision of a life and decisions outside the window cost nothing, and the previous
+    # action is tracked everywhere so leaving and re-entering the window does not count as a switch by itself. It only
+    # prices changing keys: which key the policy holds (it must follow the spiral's direction) stays the policy's choice.
+    # Needs the env to pass the action (Reward.step(action=...)).
+    key_switch_cost: float = 0.0
+    key_switch_s: tuple = ()  # (lo, hi) route s; required when key_switch_cost > 0
+
     def to_dict(self):
         return asdict(self)
 
@@ -112,6 +122,14 @@ class Reward:
             if (len(c.lane_s) != 2 or not all(isfinite(float(v)) for v in c.lane_s)
                     or not 0 <= float(c.lane_s[0]) < float(c.lane_s[1])):
                 raise ValueError(f"lane_s must be [lo, hi] with 0 <= lo < hi, got {c.lane_s!r}")
+        if not isfinite(c.key_switch_cost) or c.key_switch_cost < 0:
+            raise ValueError("key_switch_cost must be finite and >= 0")
+        if c.key_switch_cost:
+            if c.mode != "sr":
+                raise ValueError("the key-switch cost is SR mode only")
+            if (len(c.key_switch_s) != 2 or not all(isfinite(float(v)) for v in c.key_switch_s)
+                    or not 0 <= float(c.key_switch_s[0]) < float(c.key_switch_s[1])):
+                raise ValueError(f"key_switch_s must be [lo, hi] with 0 <= lo < hi, got {c.key_switch_s!r}")
         self.reset_state()
 
     def check_lane_window(self, route_length: float):
@@ -135,6 +153,7 @@ class Reward:
         self.s3_paper_paid = False
         self.lane_s_max = None  # the life's maximum route s (lane term)
         self.lane_held = 0.0  # lane pay earned without floor support, not paid yet
+        self.prev_action = None  # the previous decision's action (key-switch cost)
 
     def _pk_phi(self, d) -> float:
         c = self.cfg
@@ -241,7 +260,7 @@ class Reward:
 
     def step(self, tracker: GameTracker, s: float | None, died: bool, finished: bool, terminal: bool,
              rebase: bool = False, supported: bool | None = None, s3_features: dict | None = None,
-             pickup_dist=None, lane_features: dict | None = None) -> tuple[float, dict]:
+             pickup_dist=None, lane_features: dict | None = None, action: int | None = None) -> tuple[float, dict]:
         """s: arc length of the ball's projection (None when unknown). rebase: the projection was re-acquired
         this step (ballrain.path, jump=True): paid like any step when pay_jumps (default), otherwise no progress
         reward for it and s only moves the reference.
@@ -289,6 +308,12 @@ class Reward:
                 self.pk_phi = phi1
             if c.lane_weight:
                 terms.update(self._lane_term(s, lane_features, rebase, died, finished, supported))
+            if c.key_switch_cost and action is not None:
+                a = int(action)
+                if (self.prev_action is not None and a != self.prev_action and self.s is not None
+                        and float(c.key_switch_s[0]) <= self.s < float(c.key_switch_s[1])):
+                    terms["key_switch"] = -c.key_switch_cost
+                self.prev_action = a
         else:
             score = tracker.hs_partial()
             terms["score"] = c.score_scale * (score - self.score)
