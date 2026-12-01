@@ -156,7 +156,7 @@ def main(argv=None) -> int:
             return s
         br._spec = spec_fake
     br.heartbeat = out / "heartbeat.json"
-    ctx = mp.get_context("spawn")
+    ctx = mp_context(log)
     data_q = ctx.Queue()
     try:
         br.run(ctx, data_q, should_stop=lambda: (out / "STOP").is_file(),
@@ -171,6 +171,21 @@ def main(argv=None) -> int:
                 log(f"stopped leftover game processes: {st}")
         data_q.cancel_join_thread()
     return 0
+
+
+PRELOAD = ("numpy", "torch", "numba", "ballrain.env", "ballrain.features", "ballrain.fastreach", "ballrain.train.worker")
+
+
+def mp_context(log):
+    """Start method of the worker processes. Windows / macOS: spawn (every worker imports torch, numba and ballrain itself,
+    about 350 MB each). Linux: a forkserver that imports those modules once (PRELOAD), so the workers forked from it share
+    the library pages copy-on-write. BALLRAIN_MP_START=spawn|forkserver|fork overrides the choice."""
+    method = os.environ.get("BALLRAIN_MP_START") or ("forkserver" if sys.platform.startswith("linux") else "spawn")
+    ctx = mp.get_context(method)
+    if method == "forkserver":
+        ctx.set_forkserver_preload(list(PRELOAD))
+    log(f"worker start method: {method}" + (f" (preload {', '.join(PRELOAD)})" if method == "forkserver" else ""))
+    return ctx
 
 
 if __name__ == "__main__":
