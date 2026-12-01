@@ -162,6 +162,19 @@ def gated_curriculum(starts, cfg, finish_gate: float, *, valid=None):
     return Gated()
 
 
+def build_broadcast_msg(version: int, rms, cu, model=None) -> dict:
+    """Build an immutable snapshot message for async worker / remote-hub fan-out.
+
+    On CPU, ``v.detach().cpu().numpy()`` aliases live parameter storage; copying
+    prevents later in-place ``opt.step()`` writes from mutating arrays still
+    queued for ``QueueFeederThread`` or ``RemoteHub._sender``.
+    """
+    msg = {"version": int(version), "rms": rms.state_dict(), "curriculum": cu.state_dict()}
+    if model is not None:
+        msg["model"] = {k: v.detach().cpu().numpy().copy() for k, v in model.state_dict().items()}
+    return msg
+
+
 def parse(argv=None):
     return build_parser().parse_args(argv)
 
@@ -906,9 +919,7 @@ def main(argv=None) -> int:
     def broadcast(qs=None, with_model=True):
         if cu.cfg.weighted:
             cu.set_bin_fail({b: 1.0 - float(np.mean(v)) for b, v in cu_bins.items() if len(v) >= 10})
-        msg = {"version": counters["update"], "rms": rms.state_dict(), "curriculum": cu.state_dict()}
-        if with_model:
-            msg["model"] = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
+        msg = build_broadcast_msg(counters["update"], rms, cu, model if with_model else None)
         require_finite("publish", {k: msg[k] for k in ("model", "rms") if k in msg})
         for q in (qs or ctrl_qs):
             q.put(msg)
@@ -1531,10 +1542,14 @@ def main(argv=None) -> int:
                         log.msg(f"workers not alive: {dead}")
                     continue
                 if "fatal" in m and m.get("remote"):
+                    if sil is not None:
+                        sil.drop_worker(m["wid"])
                     log.msg(f"remote worker {m['wid']} fatal: {m['fatal'][-800:]}")
                     continue
                 if "fatal" in m:
                     i = m["wid"]
+                    if sil is not None:
+                        sil.drop_worker(i, names[i])
                     restarts[i] += 1
                     counters["worker_restarts"] += 1
                     log.msg(f"worker {i} fatal (restart {restarts[i]}): {m['fatal'][-1500:]}")
@@ -1584,10 +1599,14 @@ def main(argv=None) -> int:
                 counters["frames"] += m["frames"]
                 reset_frac.append(m["t_reset"] / max(m["t_chunk"], 1e-9))
                 if m["raw"].shape[1] != n_obs:  # a worker still on an older observation layout (remote, before its restart)
+                    if sil is not None:
+                        sil.drop_worker(m.get("wid"), m.get("copy"))
                     counters["dropped_chunks"] += 1
                     continue
                 if counters["update"] - m["version"] > (a.max_stale_remote if m.get("remote") else a.max_stale):
                     # by source and lag (versions behind), for the log line: are drops a backlog or late arrivals?
+                    if sil is not None:
+                        sil.drop_worker(m.get("wid"), m.get("copy"))
                     dk = f"{'remote' if m.get('remote') else 'local'}:{min(counters['update'] - m['version'], 9)}"
                     drop_hist[dk] = drop_hist.get(dk, 0) + 1
                     counters["dropped_chunks"] += 1
@@ -1613,7 +1632,9 @@ def main(argv=None) -> int:
             tu = time.perf_counter()
             ustats, astats = {}, {}
             if skipped:
-                pass
+                if sil is not None:
+                    for c in chunks:
+                        sil.drop_worker(c.get("wid"), c.get("copy"))
             elif first:  # the first batch only fits the observation statistics
                 first = False
             else:

@@ -69,33 +69,95 @@ class SILBuffer:
         self.added += len(act)
         self._trim()
 
+    def _discard_rows(self, st: dict) -> None:
+        rows = st["rows"]
+        if rows:
+            self.discarded += len(rows)
+            rows.clear()
+        st["ep_id"] = None
+
+    def drop_worker(self, wid, copy=None) -> int:
+        """Discard any pending rows belonging to (wid, copy) (or all copies for wid when copy is None)."""
+        dropped = 0
+        for key in list(self.pending):
+            if key[0] == wid and (copy is None or key[1] == copy):
+                st = self.pending.pop(key)
+                n = len(st["rows"])
+                if n:
+                    self.discarded += n
+                    dropped += n
+        return dropped
+
     def offer(self, chunks: list, raw: np.ndarray, act: np.ndarray, ret: np.ndarray, adv: np.ndarray,
               adv_std: float) -> int:
         """The batch's rows in chunk order (the chunks' rows concatenated, as in the PPO batch). Rows above the
         threshold become pending candidates of their worker; a candidate is confirmed (enters the buffer) after
         `horizon` further rows of its life, or when that life ends with LevelFinish; it is dropped when the life ends
-        any other way first (death, stall, cap, error). Chunks of one worker must come in order. Returns the rows
-        confirmed by this call."""
+        any other way first (death, stall, cap, error). Chunks of one worker must come in order; worker restarts
+        (`worker_uid`), chunk gaps (`chunk_seq`), or life changes (`episode_id`) discard any prior pending rows for
+        that worker key. Returns the rows confirmed by this call."""
         thr = self.adv_min * adv_std if adv_std > 0 else np.inf
         before = self.added
         off = 0
         for c in chunks:
             T = len(c["actions"])
             key = (c.get("wid"), c.get("copy"))
-            st = self.pending.setdefault(key, {"n": 0, "rows": []})
+            st = self.pending.setdefault(key, {"n": 0, "rows": [], "worker_uid": None, "chunk_seq": None, "ep_id": None})
+            wuid = c.get("worker_uid")
+            cseq = c.get("chunk_seq")
+            if st["rows"]:
+                if wuid != st.get("worker_uid"):
+                    self._discard_rows(st)
+                elif cseq is not None or st.get("chunk_seq") is not None:
+                    prev_seq = st.get("chunk_seq")
+                    if cseq is None or prev_seq is None or int(cseq) != int(prev_seq) + 1:
+                        self._discard_rows(st)
+            st["worker_uid"] = wuid
+            st["chunk_seq"] = None if cseq is None else int(cseq)
+
+            raw_ep_id = c.get("episode_id")
+            if raw_ep_id is None:
+                ep_ids = None
+                if st["rows"] and st.get("ep_id") is not None:
+                    self._discard_rows(st)
+            else:
+                if st["rows"] and st.get("ep_id") is None:
+                    self._discard_rows(st)
+                if np.ndim(raw_ep_id) == 0:
+                    ep_val = raw_ep_id.item() if isinstance(raw_ep_id, np.generic) else raw_ep_id
+                    ep_ids = [ep_val] * T
+                else:
+                    ep_arr = np.asarray(raw_ep_id)
+                    if len(ep_arr) != T:
+                        self._discard_rows(st)
+                        ep_ids = None
+                    else:
+                        ep_ids = ep_arr.tolist()
+
             ends = np.flatnonzero(np.asarray(c.get("terminated", np.zeros(T, bool)))
                                   | np.asarray(c.get("truncated", np.zeros(T, bool))))
-            eps = c.get("episodes") or []
-            reasons = [e.get("end") for e in eps] if len(eps) == len(ends) else [None] * len(ends)
-            end_at = dict(zip(ends.tolist(), reasons))
+            if "end_reasons" in c and c["end_reasons"] is not None:
+                er = c["end_reasons"]
+                end_at = {int(idx): er.get(int(idx)) for idx in ends.tolist()}
+            else:
+                eps = c.get("episodes") or []
+                reasons = [e.get("end") for e in eps] if len(eps) == len(ends) else [None] * len(ends)
+                end_at = dict(zip(ends.tolist(), reasons))
             cand = set(np.flatnonzero(adv[off:off + T] > thr).tolist())
             rows = st["rows"]
             for t in range(T):
+                ep_t = None if ep_ids is None else ep_ids[t]
+                if rows and ep_t is not None and st.get("ep_id") is not None and ep_t != st["ep_id"]:
+                    self._discard_rows(st)
                 st["n"] += 1
                 i = off + t
                 if t in cand:
                     key_t = float(raw[i, self.sector_col]) if self.sector_col is not None else st["n"] + self.horizon
-                    rows.append([key_t, raw[i], act[i], ret[i], adv[i] / adv_std])
+                    # Store compact owned float32 copies so pending rows never pin the full batch raw array.
+                    rows.append([key_t, np.array(raw[i], dtype=np.float32, copy=True), int(act[i]), float(ret[i]),
+                                 float(adv[i] / adv_std)])
+                    if ep_t is not None:
+                        st["ep_id"] = ep_t
                 if t in end_at:  # the life ends at this row: its candidates are confirmed or dropped together
                     if rows:
                         if end_at[t] == "LevelFinish":
@@ -103,6 +165,7 @@ class SILBuffer:
                         else:
                             self.discarded += len(rows)
                         rows.clear()
+                    st["ep_id"] = None
                     continue
                 k = 0
                 if self.sector_col is not None:  # confirmed once the life is in a later sector than the candidate
@@ -115,9 +178,13 @@ class SILBuffer:
                 if k:
                     self._commit(rows[:k])
                     del rows[:k]
+                    if not rows:
+                        st["ep_id"] = None
             if len(rows) > self.max_pending:  # a worker that stopped sending: forget its oldest candidates
                 self.discarded += len(rows) - self.max_pending
                 del rows[:len(rows) - self.max_pending]
+            if not rows:
+                self.pending.pop(key, None)
             off += T
         return self.added - before
 

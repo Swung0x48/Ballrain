@@ -30,6 +30,7 @@ import queue
 import shutil
 import time
 import traceback
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -303,6 +304,7 @@ def stall_age(ep, frame, s, branch, speed, progress, pause_speed, hard_limit, wi
 
 class _Episode:
     def __init__(self, info: dict, env, version: int, cap_frames: int | None):
+        self.id = 0
         st = info.get("start") or {}
         self.d = {"kind": st.get("kind"), "start_frame": int(st.get("frame") or 0), "copy": st.get("copy"),
                   "start_sector": int(info.get("sector") or 0), "start_sr_ms": float(info.get("sr_ms") or 0.0),
@@ -455,6 +457,9 @@ class Worker:
         self.version = -1
         self.rms = None
         self.stop = False
+        self._worker_uid = uuid.uuid4().hex[:16]
+        self._chunk_seq = 0
+        self._ep_seq = 0
         self._wd_boot: dict = {}  # WorkerSpec.window_death: route bin -> running mean of a survivor's critic value
 
     # ---------------------------------------------------------------------------------------- env
@@ -898,7 +903,9 @@ class Worker:
             pass
 
     def _episode(self, info) -> _Episode:
+        self._ep_seq += 1
         ep = _Episode(info, self.env, self.version, self._cap_frames(info))
+        ep.id = self._ep_seq
         if self.spec.start_tags:  # how this life started, for the learner's start families (WorkerSpec.start_tags)
             st = info.get("start") or {}
             ep.d["start_tag"] = {"kind": ep.d["kind"], "frame": ep.d["start_frame"], "sector": ep.d["start_sector"],
@@ -938,7 +945,7 @@ class Worker:
             buf = {"obs": None, "raw": np.zeros((T, n_obs), np.float32),
                    "actions": np.zeros(T, np.int64), "logp": np.zeros(T, np.float32), "values": np.zeros(T, np.float32),
                    "rewards": np.zeros(T, np.float32), "terminated": np.zeros(T, bool), "truncated": np.zeros(T, bool),
-                   "trunc_values": np.zeros(T, np.float32)}
+                   "trunc_values": np.zeros(T, np.float32), "episode_id": np.zeros(T, np.int64), "end_reasons": {}}
             if sp.start_tags:
                 buf.update(start_tags=[], start_ref=np.full(T, -1, np.int16), past_cp=np.zeros(T, bool))
             episodes = []
@@ -960,9 +967,11 @@ class Worker:
                     obs2, r, term, trunc, info2 = self.env.step(a)
                 except Exception as e:  # noqa: BLE001  should not happen (the env truncates on PeerGone / Timeout)
                     self.errors.append(f"step: {type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
-                    if t > 0:
+                    if (t > 0 and buf["episode_id"][t - 1] == ep.id
+                            and not (buf["terminated"][t - 1] or buf["truncated"][t - 1])):
                         buf["truncated"][t - 1] = True
                         buf["trunc_values"][t - 1] = float(v)
+                        buf["end_reasons"][t - 1] = "error"
                     ep_d = ep.finish(info, "error", self.env, self.env._ep_frames)
                     episodes.append(ep_d)
                     try:
@@ -1070,6 +1079,7 @@ class Worker:
                             self._wd_boot[wb] = window_death_ema(self._wd_boot.get(wb), (self.np_policy or self.model).value(
                                 normalize(obs2, self.rms)), float(wd.get("ema", 0.05)))
                 buf["raw"][t] = obs
+                buf["episode_id"][t] = ep.id
                 if sp.start_tags:
                     self._tag_row(buf, t, ep, past_cp)
                 buf["actions"][t], buf["logp"][t], buf["values"][t] = a, logp, v
@@ -1080,6 +1090,8 @@ class Worker:
                         buf["trunc_values"][t] = window_death_boot(self._wd_boot, window_death_bin(wd, s_before), float(v))
                     else:
                         buf["trunc_values"][t] = (self.np_policy or self.model).value(normalize(obs2, self.rms))
+                if term or trunc:
+                    buf["end_reasons"][t] = end or "truncated"
                 t += 1
                 if term or trunc:
                     skip = self._skip_respawn(end, info2)
@@ -1096,7 +1108,9 @@ class Worker:
             buf["last_value"] = (self.np_policy or self.model).value(normalize(obs, self.rms))
             buf.update(wid=sp.wid, copy=sp.copy, version=version, episodes=episodes, runs=self.pending_runs,
                        backend=getattr(sp.env, "backend", "retail"),
+                       worker_uid=self._worker_uid, chunk_seq=self._chunk_seq,
                        errors=self.errors, t_chunk=time.perf_counter() - t0, t_reset=t_reset, frames=frames)
+            self._chunk_seq += 1
             self.pending_runs, self.errors = [], []
             self.data_q.put(buf)
             self._drain()
