@@ -102,8 +102,12 @@ h3 { margin: 18px 0 6px; color: var(--amber); font: 900 16px/1.3 "Ballrain Serif
 .buf .state.full { color: var(--good); }
 .buf .bar { position: relative; width: 100%; height: 16px; border: 1px solid var(--brass); border-radius: 9px;
             background: rgba(0, 0, 0, .45); overflow: hidden; }
-.buf .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg, #b8893a, #ffcf5a); }
-.buf .bar i.low { background: linear-gradient(90deg, #8a2c1a, #ff7a66); }
+.buf .bar i { position: absolute; left: 0; top: 0; bottom: 0; transition: width .4s; }
+/* by fill: red < 30 %, yellow < 70 %, green */
+.buf .bar i.low { background: linear-gradient(90deg, #8a2c1a, #ff6a55); }
+.buf .bar i.mid { background: linear-gradient(90deg, #a87a1e, #ffd23f); }
+.buf .bar i.high { background: linear-gradient(90deg, #2f7a3e, #6fdc8a); }
+.buf .pct.low { color: #ff6a55; } .buf .pct.mid { color: #ffd23f; } .buf .pct.high { color: #6fdc8a; }
 .doc .dl { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 10px; }
 .doc .dl .mbtn { color: #d8d4cc; }
 .doc table.files td, .doc table.files th { width: auto; padding: 3px 8px; }
