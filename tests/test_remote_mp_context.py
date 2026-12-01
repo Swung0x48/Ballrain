@@ -1,8 +1,13 @@
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ballrain.train import mp_context as shared_mp  # noqa: E402
 
 
 def _load():
@@ -28,3 +33,31 @@ def test_env_override(monkeypatch):
     msgs = []
     assert mod.mp_context(msgs.append).get_start_method() == "spawn"
     assert "preload" not in msgs[0]
+
+
+def test_linux_forkserver_preload(monkeypatch):
+    monkeypatch.delenv("BALLRAIN_MP_START", raising=False)
+    monkeypatch.setattr(shared_mp.sys, "platform", "linux")
+    recorded = {}
+
+    class FakeCtx:
+        def set_forkserver_preload(self, mods):
+            recorded["preload"] = list(mods)
+
+    def fake_get_context(method):
+        recorded["method"] = method
+        return FakeCtx()
+
+    monkeypatch.setattr(shared_mp.mp, "get_context", fake_get_context)
+    msgs = []
+    shared_mp.mp_context(msgs.append)
+    assert recorded["method"] == "forkserver"
+    assert recorded["preload"] == list(shared_mp.PRELOAD)
+    assert "forkserver" in msgs[0] and "preload" in msgs[0]
+
+
+def test_train_m2_uses_shared_mp_context():
+    src = (ROOT / "scripts" / "train_m2.py").read_text(encoding="utf-8")
+    assert "from ballrain.train.mp_context import mp_context" in src
+    assert "mp_context(log.msg)" in src
+    assert 'mp.get_context("spawn")' not in src

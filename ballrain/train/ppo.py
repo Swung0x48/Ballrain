@@ -43,7 +43,12 @@ class RunningMeanStd:
 
 
 def normalize(x: np.ndarray, rms: dict, clip: float = 10.0) -> np.ndarray:
-    return np.clip((x - rms["mean"]) / np.sqrt(rms["var"] + 1e-8), -clip, clip).astype(np.float32)
+    mean = np.asarray(rms["mean"], np.float32)
+    inv_std = (1.0 / np.sqrt(np.asarray(rms["var"], np.float64) + 1e-8)).astype(np.float32)
+    out = np.asarray(x, np.float32) - mean
+    out *= inv_std
+    np.clip(out, -clip, clip, out=out)
+    return out
 
 
 def _mlp(n_in, hidden, n_out, act, out_gain):

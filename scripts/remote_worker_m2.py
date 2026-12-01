@@ -16,7 +16,6 @@ workers close their game processes, then any Player.exe still running in the cop
 from __future__ import annotations
 
 import argparse
-import multiprocessing as mp
 import os
 import sys
 import time
@@ -27,6 +26,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
 from ballrain import clock  # noqa: E402
+from ballrain.train.mp_context import PRELOAD, mp_context  # noqa: E402
 
 LOCAL_OVERRIDE_FIELDS = ("skip_respawn_from_sector",)
 
@@ -171,21 +171,6 @@ def main(argv=None) -> int:
                 log(f"stopped leftover game processes: {st}")
         data_q.cancel_join_thread()
     return 0
-
-
-PRELOAD = ("numpy", "torch", "numba", "ballrain.env", "ballrain.features", "ballrain.fastreach", "ballrain.train.worker")
-
-
-def mp_context(log):
-    """Start method of the worker processes. Windows / macOS: spawn (every worker imports torch, numba and ballrain itself,
-    about 350 MB each). Linux: a forkserver that imports those modules once (PRELOAD), so the workers forked from it share
-    the library pages copy-on-write. BALLRAIN_MP_START=spawn|forkserver|fork overrides the choice."""
-    method = os.environ.get("BALLRAIN_MP_START") or ("forkserver" if sys.platform.startswith("linux") else "spawn")
-    ctx = mp.get_context(method)
-    if method == "forkserver":
-        ctx.set_forkserver_preload(list(PRELOAD))
-    log(f"worker start method: {method}" + (f" (preload {', '.join(PRELOAD)})" if method == "forkserver" else ""))
-    return ctx
 
 
 if __name__ == "__main__":

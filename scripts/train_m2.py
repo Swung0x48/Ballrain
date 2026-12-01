@@ -39,6 +39,7 @@ sys.path.insert(0, str(REPO))
 import numpy as np  # noqa: E402
 
 from ballrain import clock  # noqa: E402
+from ballrain.train.mp_context import mp_context  # noqa: E402
 
 RECORD = "SR01_1_14_457_264"
 RECORDS = {1: RECORD, 2: "SR02_1_28_992_264"}  # default start record per level (--record overrides)
@@ -850,7 +851,7 @@ def main(argv=None) -> int:
             if instances.running_in_copy(instances.get_copy(n)):
                 raise SystemExit(f"Player.exe already running in {n}")
 
-    ctx = mp.get_context("spawn")
+    ctx = mp_context(log.msg)
     data_q = ctx.Queue()  # local worker processes -> learner
     # The main loop reads in_q only: the local workers' chunks are moved over from data_q by a thread, and the remote
     # hub puts its chunks straight into in_q (before 2026-11-26 the hub put them into data_q, which pickled each
@@ -1197,6 +1198,9 @@ def main(argv=None) -> int:
             from ballrain.curriculum import TasStarts
             OC.write(demo["raw"], obs_layout(env_cfg.features)[1],
                      OC.spawn_quarter(TasStarts(env_cfg.start_record, camera_tol=None)))
+        if a.device != "cpu":
+            demo["raw_t"] = torch.as_tensor(demo["raw"], dtype=torch.float32, device=a.device)
+            demo["act_t"] = torch.as_tensor(demo["act"], dtype=torch.long, device=a.device)
         log.msg(f"imitation: {len(demo['act'])} demonstrated states from {a.demo} (ranges {z['ranges']}), coef "
                 f"{a.demo_coef} -> {a.demo_coef_floor} over {a.demo_decay_updates} updates")
 
@@ -1650,12 +1654,21 @@ def main(argv=None) -> int:
                     if al is not None:
                         akw = {"anchor_logp": al, "anchor_weight": aw, "anchor_coef": a.anchor_coef}
                 tu_ppo = time.perf_counter()
+                value_only = updates_this_process < a.value_warmup
+                dkw = {}
+                if demo is not None and not value_only:
+                    if "raw_t" in demo:
+                        dm = torch.as_tensor(rms.mean, dtype=torch.float32, device=a.device)
+                        di = torch.as_tensor(1.0 / np.sqrt(rms.var + 1e-8), dtype=torch.float32, device=a.device)
+                        dkw = {"demo_obs": ((demo["raw_t"] - dm) * di).clamp_(-10.0, 10.0),
+                               "demo_act": demo["act_t"], "demo_coef": demo_coef_now()}
+                    else:
+                        dkw = {"demo_obs": normalize(demo["raw"], rms.state_dict()), "demo_act": demo["act"],
+                               "demo_coef": demo_coef_now()}
                 ustats = nf_guard.update(u_next, chunks, {"values": np.concatenate(vals)}, model, opt, batch, a.epochs,
                                          a.minibatch, a.clip, a.vf_coef, a.ent_coef, a.max_grad_norm, a.device, gen,
                                          a.target_kl, teacher_logp=tl, teacher_mask=tm, teacher_coef=tc, teacher_weight=tw,
-                                         value_only=updates_this_process < a.value_warmup,
-                                         **({"demo_obs": normalize(demo["raw"], rms.state_dict()), "demo_act": demo["act"],
-                                             "demo_coef": demo_coef_now()} if demo is not None else {}), **akw, **skw)
+                                         value_only=value_only, **dkw, **akw, **skw)
                 if demo is not None and ustats is not None:
                     ustats["demo_coef"] = demo_coef_now()
                 if ustats is not None:  # TensorBoard only (a new updates.csv column would start updates.<i>.csv)
