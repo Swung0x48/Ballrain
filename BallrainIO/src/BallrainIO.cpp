@@ -917,13 +917,22 @@ void BallrainIO::OnPreProcessInput() {
         Stop(StopReason::RecordEnd);
         return;
     }
-    SetKeyboardState(m_InputHook->GetKeyboardState(), frame->keys);
+    uint32_t keys = frame->keys;
+    if (LiveKeysNow()) {
+        // 0.3.7, the play tool after the hand-over: the game read the keyboard itself (its own key settings); record
+        // the logical keys from that state as TASSupport records (TASSupport.cpp:492, 851: bit 0 of each bound key)
+        // and leave the state alone: writing it back would drop the input manager's KS_RELEASED mark (a released
+        // key reads 3 for a frame, then idle) and keep the key down for good.
+        keys = GetKeyboardBits(m_InputHook->GetKeyboardState());
+    } else {
+        SetKeyboardState(m_InputHook->GetKeyboardState(), keys);
+    }
     float delta = m_InjectedDelta;
     if (m_DeltaFrame != m_FrameIndex) {   // the Time callback did not run first in this frame
         delta = m_TimeManager->GetLastDeltaTime();
         GetLogger()->Error("frame %u: input before time; logged the game's own delta", (unsigned) m_FrameIndex);
     }
-    m_FrameLog.push_back(Frame{delta, frame->keys});
+    m_FrameLog.push_back(Frame{delta, keys});
     ++m_FrameIndex;
     if (m_Mode == Mode::Agent) {
         ++m_Covered;
@@ -1074,18 +1083,6 @@ void BallrainIO::AcquireKeyBindings() {   // reference :694-703
     } else {
         GetLogger()->Error("Keyboard array not found: default key bindings");
     }
-    // 0.3.6, the play tool only: BALLRAIN_KEYS_OUT = a file that gets the game's own bindings (CKKEYBOARD codes,
-    // "up down left right shift space"), so the client reads the keys the player chose. Unset: nothing written.
-    const wchar_t *out = _wgetenv(L"BALLRAIN_KEYS_OUT");
-    if (out && *out) {
-        const std::wstring tmp = std::wstring(out) + L".tmp";
-        if (FILE *f = _wfopen(tmp.c_str(), L"wb")) {
-            std::fprintf(f, "%d %d %d %d %d %d\n", (int) m_KeyUp, (int) m_KeyDown, (int) m_KeyLeft, (int) m_KeyRight,
-                         (int) m_KeyShift, (int) m_KeySpace);
-            std::fclose(f);
-            MoveFileExW(tmp.c_str(), out, MOVEFILE_REPLACE_EXISTING);
-        }
-    }
 }
 
 void BallrainIO::ResetPhysicsTime() {
@@ -1122,6 +1119,20 @@ void BallrainIO::SetKeyboardState(unsigned char *dest, uint32_t keys) const {
     dest[m_KeySpace] = keys >> 5 & 1u;
     dest[CKKEY_ESCAPE] = keys >> 7 & 1u;
     dest[CKKEY_RETURN] = keys >> 8 & 1u;
+}
+
+uint32_t BallrainIO::GetKeyboardBits(const unsigned char *src) const {
+    // The inverse of SetKeyboardState (same bits); TASSupport::GetKeyboardState keeps bit 0 (KS_PRESSED) of each key.
+    if (!src)
+        return 0;
+    return (src[m_KeyUp] & 1u) | (src[m_KeyDown] & 1u) << 1 | (src[m_KeyLeft] & 1u) << 2 | (src[m_KeyRight] & 1u) << 3 |
+           (src[m_KeyShift] & 1u) << 4 | (src[m_KeySpace] & 1u) << 5 | (src[CKKEY_Q] & 1u) << 6 |
+           (src[CKKEY_ESCAPE] & 1u) << 7 | (src[CKKEY_RETURN] & 1u) << 8;
+}
+
+bool BallrainIO::LiveKeysNow() const {
+    return m_LiveKeys && m_Mode == Mode::Agent && !m_InPrefix && m_BannerFrame >= 0 &&
+           (long long) m_FrameIndex >= m_BannerFrame;
 }
 
 void BallrainIO::ResetKeyboardState(unsigned char *dest) const {

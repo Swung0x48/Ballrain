@@ -30,7 +30,7 @@ public:
     explicit BallrainIO(IBML *bml) : IMod(bml) {}
 
     const char *GetID() override { return "BallrainIO"; }
-    const char *GetVersion() override { return "0.3.6"; }
+    const char *GetVersion() override { return "0.3.7"; }
     const char *GetName() override { return "BallrainIO"; }
     const char *GetAuthor() override { return "Swung0x48"; }
     const char *GetDescription() override { return "Ballrain episode I/O (legacy TAS replay, agent mode)."; }
@@ -106,6 +106,8 @@ private:
     void ResetPhysicsTime();
     void SetKeyboardState(unsigned char *dest, uint32_t keys) const;
     void ResetKeyboardState(unsigned char *dest) const;
+    uint32_t GetKeyboardBits(const unsigned char *src) const;
+    bool LiveKeysNow() const;
     CK3dEntity *GetActiveBall() const;
 
     void OpenOutputs();
@@ -184,6 +186,7 @@ private:
     unsigned long long m_BannerT0 = 0;   // the replay rate for the progress bar
     long long m_BannerF0 = 0;
     bool m_BannerHold = false;
+    bool m_LiveKeys = false;   // BALLRAIN_LIVE_KEYS=1 (0.3.7): from the hand-over frame on, the game's own keyboard
     void CaptureClose();
     static void CaptureRenderCallback(CKRenderContext *rc, void *self);
     void CaptureFrame(CKRenderContext *rc);

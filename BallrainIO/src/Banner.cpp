@@ -22,6 +22,8 @@ void BallrainIO::BannerInit() {
     m_BannerLead = (l && *l) ? std::atoll(l) : 792;
     const char *h = std::getenv("BALLRAIN_BANNER_HOLD");   // 1: the client holds the hand-over frame until Enter
     m_BannerHold = h && *h == '1';
+    const char *lk = std::getenv("BALLRAIN_LIVE_KEYS");   // 1: the player's keys come from the game itself after K
+    m_LiveKeys = lk && *lk == '1';
 }
 
 void BallrainIO::BannerDraw() {

@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.16"
+VERSION = "0.1.17"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -290,8 +290,9 @@ def game_hashes(game: Path) -> dict:
 
 
 # ================================================================================================ keyboard
-VK = {"up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27, "shift": 0x10, "space": 0x20, "q": 0x51,
-      "esc": 0x1B, "enter": 0x0D, "f5": 0x74, "f10": 0x79}
+# The client reads only its own hotkeys; the player's game keys are read by the game (its own key settings) and
+# recorded by BallrainIO 0.3.7, as TASSupport records.
+VK = {"f5": 0x74, "f10": 0x79}
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _user32.GetAsyncKeyState.restype = ctypes.c_short
 _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -300,66 +301,6 @@ KEYBOARD_OFF = False
 
 def key_down(name: str) -> bool:
     return False if KEYBOARD_OFF else bool(_user32.GetAsyncKeyState(VK[name]) & 0x8000)
-
-
-# The game's own key settings (Ballance options): BallrainIO 0.3.6 writes the bound keys to BALLRAIN_KEYS_OUT as
-# CKKEYBOARD codes, which are DirectInput scan codes (Virtools CKEnums.h: CKKEY_UP = 0xC8, CKKEY_LSHIFT = 0x2A).
-# A key left at the game's default keeps the client's old reading (Shift = either Shift).
-GAME_KEYS = ("up", "down", "left", "right", "shift", "space")
-GAME_KEY_DEFAULT = (0xC8, 0xD0, 0xCB, 0xCD, 0x2A, 0x39)
-_user32.MapVirtualKeyW.restype = ctypes.c_uint
-_user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
-_user32.GetKeyNameTextW.argtypes = [ctypes.c_long, ctypes.c_wchar_p, ctypes.c_int]
-
-
-def scan_to_vk(code: int) -> int:
-    """VK of a DirectInput scan code (bit 7 = the E0 prefix), 0 when Windows has none."""
-    sc = (code & 0x7F) | (0xE000 if code & 0x80 else 0)
-    return int(_user32.MapVirtualKeyW(sc, 3))  # MAPVK_VSC_TO_VK_EX
-
-
-def scan_name(code: int) -> str:
-    buf = ctypes.create_unicode_buffer(32)
-    n = _user32.GetKeyNameTextW(((code & 0x7F) << 16) | ((1 << 24) if code & 0x80 else 0), buf, 32)
-    return buf.value[:n] if n > 0 else f"0x{code:02X}"
-
-
-def use_game_keys(path: Path) -> None:
-    """Read the game's bindings (BallrainIO's BALLRAIN_KEYS_OUT file) into VK; say once which keys differ."""
-    global _keys_said
-    try:
-        codes = [int(x) for x in path.read_text(encoding="ascii").split()]
-    except (OSError, ValueError):
-        return  # an older mod: the default keys
-    if len(codes) != len(GAME_KEYS):
-        return
-    changed = []
-    for name, code, dflt in zip(GAME_KEYS, codes, GAME_KEY_DEFAULT):
-        vk = scan_to_vk(code) if code != dflt else DEFAULT_VK[name]
-        if not vk:
-            say(f"  提示：游戏里给“{GAME_KEY_TEXT[name]}”设的键（{scan_name(code)}）这里认不出来，还是用默认键")
-            vk = DEFAULT_VK[name]
-        elif code != dflt:
-            changed.append(f"{GAME_KEY_TEXT[name]} = {scan_name(code)}")
-        VK[name] = vk
-    if changed and changed != _keys_said:
-        say("  按游戏里的按键设置：" + "，".join(changed))
-        _keys_said = changed
-
-
-DEFAULT_VK = dict(VK)
-GAME_KEY_TEXT = {"up": "前", "down": "后", "left": "左", "right": "右", "shift": "转视角", "space": "抬视角"}
-_keys_said: list = []
-
-
-def read_game_keys(tas) -> int:
-    k = 0
-    for name, bit in (("up", tas.KEY_UP), ("down", tas.KEY_DOWN), ("left", tas.KEY_LEFT), ("right", tas.KEY_RIGHT),
-                      ("shift", tas.KEY_SHIFT), ("space", tas.KEY_SPACE), ("q", tas.KEY_Q), ("esc", tas.KEY_ESC),
-                      ("enter", tas.KEY_ENTER)):
-        if key_down(name):
-            k |= bit
-    return k
 
 
 class Edge:
@@ -477,9 +418,7 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frame
         os.environ["BALLRAIN_AUDIO"] = "1"
         os.environ["BALLRAIN_FOCUS"] = "1"
     os.environ["BALLRAIN_NOFOCUS"] = "0"
-    keys_out = run_dir / "game_keys.txt"
-    keys_out.unlink(missing_ok=True)
-    os.environ["BALLRAIN_KEYS_OUT"] = str(keys_out)  # BallrainIO 0.3.6 writes the game's key settings there
+    os.environ["BALLRAIN_LIVE_KEYS"] = "1"  # BallrainIO 0.3.7: from the hand-over frame on, the game reads its own keyboard
     instances.LAUNCH_RECIPE = instances.launch_direct
     gc = instances.get_copy("game", PLAY)
     if instances.running_in_copy(gc):
@@ -513,8 +452,22 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frame
     finally:
         stop.set()
         th.join(2.0)
-    use_game_keys(keys_out)
     return s, frames[int(s.frames_done):k]
+
+
+def mod_keys(s, frames, k: int):
+    """The frames as the mod ran them (its frame log, BallrainIO 0.3.7): before the hand-over the same as sent, after
+    it the keys the game read itself. Returns (frames, True), or (the sent frames, False) when the log is missing or
+    its first k frames differ from what was sent."""
+    from ballrain import tas
+    p = s.mod_framelog()
+    try:
+        fl = tas.load_raw(p) if p else None
+    except Exception:  # noqa: BLE001
+        fl = None
+    if fl is None or len(fl) != len(frames) or len(fl) < k or fl[:k].tobytes() != frames[:k].tobytes():
+        return frames, False
+    return fl.copy(), True
 
 
 def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> dict:
@@ -571,8 +524,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
             if f5():
                 restart, end = True, "restart"
                 break
-            keys = read_game_keys(tas)
-            one["keys"][0] = keys
+            keys = 0  # the player's keys: the game reads them itself (its own key settings), the mod records them
             ev0 = len(s.tracker.events)
             ta = time.perf_counter()
             try:
@@ -608,6 +560,12 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
         pass
     finally:
         s.close(kill=True)
+    frames, keys_ok = mod_keys(s, frames, k)
+    if keys_ok:
+        kk = frames["keys"][k:k + len(rows) - 1]
+        rows = rows[:1] + [r[:3] + (int(x),) + r[4:] for r, x in zip(rows[1:], kk)]
+    else:
+        say("  这一局的按键记录没拿到（游戏没有正常结束），不上传。")
     arr = {f: np.asarray(c, dt) for f, c, dt in zip(FIELDS, list(zip(*rows)), DTYPES)}
     np.savez_compressed(run_dir / "round.npz", **arr, start_frame=k, delta_ms=np.float32(DELTA), speed=speed,
                         end_reason=str(end), mode="handover", task=comp["task"], prefix_sha256=comp["prefix_sha256"])
@@ -627,12 +585,13 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
                "pacing": {"wall_s": round(wall, 3), "fps": round(n / wall, 1) if wall > 0 else None,
                           "target_fps": round(264.0 * speed, 1) if speed > 0 else None, "rebases_100ms": late},
                "game_files": hashes, "tas_frames": int(len(frames)),
+               "keys_source": "game" if keys_ok else "missing",
                "files": ["round.npz", "round.json", "round.tas"]}
     (run_dir / "round.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
     res = "过关" if summary["finished"] else ("掉落" if summary["fell"] else end)
     say(f"=== {res}：交接后 {n} 帧，SR {summary['sr_s_from_handover']:.3f} 秒，实际 {summary['pacing']['fps']} 帧/秒"
         f"（目标 {summary['pacing']['target_fps']}）")
-    summary["_restart"], summary["_quit"] = restart, quit_
+    summary["_restart"], summary["_quit"], summary["_upload"] = restart, quit_, keys_ok
     return summary
 
 
@@ -728,11 +687,12 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
                 pass
             return
         n += 1
-        pack(run_dir, comp["completion_id"])
+        if sm["_upload"]:
+            pack(run_dir, comp["completion_id"])
         flush_outbox(api)
         if sm["_quit"] or (args.no_keyboard and n >= 2):
             return
-        if sm["_restart"]:
+        if sm["_restart"] or args.no_keyboard:  # tests (--no-keyboard) cannot press F5: the next round at once
             continue
         say("  F5 = 再来一局（新的交接点），F10 = 回任务列表")
         f5, f10 = Edge("f5"), Edge("f10")
@@ -875,7 +835,7 @@ def main() -> int:
                 say(f"打不开浏览器，请手动打开：{guide}")
             continue
         if v.isdigit() and 1 <= int(v) <= len(items):
-            say("提示：游戏窗口出来后不用点它，按键是全局读取的；玩的时候别在其它程序里打字。")
+            say("提示：按键由游戏自己读（用你在游戏里设的键），游戏窗口要在最前面；F5 / F10 在哪都能按。")
             run_stretch(api, items[int(v) - 1], args, hashes)
 
 
