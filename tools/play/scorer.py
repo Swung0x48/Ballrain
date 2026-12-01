@@ -49,6 +49,9 @@ ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 STEP = 4  # trajectory points every 4 frames (66 per second of game time)
 OFFLINE_DIST = 19.0  # normal S2 ramp near s=1300 is ~16 m from the TAS jump line; true shortcuts/falls exceed 20 m or reacquire
 TZ = "UTC-4"
+HL_BIN_DEFAULT = REPO / "runtime/hl-win/bin-x86p2002f-pressure/BallanceMMOSimTool.exe"
+HL_ROOT_DEFAULT = REPO / "runtime/hl-win/game"
+USE_HEADLESS = True
 
 
 def log(msg: str) -> None:
@@ -78,19 +81,38 @@ def db_rows(sql: str, args=()) -> list:
         con.close()
 
 
+def _headless_launcher():
+    """Return a SimTools HeadlessLauncher (ball_order='retail') if binary + game root exist, else None."""
+    if not USE_HEADLESS:
+        return None
+    import os
+    b = Path(os.environ.get("BALLRAIN_HL_BIN") or HL_BIN_DEFAULT)
+    r = Path(os.environ.get("BALLRAIN_HL_ROOT") or HL_ROOT_DEFAULT)
+    if b.is_file() and (r / "base.cmo").is_file():
+        from ballrain.headless import HeadlessLauncher
+        return HeadlessLauncher(binary=str(b), root=str(r), ball_order="retail")
+    return None
+
+
 def replay(tas_path: Path, work: Path, tries: int = 3):
-    """(meta, trajectory, try index) of the first replay whose positions match, or of the last try."""
+    """(meta, trajectory, try index) of the first replay whose positions match, or of the last try.
+    Tries SimTools headless (2002 physics, ball_order='retail') first for speed (~18 s vs 45-250 s) and
+    zero graphics dependency; falls back to retail play-score-00 if headless is unavailable or diverges."""
     from ballrain import instances
     from ballrain.client import GameLauncher
     from ballrain.dataset import record_trajectory, replay_record
+    hl = _headless_launcher()
+    if hl is not None:
+        meta = replay_record(tas_path, work, copy="hl-score-00", level=1, name="hl0", trace=False, launcher=hl)
+        tr = record_trajectory(work / "hl0", 1) if meta.get("error") is None else None
+        yield (meta, tr, 0)
     instances.LAUNCH_RECIPE = instances.launch_direct
-    out = None
+    off = 1 if hl is not None else 0
     for j in range(tries):
         meta = replay_record(tas_path, work, copy=COPY, level=1, name=f"try{j}", trace=False,
                              launcher=GameLauncher(COPY, recipe=instances.launch_direct))
         tr = record_trajectory(work / f"try{j}", 1) if meta.get("error") is None else None
-        out = (meta, tr, j)
-        yield out
+        yield (meta, tr, j + off)
 
 
 def check_positions(tr, npz) -> tuple[int, int, float]:
@@ -178,13 +200,17 @@ def score_one(r: dict, path, tasks: dict) -> dict:
     best = None
     for meta, tr, t_i in replay(tasf, work):
         if tr is None:
-            best = (meta, tr, t_i, (0, 1, float("inf")))
+            if best is None:
+                best = (meta, tr, t_i, (0, 1, float("inf")))
             continue
         chk = check_positions(tr, npz)
-        best = (meta, tr, t_i, chk)
+        if best is None or best[1] is None or chk[2] < best[3][2]:
+            best = (meta, tr, t_i, chk)
         if chk[0] == chk[1] and chk[2] <= 1e-9 and meta.get("executed_frames") == len(frames):
             break
     meta, tr, t_i, (n, want, dev) = best
+    if tr is None and (meta.get("executed_frames") or 0) == 0:
+        raise RuntimeError(f"replay infrastructure error (will retry): {meta.get('error')}")
     verified = (tr is not None and meta.get("error") is None and meta.get("executed_frames") == len(frames)
                 and n == want and dev <= 1e-9)
     task = tasks.get(r.get("task"), {})
@@ -199,7 +225,8 @@ def score_one(r: dict, path, tasks: dict) -> dict:
              "followers": meta.get("hs_followers") if finished else None,
              "sr": round(meta["sr_ms"] / 1000.0, 3) if finished and meta.get("sr_ms") else None,
              "handover_frame": k, "handover_sr": round(float(npz["sr_ms"][0]) / 1000.0, 3),
-             "player_frames": int(len(frames) - k), "replay": {"compared": n, "of": want, "max_dev": dev, "try": t_i}}
+             "player_frames": int(len(frames) - k),
+             "replay": {"compared": n, "of": want, "max_dev": dev, "try": t_i, "backend": meta.get("backend")}}
     if entry["sr"] is not None:
         entry["player_s"] = round(entry["sr"] - entry["handover_sr"], 3)
     else:
@@ -416,6 +443,7 @@ def one_pass(path) -> int:
             write_json(BOARD / "rounds" / f"{rid}.json", {k: e.get(k) for k in PUBLIC_ROUND})
         scored[rid] = {k: v for k, v in e.items() if k not in ("traj", "keys", "segments")}
         sf.write_text(json.dumps(scored, ensure_ascii=False, indent=0), encoding="utf-8")
+        write_json(BOARD / "index.json", build_index(scored, tasks_t))
         log(f"{rid}: {e['status']}{' (' + e['why'] + ')' if e.get('why') else ''} {r.get('task')} "
             f"hs {e.get('hs')} sr {e.get('sr')} replay {e.get('replay')}")
         n += 1
@@ -424,12 +452,15 @@ def one_pass(path) -> int:
 
 
 def main():
+    global USE_HEADLESS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--every", type=float, default=60.0)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--retail-only", action="store_true", help="skip SimTools headless and always use retail copy")
     ap.add_argument("--source-copy", type=Path, default=REPO / "runtime/human-agent-01")
     ap.add_argument("--path", type=Path, default=REPO / "benchmarks/refpaths-hs4741/L01.npz")
     a = ap.parse_args()
+    USE_HEADLESS = not a.retail_only
     if sys.platform == "win32":
         import ctypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -442,7 +473,8 @@ def main():
     ensure_copy(a.source_copy)
     from ballrain.path import ReferencePath
     path = ReferencePath.load(a.path)
-    log(f"scorer start (copy {COPY}, every {a.every:g} s)")
+    mode = "headless-first + retail-fallback" if _headless_launcher() is not None else f"retail-only ({COPY})"
+    log(f"scorer start ({mode}, every {a.every:g} s)")
     while True:
         try:
             one_pass(path)
