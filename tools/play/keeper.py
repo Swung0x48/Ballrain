@@ -208,6 +208,8 @@ def tend(task: dict, batch: int, grace: float) -> int:
         import shutil
         shutil.rmtree(REPO / "runtime/play/work" / d.name, ignore_errors=True)
     after = len(json.loads(idx.read_text(encoding="utf-8"))) if idx.is_file() else 0
+    added = max(0, after - before)
+    STATUS[task["id"]] = {"fresh": len(fresh) + added, "target": want, "lives": after, "ckpt": ck.name}
     log(f"{task['id']}: +{after - before} lives ({after} in index)")
     return after - before
 
