@@ -58,6 +58,7 @@ import argparse
 import base64
 import dataclasses
 import hashlib
+import html
 import io
 import json
 import random
@@ -448,7 +449,7 @@ class PlayApp:
         # notice: lines the client prints above the list (tasks.json "notice"), led by an update notice when the client
         # (its User-Agent, BallrainPlay/x.y.z) is older than the newest package on the download page
         notice = [str(x)[:200] for x in (t.get("notice") or [])][:10]
-        latest = max((tuple(int(x) for x in v.split(".")) for _, _, v, _, _ in self.downloads()), default=None)
+        latest = self._latest_tuple()
         m = re.match(r"BallrainPlay/(\d+)\.(\d+)\.(\d+)", user_agent or "")
         if latest and m and tuple(int(x) for x in m.groups()) < latest:
             lv = ".".join(map(str, latest))
@@ -532,11 +533,20 @@ class PlayApp:
             if f.is_file():  # styled like the leaderboard: its stylesheet (content-hashed URL) and the site's textures
                 body = f.read_bytes().replace(b"__V__", self._web_hash().encode())
                 body = body.replace(b"<!--DOWNLOADS-->", self._downloads_html().encode("utf-8"))
+                body = body.replace(b"<!--LATEST-->", html.escape(self._latest_version() or "").encode("utf-8"))
                 return Response(200, body, "text/html; charset=utf-8",
                                 [("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff"),
                                  ("Content-Security-Policy", "default-src 'none'; style-src 'self' 'unsafe-inline'; "
                                   "img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'")])
         return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
+
+    def _latest_tuple(self) -> tuple | None:
+        """The newest client version on the download page (runtime/play/downloads), None without packages."""
+        return max((tuple(int(x) for x in v.split(".")) for _, _, v, _, _ in self.downloads()), default=None)
+
+    def _latest_version(self) -> str | None:
+        t = self._latest_tuple()
+        return ".".join(map(str, t)) if t else None
 
     def _goal_of(self, task_id: str) -> str | None:
         t = self.tasks.get() or {}
