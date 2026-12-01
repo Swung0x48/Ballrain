@@ -326,9 +326,7 @@ class PlayApp:
             if f.is_file():
                 body = f.read_bytes()
                 if name == "index.html":  # the CDN keeps scripts a day: their URLs carry a content hash
-                    h = hashlib.sha256(b"".join((REPO / "tools/play/board_web" / n).read_bytes()
-                                                for n in ("app.js", "style.css"))).hexdigest()[:12]
-                    body = body.replace(b"__V__", h.encode())
+                    body = body.replace(b"__V__", self._web_hash().encode())
                 return Response(200, body, ctype, [("Cache-Control", "no-cache"), ("Content-Security-Policy", BOARD_CSP),
                                                              ("X-Content-Type-Options", "nosniff")])
         if rest in ("/api/index.json", "/api/geom_l1.json"):
@@ -346,6 +344,11 @@ class PlayApp:
                 return Response(200, f.read_bytes(), ctype, [("Cache-Control", "public, max-age=300")] + extra)
         return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
 
+    @staticmethod
+    def _web_hash() -> str:
+        return hashlib.sha256(b"".join((REPO / "tools/play/board_web" / n).read_bytes()
+                                       for n in ("app.js", "style.css"))).hexdigest()[:12]
+
     def _board_ids(self) -> set:
         idx = self._board_index.get() or {}
         return {h["id"] for h in idx.get("history", [])}
@@ -353,10 +356,11 @@ class PlayApp:
     def guide(self) -> Response:
         """The usage guide: runtime/play/guide.html when present (edited live), else the repo's tools/play/guide_zh.html."""
         for f in (self.cfg.data_dir / "guide.html", REPO / "tools/play/guide_zh.html"):
-            if f.is_file():
-                return Response(200, f.read_bytes(), "text/html; charset=utf-8",
-                                [("Cache-Control", "no-cache"),
-                                 ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")])
+            if f.is_file():  # styled like the leaderboard: its stylesheet (content-hashed URL) and the site's textures
+                return Response(200, f.read_bytes().replace(b"__V__", self._web_hash().encode()), "text/html; charset=utf-8",
+                                [("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff"),
+                                 ("Content-Security-Policy", "default-src 'none'; style-src 'self' 'unsafe-inline'; "
+                                  "img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'")])
         return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
 
     def _goal_of(self, task_id: str) -> str | None:

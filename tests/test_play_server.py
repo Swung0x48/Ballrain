@@ -107,7 +107,8 @@ def test_flow(play):
     assert m["tasks"][0]["name"] == "HS01" and m["tasks"][0]["goal"] == "HS" and m["tasks"][0]["spots"] == 1
     assert m["guide_url"] == f"{PUBLIC}/v1/game/guide" and m["notice"] == []
     g = call(app, "GET", "/v1/game/guide")  # public, the repo's guide unless runtime/play/guide.html exists
-    assert g.status == 200 and "text/html" in g.ctype and "【SR】" in g.body.decode()
+    gb = g.body.decode()
+    assert g.status == 200 and "text/html" in g.ctype and "HS01" in gb and "__V__" not in gb and "/leaderboard/style.css?v=" in gb
     (app.cfg.data_dir / "guide.html").write_text("<p>live guide</p>", encoding="utf-8")
     assert call(app, "GET", "/v1/game/guide").body == b"<p>live guide</p>"
     assert json.loads(call(app, "GET", "/v1/game/stretches", token=tok).body)["stretches"] == m["tasks"]  # 0.1.0 name
