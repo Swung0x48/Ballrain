@@ -1,11 +1,11 @@
 "use strict";
-// Ballrain relay leaderboard: #            -> the boards (one per task)
 // 动态起步 pages (one page, the view drawn from the path):
 //   /rollingstart                    -> the boards (one per category)
 //   /rollingstart/recent             -> every recorded round, newest first
 //   /rollingstart/players/<forum id> -> one player's rounds
 //   /rollingstart/rounds/<id>        -> one round: top view with 2D playback, speed, keys, segments
 // Data from the API under /v1/rollingstart. Old /leaderboard#... links arrive here with their fragment and are mapped.
+// Links inside these pages move with history.pushState (no reload: the index stays loaded).
 // Every name or text from the data goes in with textContent (never innerHTML).
 const API = "/v1/rollingstart";
 const PAGE = "/rollingstart";
@@ -106,12 +106,23 @@ function viewPlayer(fid) {
 }
 
 // ------------------------------------------------------------------ one round
-async function viewRound(id) {
+// the trajectory as sent (enc "d100": integer deltas in hundredths; f absent = frame0 + i * step_frames)
+function unpackTraj(t) {
+  if (!t || t.enc !== "d100") return t;
+  const undelta = (d, s) => { const o = new Array(d.length); let a = 0; for (let i = 0; i < d.length; i++) { a += d[i]; o[i] = a / s; } return o; };
+  const out = { ...t, x: undelta(t.x, 100), y: undelta(t.y, 100), z: undelta(t.z, 100), speed: undelta(t.speed, 100) };
+  out.f = t.f ? undelta(t.f, 1) : Array.from({ length: t.n }, (_, i) => t.frame0 + i * t.step_frames);
+  return out;
+}
+const fetchRound = (id) => fetch(`${API}/rounds/${encodeURIComponent(id)}`).then(async (r) => (r.ok ? r.json() : null));
+const fetchGeom = () => (GEOM ? Promise.resolve(GEOM)
+  : fetch(`${API}/levels/1/geometry`).then((r) => r.json()).catch(() => ({})).then((g) => (GEOM = g)));
+
+async function viewRound(id, pending) {
   const v = $view(); v.replaceChildren(el("p", { cls: "meta", text: "加载中……" }));
-  const r = await fetch(`${API}/rounds/${encodeURIComponent(id)}`);
-  if (!r.ok) { v.replaceChildren(el("p", { cls: "meta", text: "没有这局（可能玩家关掉了上榜）。" })); return; }
-  const R = await r.json();
-  if (!GEOM) { try { GEOM = await (await fetch(`${API}/levels/1/geometry`)).json(); } catch (e) { GEOM = {}; } }
+  const [R, ] = await Promise.all([pending || fetchRound(id), fetchGeom()]);
+  if (!R) { v.replaceChildren(el("p", { cls: "meta", text: "没有这局（可能玩家关掉了上榜）。" })); return; }
+  R.traj = unpackTraj(R.traj);
   v.replaceChildren();
   const head = el("h2", { cls: "plank" }, el("span", { text: catName(R) }), el("span", { cls: "where" }, playerCell(R.forum_id), ` · ${day(R.time)}`));
   v.append(el("section", { cls: "sec" }, head));
@@ -236,7 +247,7 @@ async function viewRound(id) {
   }
   // ---- playback
   function tick(now) {
-    if (!playing) return;
+    if (!playing || !cv.isConnected) return; // stopped, or the page moved on
     const dt = last ? (now - last) / 1000 : 0; last = now;
     const target = T.f[idx] + (dt * speed) / DELTA_S;
     while (idx < T.f.length - 1 && T.f[idx + 1] <= target) idx++;
@@ -288,9 +299,12 @@ async function route() {
     const old = h.startsWith("r=") ? `${PAGE}/rounds/${h.slice(2)}` : h.startsWith("p=") ? `${PAGE}/players/${h.slice(2)}`
       : h === "recent" ? `${PAGE}/recent` : null;
     if (old) { location.replace(old); return; }
-    if (!IDX) await load();
     const m = location.pathname.replace(/\/+$/, "").match(/^\/rollingstart(?:\/(recent|players|rounds)(?:\/([^/]+))?)?$/);
-    if (m && m[1] === "rounds" && m[2]) await viewRound(decodeURIComponent(m[2]));
+    const rid = m && m[1] === "rounds" && m[2] ? decodeURIComponent(m[2]) : null;
+    const pending = rid ? fetchRound(rid) : null; // the round and the geometry load together with the index
+    if (rid) fetchGeom();
+    if (!IDX) await load();
+    if (rid) await viewRound(rid, pending);
     else if (m && m[1] === "players" && m[2]) viewPlayer(m[2]);
     else if (m && m[1] === "recent") viewRecent();
     else viewBoards();
@@ -299,4 +313,15 @@ async function route() {
     $view().replaceChildren(el("p", { cls: "meta", text: "加载失败，请稍后刷新。" }));
   }
 }
+// links to these pages: no reload (plain left clicks only; new tabs, downloads and other sites as usual)
+document.addEventListener("click", (ev) => {
+  const a = ev.target.closest && ev.target.closest("a[href]");
+  if (!a || ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+  if (a.target || a.hasAttribute("download") || a.origin !== location.origin) return;
+  if (!/^\/rollingstart(\/(recent|players\/[^/]+|rounds\/[^/]+))?\/?$/.test(a.pathname)) return; // the guide is its own page
+  ev.preventDefault();
+  if (a.pathname !== location.pathname) history.pushState(null, "", a.pathname);
+  route();
+});
+window.addEventListener("popstate", () => route());
 document.addEventListener("DOMContentLoaded", () => { route(); showBuffer(); setInterval(showBuffer, 60000); });

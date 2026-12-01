@@ -117,6 +117,28 @@ def _plain(obj) -> Response:
                     "application/json; charset=utf-8", [("Cache-Control", "no-cache")])
 
 
+def _pack_traj(r: dict) -> dict:
+    """A round's trajectory as integer deltas (enc "d100": x / y / z / speed in hundredths, each the change from the
+    previous point; f left out when it is frame0 + i * step_frames): about a quarter of the gzip size of the stored
+    floats (the page decodes it)."""
+    t = r.get("traj")
+    if not isinstance(t, dict) or not t.get("x"):
+        return r
+
+    def delta(v, scale):
+        q = [round(float(x) * scale) for x in v]
+        return q[:1] + [b - a for a, b in zip(q, q[1:])]
+
+    f, step = t.get("f") or [], int(t.get("step_frames") or 0)
+    out = {k: v for k, v in t.items() if k not in ("f", "x", "y", "z", "speed")}
+    out["enc"], out["n"] = "d100", len(t["x"])
+    if not (f and step and all(b - a == step for a, b in zip(f, f[1:])) and f[0] == t.get("frame0")):
+        out["f"] = delta(f, 1)
+    for k in ("x", "y", "z", "speed"):
+        out[k] = delta(t.get(k) or [], 100)
+    return {**r, "traj": out}
+
+
 def _redirect(location: str) -> Response:
     return Response(301, b"", "text/plain; charset=utf-8", [("Location", location), ("Cache-Control", "no-cache")])
 
@@ -378,7 +400,7 @@ class PlayApp:
             else:
                 f = bdir / "rounds" / f"{m.group(1)}.json"
                 if f.is_file():
-                    return _plain(self._with_cat(json.loads(f.read_text(encoding="utf-8")), idx))
+                    return _plain(_pack_traj(self._with_cat(json.loads(f.read_text(encoding="utf-8")), idx)))
         return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
 
     @staticmethod

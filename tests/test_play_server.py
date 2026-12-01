@@ -256,3 +256,25 @@ def test_update_notice(play):
     assert new["notice"] == []
     other = json.loads(call(app, "GET", "/v1/game/tasks", token=tok, headers={"User-Agent": "curl/8"}).body)
     assert other["notice"] == []
+
+
+def test_pack_traj_round_trip():
+    from ballrain.play.server import _pack_traj
+    t = {"step_frames": 4, "frame0": 936, "f": [936, 940, 944, 952], "x": [54.1, 54.09, 53.98, -1.5],
+         "y": [17.65, 17.6, 17.5, 17.4], "z": [-153.07, -153.08, -153.2, -150.0], "speed": [0.0, 0.96, 2.2, 3.41],
+         "handover_index": 2}
+    p = _pack_traj({"id": "r", "traj": t})["traj"]
+    assert p["enc"] == "d100" and p["n"] == 4 and p["handover_index"] == 2
+
+    def undelta(d, s):
+        out, a = [], 0
+        for v in d:
+            a += v
+            out.append(a / s)
+        return out
+    assert undelta(p["f"], 1) == t["f"]  # not uniform: sent
+    for k in ("x", "y", "z", "speed"):
+        assert undelta(p[k], 100) == pytest.approx(t[k], abs=1e-9)
+    t2 = {**t, "f": [936, 940, 944, 948]}
+    assert "f" not in _pack_traj({"traj": t2})["traj"]  # frame0 + i * step: left out
+    assert _pack_traj({"id": "r"}) == {"id": "r"}
