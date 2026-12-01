@@ -30,4 +30,6 @@ add_library(BallrainIO SHARED
 )
 
 target_link_libraries(BallrainIO PRIVATE BML minhook bcrypt)
+# Banner.cpp holds UTF-8 Chinese text for ImGui: read it as UTF-8 whatever the build machine's code page is
+set_source_files_properties(src/Banner.cpp PROPERTIES COMPILE_OPTIONS "/utf-8")
 set_target_properties(BallrainIO PROPERTIES OUTPUT_NAME "BallrainIO" SUFFIX ".bmodp")

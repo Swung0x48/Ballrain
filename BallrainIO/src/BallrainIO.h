@@ -180,6 +180,9 @@ private:
     void BannerDraw();
     long long m_BannerFrame = -1;
     long long m_BannerLead = 792;
+    void BannerProgress(long long f, long long k);
+    unsigned long long m_BannerT0 = 0;   // the replay rate for the progress bar
+    long long m_BannerF0 = 0;
     void CaptureClose();
     static void CaptureRenderCallback(CKRenderContext *rc, void *self);
     void CaptureFrame(CKRenderContext *rc);

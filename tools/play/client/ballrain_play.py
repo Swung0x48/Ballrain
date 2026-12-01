@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.7"
+VERSION = "0.1.8"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
