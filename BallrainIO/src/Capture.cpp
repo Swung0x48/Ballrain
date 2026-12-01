@@ -25,10 +25,11 @@
 //
 // Fixed game-time steps: the run's game time is the sum of the injected frame deltas since its first frame
 // (prefix, agent and SR tail / post-finish frames alike). Video frame j is due at j * 1000 / fps ms; a game
-// frame whose time passes one or more due points is rendered and written once with the number of video frames
-// it stands for, every other frame of the run is not rendered (SkipRenderForNextTick, the training default).
-// So the video plays at real game speed whatever the frame deltas are (3.79 ms TAS frames, 7.58 ms agent
-// frames). Frames outside the run (menu, before the level load) are left as they are and not written.
+// frame whose time passes one or more due points is written once with the number of video frames it stands for.
+// Every frame is rendered, written or not: particle emitters (the score balls' comet tails, sparks) advance only
+// when their frame is rendered, so skipping the frames between due points (0.3.3) left the tails 2-4x sparser
+// than in the game. So the video plays at real game speed whatever the frame deltas are (3.79 ms TAS frames,
+// 7.58 ms agent frames). Frames outside the run (menu, before the level load) are left as they are and not written.
 //
 // Output only: no game object, input, timing or physics state is read or written besides the delta read
 // back from the time manager and the back buffer.
@@ -183,8 +184,6 @@ void BallrainIO::CaptureProcess() {
         }
         m_CaptureRepeat = due;
     }
-    if (m_CaptureRepeat == 0)
-        m_BML->SkipRenderForNextTick();
 }
 
 void BallrainIO::CaptureRenderCallback(CKRenderContext *rc, void *self) {

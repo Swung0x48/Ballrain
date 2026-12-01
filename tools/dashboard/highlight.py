@@ -87,7 +87,7 @@ def tas_file(record: str) -> Path:
     if not D.RECORD_RE.match(str(record or "")):
         raise ValueError("not a TAS record name")
     return TAS_DIR / f"{record}.tas"
-CAPTURE_BUILD = ROOT / "runtime" / "mod-builds" / "BallrainIO-0.3.3-capture.bmodp"
+CAPTURE_BUILD = ROOT / "runtime" / "mod-builds" / "BallrainIO-0.3.3-capture2.bmodp"  # 0.3.3 + every frame rendered (particle tails)
 BASE_BUILD = ROOT / "runtime" / "mod-builds" / "BallrainIO-0.3.2.bmodp"
 
 # Ballance terms shown in Chinese (wording of the Chinese Ballance community; renamed in one place)
@@ -442,6 +442,7 @@ def publish(media: Path, meta_pub: dict, plain: Path, overlay_mp4: Path) -> dict
 
 
 def public_meta(run: D.Run, row: dict, meta: dict, res: dict, ver: dict, dur: float | None, sizes: dict) -> dict:
+    import overlay
     started = float(meta.get("started_at") or 0)
     level = D.run_level(run)["level"]
     return {
@@ -460,6 +461,7 @@ def public_meta(run: D.Run, row: dict, meta: dict, res: dict, ver: dict, dur: fl
         "duration_s": round(dur, 1) if dur else None,
         "fps": int(FPS),
         "size": [1024, 768],
+        "overlay_size": [overlay.W, overlay.H],
         "files": {k: int(v) for k, v in sizes.items()},
         "v": int(time.time()),
     }

@@ -257,7 +257,13 @@ function renderHighlight() {
     overlay: typeof h.overlay === "string" ? h.overlay : (h.overlay ? "highlight-overlay.mp4" : null) };
   const ov = hlOverlay && !!files.overlay;
   const src = `/media/${encodeURIComponent(ov ? files.overlay : files.video)}?v=${h.v}`;
-  document.querySelector(".hlbox").style.setProperty("--hl-ar", ov ? "1366 / 768" : "1024 / 768");
+  // the side-panel video is 1024 + panel columns wide (1366 or, with the model-input column, 1766): the box takes the
+  // clip's own size once its metadata is in
+  const box = document.querySelector(".hlbox");
+  box.style.setProperty("--hl-ar", ov ? "1766 / 768" : "1024 / 768");
+  vid.addEventListener("loadedmetadata", () => {
+    if (vid.videoWidth && vid.videoHeight) box.style.setProperty("--hl-ar", `${vid.videoWidth} / ${vid.videoHeight}`);
+  }, { once: true });
   if (vid.dataset.src !== src) {
     const same = vid.dataset.v === String(h.v);  // same recording, other version: keep the position
     const t = same ? vid.currentTime : 0, playing = same && !vid.paused;

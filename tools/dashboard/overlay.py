@@ -14,10 +14,11 @@ from weights up to ~25 updates apart, so its argmax need not be the action taken
 During the TAS prefix the mod reports an observation after every frame (BALLRAIN_PREFIX_EVENTS; read-only, the
 capture gate covers it) and the panel shows the observation features of those frames, without reward or policy.
 
-`render_overlay` composes 1366x768 frames: the captured 1024x768 game picture on the left, the panel on the right
+`render_overlay` composes 1766x768 frames: the captured 1024x768 game picture on the left, then two panel columns
 (drawn with PIL in the dashboard's Ballance look), and encodes them. The panel shows no paths, hosts or copy names.
-The reference-route waypoints of the observation are not drawn (the route is derived from a human recording, which
-the dashboard does not publish).
+Its second column is the policy's whole observation at each decision: the route points, moving objects and score
+balls it is given on a small map around the ball, the contact / pressure / rail slots, and every block of the vector
+as a strip (FULL_OBS / FULL_LAYOUT when the video copy cannot compute some inputs itself).
 """
 from __future__ import annotations
 
@@ -38,7 +39,8 @@ ROOT = HERE.parents[1]
 
 FAIL_AFTER_STEPS = 0  # test hook (highlight.py --test-env-fail N): make env_replay fail to exercise the fallback
 PANEL_W, H, GAME_W = 342, 768, 1024
-W = GAME_W + PANEL_W
+INPUT_W = 400  # second column: the model's whole observation (decoded map, contacts, every block as a strip)
+W = GAME_W + PANEL_W + INPUT_W
 FONT_TTF = Path(r"C:\Windows\Fonts\msyh.ttc")
 FONT_BOLD = Path(r"C:\Windows\Fonts\msyhbd.ttc")
 GAME_FONT = ROOT / "runtime" / "dashboard" / "assets"
@@ -145,6 +147,11 @@ def _display(fx, vec, tracker, finfo=None) -> dict:
 # runs that end because their driver stopped them (no BallOff / LevelFinish) replay to the end of their frames
 # instead of failing; for diagnostic recordings only (the highlight job keeps it off)
 ALLOW_TRUNCATED = False
+# the panel's "model input" column shows the policy's whole observation vector. A checkpoint whose inputs the video
+# copy cannot compute (the contact-pressure block: the original game sends no FRCP) supplies them per agent decision:
+# FULL_OBS(frame) -> the vector the policy saw (or None: the env's own), FULL_LAYOUT = its [(block, size)]
+FULL_OBS = None
+FULL_LAYOUT = None
 
 def env_replay(run, row: dict, meta: dict, frames: np.ndarray, k: int, out: Path, *, post_s: float, fps: float,
                launcher_cls, log=print) -> tuple[dict, dict]:
@@ -215,6 +222,7 @@ def env_replay(run, row: dict, meta: dict, frames: np.ndarray, k: int, out: Path
                 v, fi = fx_tas.compute(self.tracker)
                 r = _display(fx_tas, v, self.tracker, fi)
                 r["f"] = int(self.frames_done)
+                r["x"] = np.round(np.asarray(v, np.float64), 4).tolist()
                 tas_rec.append(r)
 
     orig = envmod.AgentSession
@@ -254,6 +262,8 @@ def env_replay(run, row: dict, meta: dict, frames: np.ndarray, k: int, out: Path
                 logits, v = model(torch.as_tensor(x)[None])
             probs = torch.softmax(logits[0], -1).numpy()
             disp = _display(env.fx, obs, env.session.tracker)
+            xv = FULL_OBS(f) if FULL_OBS is not None else None
+            disp["x"] = np.round(np.asarray(obs if xv is None else xv, np.float64), 4).tolist()
             n_log = env.session.n_logged
             obs2, r, term, trunc, info2 = env.step(act)
             s = env.session
@@ -338,7 +348,11 @@ def env_replay(run, row: dict, meta: dict, frames: np.ndarray, k: int, out: Path
                  run_update=int(row["update"]))
     panel = {"k": int(k), "agent_start": int(agent_start), "n_frames": int(len(frames)), "levelfinish_frame": lf,
              "tas": tas_rec, "steps": steps, "sr": sr.tolist(), "sr_check": bool(sr_ok), "agree": agree,
-             "prefix_obs": prefix_n[0], "run": run.name, "update": int(row["update"])}
+             "prefix_obs": prefix_n[0], "run": run.name, "update": int(row["update"]),
+             "layout": [list(e) for e in (FULL_LAYOUT or env.fx._layout)],
+             "feat": {kk: getattr(env.cfg.features, kk, None) for kk in
+                      ("camera", "pos_scale", "vel_scale", "pickup_scale", "rail_radius", "path_lateral_scale")},
+             "layout_tas": [list(e) for e in fx_tas._layout]}
     (out / "panel.json").write_text(json.dumps(panel), encoding="utf-8")
     log(f"  env replay: {agree['steps']} agent steps re-encoded to the run's keys, argmax = taken in "
         f"{agree['argmax_rate']:.1%}, mean p(taken) {agree['p_taken_mean']}, return {ret:.3f}, "
@@ -439,6 +453,9 @@ class Panel:
         if keys[-1] != 0:
             self.changes.append((self.n + 1, int(keys[-1]), 0))  # the tail / post-finish frames run with no keys
         self.change_ticks = np.array([c[0] for c in self.changes], np.int64)
+        self.lay = [tuple(e) for e in panel.get("layout") or []]
+        self.lay_tas = [tuple(e) for e in panel.get("layout_tas") or []]
+        self.feat = panel.get("feat") or {}
 
     # ------------------------------------------------------------------------------ lookups
     def source(self, tick: int) -> str:
@@ -468,7 +485,7 @@ class Panel:
     # ------------------------------------------------------------------------------ drawing
     def draw(self, g: int):
         from PIL import Image, ImageDraw
-        im = Image.new("RGB", (PANEL_W, H), PANEL_BG)
+        im = Image.new("RGB", (PANEL_W + INPUT_W, H), PANEL_BG)
         d = ImageDraw.Draw(im)
         # brass frame
         d.rectangle([0, 0, PANEL_W - 1, H - 1], outline=(107, 74, 23), width=2)
@@ -535,6 +552,7 @@ class Panel:
         self._hr(d, 612)
         self._reward(d, x0, 618, kind, rec, g)
         d.text((PANEL_W // 2, H - 14), "画面：原版游戏录制 · 面板：由这次重放重算", font=self.f[11], fill=MUTED, anchor="mm")
+        self._inputs(im, d, PANEL_W, kind, rec)
         return im
 
     def _hr(self, d, y):
@@ -676,6 +694,226 @@ class Panel:
         d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(214, 170, 110), outline=(60, 40, 10))
         d.text((x0 + size / 2, y0 + 20 + size + 8), "射线 = 到边缘的距离（最远 8）", font=self.f[11], fill=MUTED, anchor="mm")
 
+    # ------------------------------------------------------------------------------ model inputs (second column)
+    GROUPS = [("球与运动", ("valid", "ball_type", "vel_cam", "vel_path", "speed", "angvel", "spin", "spin_vel", "orient")),
+              ("相机", ("cam_yaw_ref", "cam_yaw", "cam_rotating")),
+              ("接触", ("geom_contact", "fric_contact", "n_fric", "n_mind", "min_gap", "normal_cam", "surface",
+                        "partner_moving", "partner_rail", "rel_vel_partner")),
+              ("接触方向", ("contacts", "contact_agg")),
+              ("接触压力", ("pressure", "pressure_agg")),
+              ("边缘与轨道", ("edge_mesh", "edge_fan", "rail_dist", "rail_dir", "rails_lr")),
+              ("地形高度", ("heights", "height_hit")),
+              ("路线", ("path_progress", "path_remaining", "path_lateral", "path_tangent_cam", "waypoints",
+                        "far_waypoints", "ref_speed")),
+              ("活动物体", ("bodies",)),
+              ("计数", ("lives", "points", "sr_s", "sector", "transforming", "ball_nav", "depth_margin",
+                        "followers", "follower_sources", "follower_near")),
+              ("可达性", ("reach",)),
+              ("分数球", ("pickups", "pickups_left"))]
+
+    def _blocks(self, kind, rec) -> dict:
+        x = rec.get("x") if rec is not None else None
+        lay = self.lay if kind == "agent" else self.lay_tas
+        if x is None or not lay:
+            return {}
+        out, o = {}, 0
+        for name, k in lay:
+            out[name] = np.asarray(x[o:o + k], np.float64)
+            o += k
+        return out
+
+    def _inputs(self, im, d, X, kind, rec):
+        d.rectangle([X, 0, X + INPUT_W - 1, H - 1], outline=(107, 74, 23), width=2)
+        x0 = X + 12
+        B = self._blocks(kind, rec)
+        n = sum(len(v) for v in B.values())
+        d.text((x0, 10), "模型输入", font=self.fb[16], fill=BRASS_HI)
+        d.text((X + INPUT_W - 12, 14), f"每步 {n} 个数" if n else "—", font=self.f[12], fill=MUTED, anchor="ra")
+        if not B:
+            return
+        self._route_map(d, x0, 38, rec, B)
+        self._motion_text(d, x0 + 206, 40, B)
+        self._hr2(d, X, 242)
+        self._contacts(d, x0, 248, B)
+        self._hr2(d, X, 384)
+        self._strips(d, x0, 390, B)
+
+    def _hr2(self, d, X, y):
+        d.line([(X + 10, y), (X + INPUT_W - 10, y)], fill=(107, 74, 23), width=1)
+
+    def _route_map(self, d, x0, y0, rec, B):
+        """The route points, moving objects and score balls the model is given, around the ball, turned like the
+        terrain view (up = the camera's forward); points beyond the map sit on its edge."""
+        size, R = 196, 40.0
+        cx, cy = x0 + size / 2, y0 + size / 2
+        d.rectangle([x0, y0, x0 + size, y0 + size], fill=(5, 8, 18), outline=(70, 56, 30))
+        sc = size / 2 / R
+        yaw = rec.get("yaw", 0.0) if self.feat.get("camera", "world") == "world" else 0.0
+        cy_, sy_ = math.cos(yaw), math.sin(yaw)
+
+        def scr(wx, wz):
+            sx = wx * cy_ - wz * sy_
+            sz = wx * sy_ + wz * cy_
+            return cx + sx * sc, cy - sz * sc
+
+        def clip(px, py, m=5):
+            return min(max(px, x0 + m), x0 + size - m), min(max(py, y0 + m), y0 + size - m)
+
+        for r in (10, 20, 40):
+            d.ellipse([cx - r * sc, cy - r * sc, cx + r * sc, cy + r * sc], outline=(34, 34, 52))
+        ps = float(self.feat.get("pos_scale") or 50.0)
+        vs = float(self.feat.get("vel_scale") or 20.0)
+        pts, marks = [(cx, cy)], []
+        for key, rad, fill in (("waypoints", 3.5, AMBER), ("far_waypoints", 5, None)):
+            if key in B:
+                for w in B[key].reshape(-1, 3):
+                    px, py = clip(*scr(w[0] * ps, w[2] * ps))
+                    pts.append((px, py))
+                    marks.append((px, py, rad, fill))
+        if len(pts) > 1:
+            d.line(pts, fill=(150, 110, 40), width=1)
+        for px, py, rad, fill in marks:
+            d.ellipse([px - rad, py - rad, px + rad, py + rad], fill=fill, outline=AMBER, width=2)
+        if "bodies" in B:
+            for b in B["bodies"].reshape(-1, 7):
+                if b[0] < 0.5:
+                    continue
+                px, py = clip(*scr(b[1] * ps, b[3] * ps))
+                ex, ey = clip(*scr(b[1] * ps + b[4] * vs * 0.5, b[3] * ps + b[6] * vs * 0.5), 1)
+                d.line([(px, py), (ex, ey)], fill=BLUE, width=1)
+                d.rectangle([px - 3.5, py - 3.5, px + 3.5, py + 3.5], fill=BLUE)
+        if "pickups" in B:
+            psc = float(self.feat.get("pickup_scale") or 20.0)
+            for pk in B["pickups"].reshape(-1, 6):
+                if pk[0] < 0.5:
+                    continue
+                px, py = clip(*scr(pk[2] * psc, pk[4] * psc))
+                col = GOOD if pk[1] > 0.5 else (255, 230, 120)
+                d.polygon([(px, py - 5), (px + 5, py), (px, py + 5), (px - 5, py)], fill=col)
+        if "vel_cam" in B:  # the ball's velocity: where it is in 0.5 s
+            v = B["vel_cam"] * vs
+            ex, ey = clip(*scr(v[0] * 0.5, v[2] * 0.5), 1)
+            d.line([(cx, cy), (ex, ey)], fill=INK, width=2)
+        d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(214, 170, 110), outline=(60, 40, 10))
+        d.text((x0 + 4, y0 + size - 15), "半径 40", font=self.f[11], fill=MUTED)
+
+    def _motion_text(self, d, x0, y0, B):
+        vs = float(self.feat.get("vel_scale") or 20.0)
+        ps = float(self.feat.get("pos_scale") or 50.0)
+        rows = []
+        if "speed" in B:
+            rows.append(("速度", f"{B['speed'][0] * vs:.1f}"))
+        if "vel_path" in B:
+            v = B["vel_path"] * vs
+            rows.append(("沿路线 前", f"{v[2]:+.1f}"))
+            rows.append(("横 / 竖", f"{v[0]:+.1f} / {v[1]:+.1f}"))
+        if "ref_speed" in B:
+            rows.append(("参考速度", " / ".join(f"{q:.0f}" for q in B["ref_speed"] * vs)))
+        if "path_lateral" in B:
+            rows.append(("离路线", f"{B['path_lateral'][0] * float(self.feat.get('path_lateral_scale') or 10):.2f}"))
+        if "path_progress" in B:
+            rows.append(("路线进度", f"{100 * B['path_progress'][0]:.1f}%"))
+        if "lives" in B and "points" in B:
+            rows.append(("生命 / 分数", f"{B['lives'][0] * 10:.0f} / {B['points'][0] * 1000:.0f}"))
+        if "depth_margin" in B:
+            dm = B["depth_margin"][0] * ps
+            rows.append(("离死亡区", f"{dm:.1f}" if dm < 900 else "—"))
+        y = y0
+        for lab, val in rows:
+            d.text((x0, y), lab, font=self.f[12], fill=MUTED)
+            d.text((x0 + 172, y), val, font=self.fb[13], fill=INK, anchor="ra")
+            y += 17
+        y += 3
+        x00 = x0
+        for i, (col, lab, shape) in enumerate(((AMBER, "路线点 近/远", "o"), (BLUE, "活动物体", "s"),
+                                               ((255, 230, 120), "分数球", "d"), (GOOD, "生命球", "d"),
+                                               (INK, "0.5 秒后", "l"))):
+            x0 = x00 + (i % 2) * 92
+            if shape == "o":
+                d.ellipse([x0, y + 3, x0 + 8, y + 11], fill=col)
+            elif shape == "s":
+                d.rectangle([x0, y + 3, x0 + 8, y + 11], fill=col)
+            elif shape == "d":
+                d.polygon([(x0 + 4, y + 2), (x0 + 9, y + 7), (x0 + 4, y + 12), (x0 - 1, y + 7)], fill=col)
+            else:
+                d.line([(x0, y + 7), (x0 + 10, y + 7)], fill=col, width=2)
+            d.text((x0 + 14, y), lab, font=self.f[11], fill=MUTED)
+            y += 15 * (i % 2)
+
+    @staticmethod
+    def _bar(d, x, y, w, v, col):
+        v = max(0.0, min(1.0, float(v)))
+        d.rectangle([x, y, x + w, y + 9], fill=(22, 26, 40), outline=(60, 50, 30))
+        if v > 0:
+            d.rectangle([x + 1, y + 1, x + 1 + (w - 2) * v, y + 8], fill=col)
+
+    def _contacts(self, d, x0, y0, B):
+        """f8 contact slots (by direction from the route), the two largest contact pressures, the nearest rail on
+        each side."""
+        d.text((x0, y0), "接触（越近条越长）", font=self.fb[13], fill=BRASS_HI)
+        y = y0 + 22
+        if "contacts" in B:
+            for name, c in zip(("右侧", "下方", "左侧", "其他"), B["contacts"].reshape(-1, 8)):
+                on = c[0] > 0.5
+                d.text((x0, y - 3), name, font=self.f[12], fill=INK if on else MUTED)
+                self._bar(d, x0 + 36, y, 116, c[1] if on else 0, AMBER2)
+                tags = " ".join(t for t, f in (("轨", c[6]), ("动", c[7])) if on and f > 0.5)
+                d.text((x0 + 158, y - 3), tags, font=self.f[11], fill=BLUE)
+                y += 18
+        if "contact_agg" in B:
+            a = B["contact_agg"]
+            d.text((x0, y - 2), f"贴着 {a[3] * 4:.0f} 处 · 其中轨道 {a[4] * 2:.0f}", font=self.f[12], fill=MUTED)
+        x1, y = x0 + 196, y0
+        if "pressure" in B:
+            d.text((x1, y), "压力", font=self.fb[13], fill=BRASS_HI)
+            y += 22
+            for i, c in enumerate(B["pressure"].reshape(-1, 7)):
+                on = c[0] > 0.5
+                d.text((x1, y - 3), f"第 {i + 1}", font=self.f[12], fill=INK if on else MUTED)
+                self._bar(d, x1 + 36, y, 104, c[1] if on else 0, BAD)
+                d.text((x1 + 146, y - 3), "轨" if on and c[6] > 0.5 else "", font=self.f[11], fill=BLUE)
+                y += 18
+            if "pressure_agg" in B:
+                d.text((x1, y - 3), "总和", font=self.f[12], fill=INK)
+                self._bar(d, x1 + 36, y, 104, B["pressure_agg"][0], BAD)
+                y += 18
+        if "rails_lr" in B:
+            y += 2
+            r = B["rails_lr"].reshape(2, -1)
+            for lab, rr in (("左轨", r[0]), ("右轨", r[1])):
+                on = rr[0] > 0.5
+                d.text((x1, y - 3), lab, font=self.f[12], fill=INK if on else MUTED)
+                self._bar(d, x1 + 36, y, 104, rr[1] if on else 0, BLUE)
+                y += 18
+
+    def _strips(self, d, x0, y0, B):
+        """Every number of the observation, block by block: amber > 0, blue < 0 (normalised, clipped at 1)."""
+        d.text((x0, y0), "全部输入（按块；橙 = 正，蓝 = 负）", font=self.fb[13], fill=BRASS_HI)
+        y = y0 + 22
+        used, rows = set(), []
+        for lab, names in self.GROUPS:
+            v = [B[nm] for nm in names if nm in B]
+            used.update(nm for nm in names if nm in B)
+            if v:
+                rows.append((lab, np.concatenate(v)))
+        rest = [B[nm] for nm in B if nm not in used]
+        if rest:
+            rows.append(("其他", np.concatenate(rest)))
+        wmax = INPUT_W - 24 - 84
+        rh = max(12, min(22, (H - 12 - y) // max(len(rows), 1) - 4))
+        for lab, v in rows:
+            d.text((x0, y + rh / 2), lab, font=self.f[11], fill=MUTED, anchor="lm")
+            d.text((x0 + 80, y + rh / 2), str(len(v)), font=self.f[11], fill=(110, 104, 90), anchor="rm")
+            cw = wmax / len(v)
+            xx = x0 + 84
+            for j, q in enumerate(v):
+                q = max(-1.0, min(1.0, float(q)))
+                base = AMBER if q >= 0 else BLUE
+                col = tuple(int(16 + (c - 16) * abs(q) ** 0.6) for c in base)
+                d.rectangle([xx + j * cw, y, xx + (j + 1) * cw - (1 if cw >= 3 else 0), y + rh], fill=col)
+            y += rh + 4
+
+
     def _reward(self, d, x0, y0, kind, rec, g):
         if kind != "agent" or rec is None or g <= self.agent_start:
             d.text((x0, y0), "奖励与价值", font=self.fb[13], fill=BRASS_HI)
@@ -700,17 +938,20 @@ class Panel:
 
 
 def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, dst: Path, *, fps: float,
-                   crf: int = 26, maxrate: str = "1400k", log=print) -> Path:
-    """Decode the captured video, put the panel next to every frame and encode the published file."""
+                   crf: int = 26, maxrate: str = "1400k", log=print, upto: int | None = None) -> Path:
+    """Decode the captured video, put the panel next to every frame and encode the published file (its first `upto`
+    video frames only, when given: a capture whose tail ran longer than wanted)."""
     from PIL import Image
     cap = json.loads((work / "capture.json").read_text(encoding="utf-8"))
     if tuple(cap.get("size") or ()) != (GAME_W, H):  # the panel layout and the published size assume 1024x768
         raise RuntimeError(f"capture size {cap.get('size')} is not {GAME_W}x{H}")
     rows = cap["rows"]
     nvid = int(cap["video_frames"])
+    cut = upto is not None and upto < nvid
+    nvid = min(nvid, upto) if upto is not None else nvid
     game_frame = np.zeros(nvid, np.int64)
     for first, rep, gf, _ms in rows:
-        game_frame[first:first + rep] = gf
+        game_frame[first:min(first + rep, nvid)] = gf
     pn = Panel(panel, frames, meta_pub)
     ff = capture.ffmpeg_exe()
     dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4"), "-f", "rawvideo",
@@ -737,17 +978,19 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
                 last_g = g
             canvas.paste(last_panel, (GAME_W, 0))
             enc.stdin.write(canvas.tobytes())
-        if dec.stdout.read(1):
+        if not cut and dec.stdout.read(1):
             raise RuntimeError(f"the capture has more than the {nvid} frames its sidecar lists")
     finally:
         enc.stdin.close()
         err = enc.stderr.read().decode("utf-8", "replace")
         enc.wait()
+        if cut:
+            dec.kill()
         dec.stdout.close()
         dec.wait()
     if enc.returncode != 0:
         raise RuntimeError(f"overlay encode failed: {err[-500:]}")
-    if dec.returncode != 0:
+    if dec.returncode != 0 and not cut:
         raise RuntimeError(f"decoding the capture failed (exit {dec.returncode})")
     log(f"  overlay: {nvid} frames in {time.time() - t0:.0f}s, {dst.stat().st_size} bytes")
     return dst

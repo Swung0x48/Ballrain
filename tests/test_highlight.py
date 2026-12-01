@@ -303,11 +303,20 @@ def test_panel_draws():
     tas_rec = [dict(disp, f=f) for f in range(0, k, 2)]
     steps = [dict(disp, f=f, a=6, probs=[1 / 9] * 9, v=1.5, r=-0.01, terms={"time": -0.015, "progress": 0.005},
                   ret=-0.1, step=i + 1) for i, f in enumerate(range(k, n, 2))]
-    panel = {"k": k, "agent_start": k, "tas": tas_rec, "steps": steps, "sr": list(np.arange(n + 10) * 7.5)}
+    # the model-input column: a few decoded blocks plus one it only shows as a strip
+    lay = [["speed", 1], ["vel_cam", 3], ["vel_path", 3], ["waypoints", 9], ["far_waypoints", 9], ["bodies", 14],
+           ["contacts", 32], ["contact_agg", 5], ["pressure", 14], ["pressure_agg", 5], ["rails_lr", 12],
+           ["pickups", 12], ["lives", 1], ["points", 1], ["depth_margin", 1], ["reach", 59], ["unknown_block", 3]]
+    rng = np.random.default_rng(0)
+    for r in steps:
+        r["x"] = rng.uniform(-1, 1, sum(kk for _, kk in lay)).round(4).tolist()
+    panel = {"k": k, "agent_start": k, "tas": tas_rec, "steps": steps, "sr": list(np.arange(n + 10) * 7.5),
+             "layout": lay, "layout_tas": [], "feat": {"camera": "world", "pos_scale": 50.0, "vel_scale": 20.0}}
     pn = overlay.Panel(panel, fr, {"run": "r6", "update": 1})
     for g in (0, 5, k, k + 1, n, n + 5):
         im = pn.draw(g)
-        assert im.size == (overlay.PANEL_W, overlay.H)
+        assert im.size == (overlay.PANEL_W + overlay.INPUT_W, overlay.H)
+        assert overlay.GAME_W + im.size[0] == overlay.W
 
 
 def test_public_meta_is_public_safe():
