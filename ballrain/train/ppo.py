@@ -43,11 +43,38 @@ class RunningMeanStd:
 
 
 def normalize(x: np.ndarray, rms: dict, clip: float = 10.0) -> np.ndarray:
-    mean = np.asarray(rms["mean"], np.float32)
-    inv_std = (1.0 / np.sqrt(np.asarray(rms["var"], np.float64) + 1e-8)).astype(np.float32)
-    out = np.asarray(x, np.float32) - mean
-    out *= inv_std
+    mean64 = np.asarray(rms["mean"], np.float64)
+    inv_std64 = 1.0 / np.sqrt(np.asarray(rms["var"], np.float64) + 1e-8)
+    x32 = np.asarray(x, np.float32)
+    out = x32 - mean64.astype(np.float32)
+    out *= inv_std64.astype(np.float32)
+    if out.ndim >= 1 and out.shape[-1] > 0:
+        k = min(4, out.shape[-1])
+        out[..., :k] = np.clip((np.asarray(x[..., :k], np.float64) - mean64[..., :k]) * inv_std64[..., :k],
+                               -clip, clip).astype(np.float32)
     np.clip(out, -clip, clip, out=out)
+    return out
+
+
+def normalize_tensor(x: torch.Tensor, rms: dict, clip: float = 10.0) -> torch.Tensor:
+    mean64 = np.asarray(rms["mean"], np.float64)
+    inv_std64 = 1.0 / np.sqrt(np.asarray(rms["var"], np.float64) + 1e-8)
+    dev = x.device
+    dm = torch.as_tensor(mean64.astype(np.float32), dtype=torch.float32, device=dev)
+    di = torch.as_tensor(inv_std64.astype(np.float32), dtype=torch.float32, device=dev)
+    out = ((x.to(dtype=torch.float32) - dm) * di).clamp_(-clip, clip)
+    if out.dim() >= 1 and out.shape[-1] > 0:
+        k = min(4, out.shape[-1])
+        if dev.type != "mps":
+            dm4 = torch.as_tensor(mean64[..., :k], dtype=torch.float64, device=dev)
+            di4 = torch.as_tensor(inv_std64[..., :k], dtype=torch.float64, device=dev)
+            out[..., :k] = ((x[..., :k].to(dtype=torch.float64) - dm4) * di4).clamp_(-clip, clip).to(dtype=torch.float32)
+        else:
+            x4 = x[..., :k].detach().cpu().numpy().astype(np.float64)
+            out[..., :k] = torch.as_tensor(
+                np.clip((x4 - mean64[..., :k]) * inv_std64[..., :k], -clip, clip).astype(np.float32),
+                device=dev,
+            )
     return out
 
 

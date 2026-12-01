@@ -678,7 +678,7 @@ def main(argv=None) -> int:
     from ballrain import instances
     from ballrain.curriculum import CurriculumConfig, ReverseCurriculum, TasStarts
     from ballrain.train.nonfinite import NonFiniteError, NonFiniteGuard, nonfinite_keys
-    from ballrain.train.ppo import ActorCritic, RunningMeanStd, explained_variance, gae, normalize, vtrace
+    from ballrain.train.ppo import ActorCritic, RunningMeanStd, explained_variance, gae, normalize, normalize_tensor, vtrace
     from ballrain.train.worker import WorkerSpec, worker_main
 
     run_dir = instances.runtime_dir() / "m2-train" / a.run
@@ -851,7 +851,7 @@ def main(argv=None) -> int:
             if instances.running_in_copy(instances.get_copy(n)):
                 raise SystemExit(f"Player.exe already running in {n}")
 
-    ctx = mp_context(log.msg)
+    ctx = mp_context(log.msg, default_linux="spawn")
     data_q = ctx.Queue()  # local worker processes -> learner
     # The main loop reads in_q only: the local workers' chunks are moved over from data_q by a thread, and the remote
     # hub puts its chunks straight into in_q (before 2026-11-26 the hub put them into data_q, which pickled each
@@ -1658,9 +1658,7 @@ def main(argv=None) -> int:
                 dkw = {}
                 if demo is not None and not value_only:
                     if "raw_t" in demo:
-                        dm = torch.as_tensor(rms.mean, dtype=torch.float32, device=a.device)
-                        di = torch.as_tensor(1.0 / np.sqrt(rms.var + 1e-8), dtype=torch.float32, device=a.device)
-                        dkw = {"demo_obs": ((demo["raw_t"] - dm) * di).clamp_(-10.0, 10.0),
+                        dkw = {"demo_obs": normalize_tensor(demo["raw_t"], rms.state_dict()),
                                "demo_act": demo["act_t"], "demo_coef": demo_coef_now()}
                     else:
                         dkw = {"demo_obs": normalize(demo["raw"], rms.state_dict()), "demo_act": demo["act"],

@@ -56,8 +56,36 @@ def test_linux_forkserver_preload(monkeypatch):
     assert "forkserver" in msgs[0] and "preload" in msgs[0]
 
 
+def test_linux_spawn_default_and_override(monkeypatch):
+    monkeypatch.delenv("BALLRAIN_MP_START", raising=False)
+    monkeypatch.setattr(shared_mp.sys, "platform", "linux")
+    recorded = {}
+
+    class FakeCtx:
+        def set_forkserver_preload(self, mods):
+            recorded["preload"] = list(mods)
+
+    def fake_get_context(method):
+        recorded["method"] = method
+        return FakeCtx()
+
+    monkeypatch.setattr(shared_mp.mp, "get_context", fake_get_context)
+    msgs = []
+    shared_mp.mp_context(msgs.append, default_linux="spawn")
+    assert recorded["method"] == "spawn"
+    assert "preload" not in recorded
+    assert "spawn" in msgs[0] and "preload" not in msgs[0]
+
+    monkeypatch.setenv("BALLRAIN_MP_START", "forkserver")
+    msgs2 = []
+    shared_mp.mp_context(msgs2.append, default_linux="spawn")
+    assert recorded["method"] == "forkserver"
+    assert recorded["preload"] == list(shared_mp.PRELOAD)
+    assert "forkserver" in msgs2[0] and "preload" in msgs2[0]
+
+
 def test_train_m2_uses_shared_mp_context():
     src = (ROOT / "scripts" / "train_m2.py").read_text(encoding="utf-8")
     assert "from ballrain.train.mp_context import mp_context" in src
-    assert "mp_context(log.msg)" in src
+    assert 'mp_context(log.msg, default_linux="spawn")' in src
     assert 'mp.get_context("spawn")' not in src
