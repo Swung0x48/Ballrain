@@ -104,3 +104,6 @@ h3 { margin: 18px 0 6px; color: var(--amber); font: 900 16px/1.3 "Ballrain Serif
             background: rgba(0, 0, 0, .45); overflow: hidden; }
 .buf .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg, #b8893a, #ffcf5a); }
 .buf .bar i.low { background: linear-gradient(90deg, #8a2c1a, #ff7a66); }
+.doc .dl { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 10px; }
+.doc .dl .mbtn { color: #d8d4cc; }
+.doc table.files td, .doc table.files th { width: auto; padding: 3px 8px; }

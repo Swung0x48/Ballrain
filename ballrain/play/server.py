@@ -76,6 +76,8 @@ BOARD_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script
              "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 LB_ROUND = re.compile(r"^/leaderboard/api/round/([A-Za-z0-9_-]{8,64})\.json$")
 LB_TAS = re.compile(r"^/leaderboard/tas/([A-Za-z0-9_-]{8,64})\.tas$")
+DL_RE = re.compile(r"^BallrainPlay-(\d+)\.(\d+)\.(\d+)-windows-x64\.(zip|rar|7z)$")
+DL_NAMES = {"zip": "zip", "rar": "rar", "7z": "7z（中文文件名不会乱码）"}
 CLIENT_MIN = "0.1.0"
 MAX_RECORD = 16 * 1024 * 1024  # one round: npz ~0.2-1 MB, .tas, json
 MAX_UNZIPPED = 96 * 1024 * 1024
@@ -201,6 +203,7 @@ class PlayApp:
         self.login = LoginApp(self.pcfg, self.store, None, forum or ForumClient(fcfg), clock=clock, log=self.log)
         self.tasks = _Cached(cfg.data_dir / "tasks.json")
         self._board_index = _Cached(cfg.data_dir / "board" / "index.json")
+        self._sha_cache: dict = {}
         self._lives: dict = {}
         self.records_dir = cfg.data_dir / "records"
         self.rng = random.Random()
@@ -257,6 +260,9 @@ class PlayApp:
                     return _error(payload(Reason.BAD_MESSAGE, detail="method not allowed"), 405)
                 self.login._limit("public", client or "?")
                 return self.board(u.path)
+            if u.path.startswith(f"{PATH}/download/") and method == "GET":
+                self.login._limit("public", client or "?")
+                return self.download(u.path[len(f"{PATH}/download/"):])
             if u.path == f"{PATH}/guide" and method == "GET":
                 self.login._limit("public", client or "?")
                 return self.guide()
@@ -361,11 +367,59 @@ class PlayApp:
         idx = self._board_index.get() or {}
         return {h["id"] for h in idx.get("history", [])}
 
+    def downloads(self) -> list:
+        """The newest package per archive type in runtime/play/downloads (zip, and 7z: names in UTF-8 whatever the unpacker):
+        [(ext, name, version, bytes, sha256)]."""
+        d = self.cfg.data_dir / "downloads"
+        best = {}
+        for f in (d.iterdir() if d.is_dir() else []):
+            m = DL_RE.match(f.name)
+            if m and f.is_file():
+                v = tuple(int(x) for x in m.groups()[:3])
+                if m.group(4) not in best or v > best[m.group(4)][0]:
+                    best[m.group(4)] = (v, f)
+        out = []
+        for ext in ("zip", "rar", "7z"):
+            if ext in best:
+                v, f = best[ext]
+                st = f.stat()
+                key = (f.name, st.st_mtime_ns)
+                if self._sha_cache.get(f.name, (None,))[0] != key:
+                    self._sha_cache[f.name] = (key, hashlib.sha256(f.read_bytes()).hexdigest())
+                out.append((ext, f.name, ".".join(map(str, v)), st.st_size, self._sha_cache[f.name][1]))
+        return out
+
+    def download(self, name: str) -> Response:
+        if not DL_RE.match(name):
+            return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
+        f = self.cfg.data_dir / "downloads" / name
+        if not f.is_file():
+            return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
+        r = Response(200, b"", "application/octet-stream",
+                     [("Content-Disposition", f'attachment; filename="{name}"'), ("Cache-Control", "public, max-age=300")])
+        r.file = f  # sent in blocks by the HTTP layer
+        return r
+
+    def _downloads_html(self) -> str:
+        import html as _h
+        items = self.downloads()
+        if not items:
+            return '<p>下载暂时不可用。</p>'
+        btn = "".join(f'<a class="mbtn" href="{PATH}/download/{_h.escape(n)}" download><span>下载 {_h.escape(DL_NAMES[e])}</span></a>'
+                      for e, n, v, b, h in items)
+        rows = "".join(f'<tr><td><code>{_h.escape(n)}</code></td><td class="num">{b / 1e6:.1f} MB</td>'
+                       f'<td><code>{h[:16]}…</code></td></tr>' for e, n, v, b, h in items)
+        return (f'<p class="dl">{btn}</p><p>版本 {_h.escape(items[0][2])}。解压出来的内容完全一样，任选一个；'
+                f'如果解压出来的文件名是乱码，换 7z 那个（用 7-Zip、WinRAR 或 Windows 11 自带的解压都可以）。</p><table class="files"><tr><th>文件</th><th class="num">大小</th>'
+                f'<th>sha256（前 16 位）</th></tr>{rows}</table>')
+
     def guide(self) -> Response:
         """The usage guide: runtime/play/guide.html when present (edited live), else the repo's tools/play/guide_zh.html."""
         for f in (self.cfg.data_dir / "guide.html", REPO / "tools/play/guide_zh.html"):
             if f.is_file():  # styled like the leaderboard: its stylesheet (content-hashed URL) and the site's textures
-                return Response(200, f.read_bytes().replace(b"__V__", self._web_hash().encode()), "text/html; charset=utf-8",
+                body = f.read_bytes().replace(b"__V__", self._web_hash().encode())
+                body = body.replace(b"<!--DOWNLOADS-->", self._downloads_html().encode("utf-8"))
+                return Response(200, body, "text/html; charset=utf-8",
                                 [("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff"),
                                  ("Content-Security-Policy", "default-src 'none'; style-src 'self' 'unsafe-inline'; "
                                   "img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'")])

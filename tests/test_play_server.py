@@ -190,3 +190,22 @@ def test_board_routes(play):
     assert call(app, "GET", "/leaderboard/api/round/hidden0001.json").status == 404  # not in the index (opted out)
     assert call(app, "GET", "/leaderboard/api/round/..%2Fx.json").status == 404
     assert call(app, "POST", "/leaderboard/api/index.json").status == 405
+
+
+def test_downloads(play):
+    app, _ = play
+    d = app.cfg.data_dir / "downloads"
+    d.mkdir()
+    (d / "BallrainPlay-0.1.9-windows-x64.zip").write_bytes(b"old")
+    (d / "BallrainPlay-0.1.10-windows-x64.zip").write_bytes(b"zip-bytes")
+    (d / "BallrainPlay-0.1.10-windows-x64.7z").write_bytes(b"7z-bytes")
+    (d / "notes.txt").write_text("x")
+    g = call(app, "GET", "/v1/game/guide").body.decode()
+    assert "/v1/game/download/BallrainPlay-0.1.10-windows-x64.zip" in g and "BallrainPlay-0.1.10-windows-x64.7z" in g
+    assert "0.1.9" not in g and "<!--DOWNLOADS-->" not in g
+    assert hashlib.sha256(b"zip-bytes").hexdigest()[:16] in g
+    r = call(app, "GET", "/v1/game/download/BallrainPlay-0.1.10-windows-x64.7z")
+    assert r.status == 200 and r.body == b"7z-bytes" and "attachment" in dict(r.headers)["Content-Disposition"]
+    assert call(app, "GET", "/v1/game/download/notes.txt").status == 404
+    assert call(app, "GET", "/v1/game/download/..%2Fstate.sqlite3").status == 404
+    assert call(app, "GET", "/v1/game/download/BallrainPlay-9.9.9-windows-x64.zip").status == 404

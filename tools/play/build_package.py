@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import re
 import shutil
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -210,11 +211,32 @@ def main():
     ap.add_argument("--source-copy", type=Path, default=REPO / "runtime/human-agent-01",
                     help="a game copy to take BML+, BallancePlayer and BallrainIO from (read only)")
     ap.add_argument("--out", type=Path, default=REPO / "runtime/play/dist")
+    ap.add_argument("--no-7z", action="store_true", help="skip the .7z (needs 7-Zip)")
+    ap.add_argument("--publish", action="store_true", help="copy the archives to runtime/play/downloads (the guide's download buttons)")
     a = ap.parse_args()
     z = build(a.source_copy, a.out)
     size = z.stat().st_size
-    tot = sum(p.stat().st_size for p in (a.out / z.stem.replace("-windows-x64", "")).rglob("*") if p.is_file())
+    folder = a.out / z.stem.replace("-windows-x64", "")
+    tot = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
     print(f"{z}  zip {size / 1e6:.1f} MB, unpacked {tot / 1e6:.1f} MB, sha256 {hashlib.sha256(z.read_bytes()).hexdigest()}")
+    outs = [z]
+    if not a.no_7z:  # the 7z: file names always in UTF-8, whatever unpacker the player uses
+        exe = shutil.which("7z") or next((str(x) for x in (Path(r"C:/Program Files/7-Zip/7z.exe"),
+                                                            Path(r"C:/Program Files (x86)/7-Zip/7z.exe")) if x.is_file()), None)
+        if exe is None:
+            print("7-Zip not found: no .7z")
+        else:
+            s7 = z.with_suffix(".7z")
+            s7.unlink(missing_ok=True)
+            subprocess.run([exe, "a", "-t7z", "-mx=9", "-bso0", "-bsp0", str(s7), folder.name], cwd=str(a.out), check=True)
+            print(f"{s7}  7z {s7.stat().st_size / 1e6:.1f} MB, sha256 {hashlib.sha256(s7.read_bytes()).hexdigest()}")
+            outs.append(s7)
+    if a.publish:  # the play service offers the newest of each on /v1/game/guide
+        dl = REPO / "runtime/play/downloads"
+        dl.mkdir(parents=True, exist_ok=True)
+        for f in outs:
+            shutil.copy2(f, dl / f.name)
+            print(f"published {f.name}")
 
 
 if __name__ == "__main__":
