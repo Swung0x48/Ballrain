@@ -740,6 +740,7 @@ void BallrainIO::Start() {
     }
 
     AcquireKeyBindings();
+    m_LiveSynced = false;
 
     m_FrameIndex = 0;
     m_TraceLines = 0;
@@ -923,6 +924,13 @@ void BallrainIO::OnPreProcessInput() {
         // the logical keys from that state as TASSupport records (TASSupport.cpp:492, 851: bit 0 of each bound key)
         // and leave the state alone: writing it back would drop the input manager's KS_RELEASED mark (a released
         // key reads 3 for a frame, then idle) and keep the key down for good.
+        if (!m_LiveSynced) {
+            // The input manager changes a key's state only on a key event, so whatever the prefix injected last
+            // (a key held at the hand-over) would stay down until the player pressed and released that key: at the
+            // first live frame each bound key gets the keyboard's real state once, then only the game's own events.
+            SyncKeyboardToPhysical(m_InputHook->GetKeyboardState());
+            m_LiveSynced = true;
+        }
         keys = GetKeyboardBits(m_InputHook->GetKeyboardState());
     } else {
         SetKeyboardState(m_InputHook->GetKeyboardState(), keys);
@@ -1128,6 +1136,19 @@ uint32_t BallrainIO::GetKeyboardBits(const unsigned char *src) const {
     return (src[m_KeyUp] & 1u) | (src[m_KeyDown] & 1u) << 1 | (src[m_KeyLeft] & 1u) << 2 | (src[m_KeyRight] & 1u) << 3 |
            (src[m_KeyShift] & 1u) << 4 | (src[m_KeySpace] & 1u) << 5 | (src[CKKEY_Q] & 1u) << 6 |
            (src[CKKEY_ESCAPE] & 1u) << 7 | (src[CKKEY_RETURN] & 1u) << 8;
+}
+
+void BallrainIO::SyncKeyboardToPhysical(unsigned char *dest) const {
+    // CKKEYBOARD codes are DirectInput scan codes (bit 7 = the E0 prefix); MAPVK_VSC_TO_VK_EX gives the virtual key.
+    if (!dest)
+        return;
+    const CKKEYBOARD keys[] = {m_KeyUp, m_KeyDown, m_KeyLeft, m_KeyRight, m_KeyShift, m_KeySpace, CKKEY_Q, CKKEY_ESCAPE,
+                               CKKEY_RETURN};
+    for (CKKEYBOARD k : keys) {
+        const UINT sc = ((UINT) k & 0x7Fu) | (((UINT) k & 0x80u) ? 0xE000u : 0u);
+        const UINT vk = ::MapVirtualKeyW(sc, MAPVK_VSC_TO_VK_EX);
+        dest[k] = (vk && (::GetAsyncKeyState((int) vk) & 0x8000)) ? KS_PRESSED : KS_IDLE;
+    }
 }
 
 bool BallrainIO::LiveKeysNow() const {
