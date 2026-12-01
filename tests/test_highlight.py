@@ -315,7 +315,7 @@ def test_panel_draws():
     pn = overlay.Panel(panel, fr, {"run": "r6", "update": 1})
     for g in (0, 5, k, k + 1, n, n + 5):
         im = pn.draw(g)
-        assert im.size == (overlay.PANEL_W + overlay.INPUT_W, overlay.H)
+        assert im.size == (overlay.PANEL_W, overlay.H)
         assert overlay.GAME_W + im.size[0] == overlay.W
 
 

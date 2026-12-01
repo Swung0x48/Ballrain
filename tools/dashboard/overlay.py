@@ -14,9 +14,9 @@ from weights up to ~25 updates apart, so its argmax need not be the action taken
 During the TAS prefix the mod reports an observation after every frame (BALLRAIN_PREFIX_EVENTS; read-only, the
 capture gate covers it) and the panel shows the observation features of those frames, without reward or policy.
 
-`render_overlay` composes 1766x768 frames: the captured 1024x768 game picture on the left, then two panel columns
-(drawn with PIL in the dashboard's Ballance look), and encodes them. The panel shows no paths, hosts or copy names.
-Its second column is the policy's whole observation at each decision: the route points, moving objects and score
+`render_overlay` composes 1920x1080 frames: the 4:3 game picture at 1440x1080 on the left (a 1024x768 capture is
+scaled up), the 480x1080 panel column on the right (drawn with PIL in the dashboard's Ballance look), and encodes them. The panel shows no paths, hosts or copy names.
+Its lower half is the policy's whole observation at each decision: the route points, moving objects and score
 balls it is given on a small map around the ball, the contact / pressure / rail slots, and every block of the vector
 as a strip (FULL_OBS / FULL_LAYOUT when the video copy cannot compute some inputs itself).
 """
@@ -38,9 +38,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 FAIL_AFTER_STEPS = 0  # test hook (highlight.py --test-env-fail N): make env_replay fail to exercise the fallback
-PANEL_W, H, GAME_W = 342, 768, 1024
-INPUT_W = 400  # second column: the model's whole observation (decoded map, contacts, every block as a strip)
-W = GAME_W + PANEL_W + INPUT_W
+# 1920 x 1080 (16:9): the 4:3 game picture at 1440 x 1080 (a 1024 x 768 capture is scaled up), the panel column right
+PANEL_W, H, GAME_W = 480, 1080, 1440
+W = GAME_W + PANEL_W
 FONT_TTF = Path(r"C:\Windows\Fonts\msyh.ttc")
 FONT_BOLD = Path(r"C:\Windows\Fonts\msyhbd.ttc")
 GAME_FONT = ROOT / "runtime" / "dashboard" / "assets"
@@ -431,6 +431,9 @@ class GameFont:
 
 
 class Panel:
+    """The 480 x 1080 column right of the 1440 x 1080 game picture (1920 x 1080 video): run and clock, keys and key
+    log, policy / terrain / the model's route map, the decoded inputs, contacts, reward, every input block."""
+
     def __init__(self, panel: dict, frames: np.ndarray, meta_pub: dict):
         from PIL import ImageFont
         self.p = panel
@@ -440,9 +443,9 @@ class Panel:
         self.n = len(frames)
         self.pub = meta_pub
         self.f = {s: ImageFont.truetype(str(FONT_TTF), s) for s in (11, 12, 13, 14, 16, 18)}
-        self.fb = {s: ImageFont.truetype(str(FONT_BOLD), s) for s in (13, 14, 16, 18, 20)}
+        self.fb = {s: ImageFont.truetype(str(FONT_BOLD), s) for s in (12, 13, 14, 16, 18, 20)}
         sym = Path(r"C:\Windows\Fonts\seguisym.ttf")
-        self.sym = ImageFont.truetype(str(sym if sym.is_file() else FONT_BOLD), 18)
+        self.sym = ImageFont.truetype(str(sym if sym.is_file() else FONT_BOLD), 17)
         self.gf = GameFont()
         self.tas_f = np.array([r["f"] for r in panel["tas"]], np.int64)
         self.step_f = np.array([r["f"] for r in panel["steps"]], np.int64)
@@ -485,78 +488,37 @@ class Panel:
     # ------------------------------------------------------------------------------ drawing
     def draw(self, g: int):
         from PIL import Image, ImageDraw
-        im = Image.new("RGB", (PANEL_W + INPUT_W, H), PANEL_BG)
+        im = Image.new("RGB", (PANEL_W, H), PANEL_BG)
         d = ImageDraw.Draw(im)
-        # brass frame
         d.rectangle([0, 0, PANEL_W - 1, H - 1], outline=(107, 74, 23), width=2)
         d.line([(2, 2), (2, H - 3)], fill=(60, 44, 18), width=1)
         kind, rec = self.state_at(g)
-        tick = g
-        x0 = 14
-        # mode badge
-        if g > self.n:
-            mode, col = LABELS["mode_end"], GOOD
-        elif kind == "agent" and g > self.agent_start:
-            mode, col = LABELS["mode_agent"], AMBER
-        elif g <= self.k:
-            mode, col = LABELS["mode_tas"], BLUE
-        else:
-            mode, col = LABELS["mode_env"], MUTED
-        d.rounded_rectangle([x0 - 4, 10, x0 + 128, 38], radius=5, fill=(30, 22, 8) if col == AMBER else (14, 22, 44),
-                            outline=col, width=2)
-        d.text((x0 + 62, 24), mode, font=self.fb[16], fill=col, anchor="mm")
-        lv = f"第 {self.pub['level']} 关 · " if self.pub.get("level") else ""
-        # the title stays right of the mode badge: when the one-line form does not fit, the run name gets a line
-        # of its own (three smaller lines above the tick row)
-        room = PANEL_W - 14 - (x0 + 128 + 10)
-        title = f"{self.pub['run']} · {lv}第 {self.pub['update']} 次更新"
-        start = f"从 TAS 第 {self.k} 帧接手"
-        if d.textlength(title, font=self.f[12]) <= room:
-            lines, font, ys = [title, start], self.f[12], (16, 31)
-        else:
-            lines, font, ys = [str(self.pub["run"]), f"{lv}第 {self.pub['update']} 次更新", start], self.f[11], (7, 20, 33)
-        for text, yy in zip(lines, ys):
-            d.text((PANEL_W - 14, yy), text, font=font, fill=MUTED, anchor="ra")
-        # tick / step / SR
-        y = 48
-        d.text((x0, y + 4), "第", font=self.fb[16], fill=INK)
-        tw = self._game_text(im, str(tick), (x0 + 22, y), 26)
-        d.text((x0 + 26 + tw, y + 4), "tick", font=self.fb[16], fill=INK)
-        if g > self.agent_start and g <= self.n:
-            step = (g - self.agent_start - 1) // 2 + 1
-            d.text((PANEL_W - 14, y + 6), f"智能体第 {step} 步", font=self.f[13], fill=AMBER, anchor="ra")
-            d.text((PANEL_W - 14, y + 23), "每步 2 tick", font=self.f[11], fill=MUTED, anchor="ra")
-        y = 86
-        sr = self.sr[min(max(g - 1, 0), len(self.sr) - 1)] if len(self.sr) else 0.0
-        d.text((x0, y + 5), "SR 计时", font=self.f[14], fill=INK)
-        tw = self._game_text(im, f"{sr / 1000:.3f}", (x0 + 62, y), 24)
-        d.text((x0 + 66 + tw, y + 5), "秒", font=self.f[14], fill=INK)
-        y = 118
-        if rec is not None:
-            ball = LABELS["ball"].get(rec.get("ball"), "—")
-            d.text((x0, y), f"{ball} · 速度 {rec['speed']:.1f}", font=self.f[14], fill=INK)
-            d.text((PANEL_W - 14, y), f"第 {rec['sector']} {LABELS['sector']} · {LABELS['checkpoint']} {rec['cps']}",
-                   font=self.f[14], fill=INK, anchor="ra")
-        self._hr(d, 142)
-        # live keys
+        B = self._blocks(kind, rec)
+        x0, R = 12, PANEL_W - 12
+        self._header(im, d, x0, R, g, kind, rec)
+        self._hr(d, 120)
         held = int(self.frames["keys"][g - 1]) if 1 <= g <= self.n else 0
-        self._keys(d, x0, 150, held)
-        # key log
-        self._hr(d, 222)
-        d.text((x0, 228), "按键记录（游戏收到的输入）", font=self.fb[13], fill=BRASS_HI)
-        self._key_log(d, x0, 248, tick)
-        self._hr(d, 436)
-        # policy + terrain
-        self._policy(d, x0, 442, kind, rec, held)
-        self._terrain(im, d, 200, 442, rec)
-        self._hr(d, 612)
-        self._reward(d, x0, 618, kind, rec, g)
-        d.text((PANEL_W // 2, H - 14), "画面：原版游戏录制 · 面板：由这次重放重算", font=self.f[11], fill=MUTED, anchor="mm")
-        self._inputs(im, d, PANEL_W, kind, rec)
+        self._keys(d, x0, 128, held)
+        self._key_log(d, 166, 124, R, g)
+        self._hr(d, 268)
+        self._policy(d, x0, 274, kind, rec, held)
+        self._terrain(im, d, 158, 274, 140, rec)
+        self._route_map(d, 312, 274, 156, rec, B)
+        self._hr(d, 456)
+        self._motion_text(d, x0, 462, R, B)
+        self._hr(d, 568)
+        self._contacts(d, x0, 574, B)
+        self._hr(d, 694)
+        self._reward(d, x0, 700, R, kind, rec, g)
+        self._hr(d, 812)
+        self._strips(d, x0, 818, R, B, n_obs=sum(len(v) for v in B.values()))
         return im
 
     def _hr(self, d, y):
         d.line([(10, y), (PANEL_W - 10, y)], fill=(107, 74, 23), width=1)
+
+    def _title(self, d, x, y, text):
+        d.text((x, y), text, font=self.fb[13], fill=BRASS_HI)
 
     def _game_text(self, im, text, xy, h) -> int:
         """Draws text in the game font; returns its width."""
@@ -569,6 +531,40 @@ class Panel:
         dr.text(xy, text, font=self.fb[20], fill=AMBER)
         return int(dr.textlength(text, font=self.fb[20]))
 
+    def _header(self, im, d, x0, R, g, kind, rec):
+        if g > self.n:
+            mode, col = LABELS["mode_end"], GOOD
+        elif kind == "agent" and g > self.agent_start:
+            mode, col = LABELS["mode_agent"], AMBER
+        elif g <= self.k:
+            mode, col = LABELS["mode_tas"], BLUE
+        else:
+            mode, col = LABELS["mode_env"], MUTED
+        d.rounded_rectangle([x0 - 2, 10, x0 + 136, 38], radius=5, fill=(30, 22, 8) if col == AMBER else (14, 22, 44),
+                            outline=col, width=2)
+        d.text((x0 + 67, 24), mode, font=self.fb[16], fill=col, anchor="mm")
+        lv = f"第 {self.pub['level']} 关 · " if self.pub.get("level") else ""
+        d.text((R, 12), f"{self.pub['run']} · {lv}第 {self.pub['update']} 次更新", font=self.f[12], fill=MUTED, anchor="ra")
+        d.text((R, 28), f"从 TAS 第 {self.k} 帧接手", font=self.f[12], fill=MUTED, anchor="ra")
+        y = 48
+        d.text((x0, y + 4), "第", font=self.fb[16], fill=INK)
+        tw = self._game_text(im, str(g), (x0 + 22, y), 26)
+        d.text((x0 + 26 + tw, y + 4), "tick", font=self.fb[16], fill=INK)
+        if self.agent_start < g <= self.n:
+            step = (g - self.agent_start - 1) // 2 + 1
+            d.text((R, y + 4), f"智能体第 {step} 步", font=self.f[13], fill=AMBER, anchor="ra")
+            d.text((R, y + 21), "每步 2 tick", font=self.f[11], fill=MUTED, anchor="ra")
+        y = 84
+        sr = self.sr[min(max(g - 1, 0), len(self.sr) - 1)] if len(self.sr) else 0.0
+        d.text((x0, y + 5), "SR 计时", font=self.f[14], fill=INK)
+        tw = self._game_text(im, f"{sr / 1000:.3f}", (x0 + 62, y), 24)
+        d.text((x0 + 66 + tw, y + 5), "秒", font=self.f[14], fill=INK)
+        if rec is not None:
+            ball = LABELS["ball"].get(rec.get("ball"), "—")
+            d.text((R, y - 2), f"{ball} · 速度 {rec['speed']:.1f}", font=self.f[13], fill=INK, anchor="ra")
+            d.text((R, y + 15), f"第 {rec['sector']} {LABELS['sector']} · {LABELS['checkpoint']} {rec['cps']}",
+                   font=self.f[13], fill=INK, anchor="ra")
+
     def _cap(self, d, box, label, on, small=False):
         fill = (255, 207, 90) if on else (28, 30, 44)
         d.rounded_rectangle(box, radius=4, fill=fill, outline=BRASS if not on else (255, 240, 168), width=1)
@@ -576,50 +572,50 @@ class Panel:
                fill=(30, 18, 4) if on else MUTED, anchor="mm")
 
     def _keys(self, d, x0, y0, held):
-        s = 30
-        cx = x0 + s + 4
+        s = 32
+        cx = x0 + s + 6
         self._cap(d, [cx, y0, cx + s, y0 + s - 2], "↑", held & tas.KEY_UP)
         self._cap(d, [cx - s - 2, y0 + s, cx - 2, y0 + 2 * s - 2], "←", held & tas.KEY_LEFT)
         self._cap(d, [cx, y0 + s, cx + s, y0 + 2 * s - 2], "↓", held & tas.KEY_DOWN)
         self._cap(d, [cx + s + 2, y0 + s, cx + 2 * s + 2, y0 + 2 * s - 2], "→", held & tas.KEY_RIGHT)
-        bx = x0 + 120
         for i, (bit, lab) in enumerate([(tas.KEY_SHIFT, "Shift"), (tas.KEY_SPACE, "Space"), (tas.KEY_Q, "Q"),
                                         (tas.KEY_ESC, "Esc")]):
-            xx = bx + (i % 2) * 96
-            yy = y0 + (i // 2) * s
-            self._cap(d, [xx, yy, xx + 90, yy + s - 2], lab, held & bit, small=True)
+            xx = x0 + (i % 2) * 70
+            yy = y0 + 2 * s + 6 + (i // 2) * 30
+            self._cap(d, [xx, yy, xx + 66, yy + 26], lab, held & bit, small=True)
 
     @staticmethod
     def _key_names(mask):
         return " ".join(lab for bit, lab in KEY_BITS if mask & bit)
 
-    def _key_log(self, d, x0, y0, tick):
+    def _key_log(self, d, x0, y0, R, tick):
+        self._title(d, x0, y0, "按键记录（游戏收到的输入）")
         j = int(np.searchsorted(self.change_ticks, tick, side="right"))
-        rows = self.changes[max(0, j - 12):j]
-        d.text((x0, y0), "tick", font=self.f[11], fill=MUTED)
-        d.text((x0 + 62, y0), "变化", font=self.f[11], fill=MUTED)
-        d.text((PANEL_W - 14, y0), "来源", font=self.f[11], fill=MUTED, anchor="ra")
-        y = y0 + 15
+        rows = self.changes[max(0, j - 7):j]
+        y = y0 + 20
+        d.text((x0, y), "tick", font=self.f[11], fill=MUTED)
+        d.text((x0 + 58, y), "变化", font=self.f[11], fill=MUTED)
+        d.text((R, y), "来源", font=self.f[11], fill=MUTED, anchor="ra")
+        y += 15
         for n, (t, before, after) in enumerate(reversed(rows)):
             down, up = after & ~before, before & ~after
             txt = " ".join(([f"+{self._key_names(down)}"] if down else []) + ([f"−{self._key_names(up)}"] if up else []))
             src = self.source(t)
-            alpha = 1.0 - n * 0.055
+            alpha = 1.0 - n * 0.08
             col = tuple(int(c * alpha + 9 * (1 - alpha)) for c in (INK if n else AMBER))
             d.text((x0, y), str(t), font=self.f[12], fill=col)
-            d.text((x0 + 62, y), txt[:22], font=self.f[12], fill=col)
+            d.text((x0 + 58, y), txt[:22], font=self.f[12], fill=col)
             sc = {LABELS["src_tas"]: BLUE, LABELS["src_agent"]: AMBER}.get(src, MUTED)
-            d.text((PANEL_W - 14, y), src, font=self.f[12], fill=tuple(int(c * alpha + 9 * (1 - alpha)) for c in sc),
-                   anchor="ra")
+            d.text((R, y), src, font=self.f[12], fill=tuple(int(c * alpha + 9 * (1 - alpha)) for c in sc), anchor="ra")
             y += 13.5
 
     def _policy(self, d, x0, y0, kind, rec, held):
         """3x3 grid in screen directions (the arrow keys each action presses now): fill and bar = probability,
         outline = the action taken."""
         from ballrain.env import ARROWS9, world_to_camera_keys
-        d.text((x0, y0), "策略（按键方向）" if kind == "agent" else "TAS 输入（按键方向）", font=self.fb[13], fill=BRASS_HI)
-        cs, gap = 45, 3
-        gy = y0 + 20
+        self._title(d, x0, y0, "策略（按键方向）" if kind == "agent" else "TAS 输入")
+        cs, gap = 44, 3
+        gy = y0 + 22
         pos = {0: (1, 1), tas.KEY_UP: (1, 0), tas.KEY_DOWN: (1, 2), tas.KEY_LEFT: (0, 1), tas.KEY_RIGHT: (2, 1),
                tas.KEY_UP | tas.KEY_LEFT: (0, 0), tas.KEY_UP | tas.KEY_RIGHT: (2, 0),
                tas.KEY_DOWN | tas.KEY_LEFT: (0, 2), tas.KEY_DOWN | tas.KEY_RIGHT: (2, 2)}
@@ -645,13 +641,17 @@ class Panel:
                 d.text((bx + cs / 2, by + 30), f"{100 * p:.0f}%", font=self.f[11], fill=INK, anchor="mm")
                 d.rectangle([bx + 4, by + cs - 7, bx + 4 + (cs - 8) * p, by + cs - 4], fill=AMBER2)
 
-    def _terrain(self, im, d, x0, y0, rec):
+    def _rot(self, rec):
+        yaw = rec.get("yaw", 0.0) if rec is not None and self.feat.get("camera", "world") == "world" else 0.0
+        return math.cos(yaw), math.sin(yaw)
+
+    def _terrain(self, im, d, x0, y0, size, rec):
         """What the agent senses around the ball, turned so that up = the camera's forward (as on the screen):
         the 7 x 7 floor heights under and around the ball and the 8 distance-to-edge rays."""
-        d.text((x0, y0), "周围地形（观测）", font=self.fb[13], fill=BRASS_HI)
-        size = 128
-        cx, cy = x0 + size / 2, y0 + 20 + size / 2
-        d.rectangle([x0, y0 + 20, x0 + size, y0 + 20 + size], fill=(5, 8, 18), outline=(70, 56, 30))
+        self._title(d, x0, y0, "周围地形")
+        top = y0 + 22
+        cx, cy = x0 + size / 2, top + size / 2
+        d.rectangle([x0, top, x0 + size, top + size], fill=(5, 8, 18), outline=(70, 56, 30))
         if rec is None or not rec.get("valid") or rec.get("fan") is None:
             d.text((cx, cy), "—", font=self.f[14], fill=MUTED, anchor="mm")
             return
@@ -659,42 +659,35 @@ class Panel:
         cy_, sy_ = math.cos(yaw), math.sin(yaw)
 
         def scr(wx, wz, scale):  # world (x right, z forward) -> panel, camera forward up
-            # world direction angle from +z toward +x is atan2(x, z); on screen subtract the camera yaw
             sx = wx * cy_ - wz * sy_
             sz = wx * sy_ + wz * cy_
             return cx + sx * scale, cy - sz * scale
 
+        sc = size / (2 * 8.5)
         hs, hit = rec.get("heights"), rec.get("hit")
         if hs is not None:
             g = int(round(len(hs) ** 0.5))
-            sp = 1.0
-            sc = size / (2 * 8.5)
             for ix in range(g):
                 for iz in range(g):
                     j = ix * g + iz
-                    ox, oz = (ix - (g - 1) / 2) * sp, (iz - (g - 1) / 2) * sp
-                    px, py = scr(ox, oz, sc)
+                    px, py = scr(ix - (g - 1) / 2, iz - (g - 1) / 2, sc)
                     if not hit[j]:
                         col = (40, 16, 16)
                     else:
-                        h = max(-5.0, min(5.0, hs[j]))
-                        t = (h + 5) / 10
+                        t = (max(-5.0, min(5.0, hs[j])) + 5) / 10
                         col = (int(60 + 140 * t), int(50 + 110 * t), int(30 + 60 * t))
                     r = sc * 0.45
                     d.rectangle([px - r, py - r, px + r, py + r], fill=col)
         fan = rec["fan"]
-        sc = size / (2 * 8.5)
         for i, dist in enumerate(fan):
             ang = i * 2 * math.pi / len(fan)  # 0 = +z, clockwise toward +x
-            wx, wz = math.sin(ang), math.cos(ang)
-            ex, ey = scr(wx * dist, wz * dist, sc)
+            ex, ey = scr(math.sin(ang) * dist, math.cos(ang) * dist, sc)
             near = dist < 2.0
             d.line([(cx, cy), (ex, ey)], fill=BAD if near else AMBER, width=2)
             d.ellipse([ex - 2.5, ey - 2.5, ex + 2.5, ey + 2.5], fill=BAD if near else AMBER)
         d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(214, 170, 110), outline=(60, 40, 10))
-        d.text((x0 + size / 2, y0 + 20 + size + 8), "射线 = 到边缘的距离（最远 8）", font=self.f[11], fill=MUTED, anchor="mm")
 
-    # ------------------------------------------------------------------------------ model inputs (second column)
+    # ------------------------------------------------------------------------------ the model's inputs
     GROUPS = [("球与运动", ("valid", "ball_type", "vel_cam", "vel_path", "speed", "angvel", "spin", "spin_vel", "orient")),
               ("相机", ("cam_yaw_ref", "cam_yaw", "cam_rotating")),
               ("接触", ("geom_contact", "fric_contact", "n_fric", "n_mind", "min_gap", "normal_cam", "surface",
@@ -722,34 +715,19 @@ class Panel:
             o += k
         return out
 
-    def _inputs(self, im, d, X, kind, rec):
-        d.rectangle([X, 0, X + INPUT_W - 1, H - 1], outline=(107, 74, 23), width=2)
-        x0 = X + 12
-        B = self._blocks(kind, rec)
-        n = sum(len(v) for v in B.values())
-        d.text((x0, 10), "模型输入", font=self.fb[16], fill=BRASS_HI)
-        d.text((X + INPUT_W - 12, 14), f"每步 {n} 个数" if n else "—", font=self.f[12], fill=MUTED, anchor="ra")
-        if not B:
-            return
-        self._route_map(d, x0, 38, rec, B)
-        self._motion_text(d, x0 + 206, 40, B)
-        self._hr2(d, X, 242)
-        self._contacts(d, x0, 248, B)
-        self._hr2(d, X, 384)
-        self._strips(d, x0, 390, B)
-
-    def _hr2(self, d, X, y):
-        d.line([(X + 10, y), (X + INPUT_W - 10, y)], fill=(107, 74, 23), width=1)
-
-    def _route_map(self, d, x0, y0, rec, B):
+    def _route_map(self, d, x0, y0, size, rec, B):
         """The route points, moving objects and score balls the model is given, around the ball, turned like the
         terrain view (up = the camera's forward); points beyond the map sit on its edge."""
-        size, R = 196, 40.0
-        cx, cy = x0 + size / 2, y0 + size / 2
-        d.rectangle([x0, y0, x0 + size, y0 + size], fill=(5, 8, 18), outline=(70, 56, 30))
+        self._title(d, x0, y0, "模型看到的路线")
+        top = y0 + 22
+        R = 40.0
+        cx, cy = x0 + size / 2, top + size / 2
+        d.rectangle([x0, top, x0 + size, top + size], fill=(5, 8, 18), outline=(70, 56, 30))
+        if not B:
+            d.text((cx, cy), "—", font=self.f[14], fill=MUTED, anchor="mm")
+            return
         sc = size / 2 / R
-        yaw = rec.get("yaw", 0.0) if self.feat.get("camera", "world") == "world" else 0.0
-        cy_, sy_ = math.cos(yaw), math.sin(yaw)
+        cy_, sy_ = self._rot(rec)
 
         def scr(wx, wz):
             sx = wx * cy_ - wz * sy_
@@ -757,7 +735,7 @@ class Panel:
             return cx + sx * sc, cy - sz * sc
 
         def clip(px, py, m=5):
-            return min(max(px, x0 + m), x0 + size - m), min(max(py, y0 + m), y0 + size - m)
+            return min(max(px, x0 + m), x0 + size - m), min(max(py, top + m), top + size - m)
 
         for r in (10, 20, 40):
             d.ellipse([cx - r * sc, cy - r * sc, cx + r * sc, cy + r * sc], outline=(34, 34, 52))
@@ -795,9 +773,12 @@ class Panel:
             ex, ey = clip(*scr(v[0] * 0.5, v[2] * 0.5), 1)
             d.line([(cx, cy), (ex, ey)], fill=INK, width=2)
         d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(214, 170, 110), outline=(60, 40, 10))
-        d.text((x0 + 4, y0 + size - 15), "半径 40", font=self.f[11], fill=MUTED)
 
-    def _motion_text(self, d, x0, y0, B):
+    def _motion_text(self, d, x0, y0, R, B):
+        self._title(d, x0, y0, "模型输入（解码）")
+        if not B:
+            d.text((x0 + 140, y0 + 1), "TAS 控制中只有部分输入", font=self.f[12], fill=MUTED)
+            return
         vs = float(self.feat.get("vel_scale") or 20.0)
         ps = float(self.feat.get("pos_scale") or 50.0)
         rows = []
@@ -818,27 +799,26 @@ class Panel:
         if "depth_margin" in B:
             dm = B["depth_margin"][0] * ps
             rows.append(("离死亡区", f"{dm:.1f}" if dm < 900 else "—"))
-        y = y0
-        for lab, val in rows:
-            d.text((x0, y), lab, font=self.f[12], fill=MUTED)
-            d.text((x0 + 172, y), val, font=self.fb[13], fill=INK, anchor="ra")
-            y += 17
-        y += 3
-        x00 = x0
-        for i, (col, lab, shape) in enumerate(((AMBER, "路线点 近/远", "o"), (BLUE, "活动物体", "s"),
-                                               ((255, 230, 120), "分数球", "d"), (GOOD, "生命球", "d"),
-                                               (INK, "0.5 秒后", "l"))):
-            x0 = x00 + (i % 2) * 92
+        half = (R - x0) / 2
+        for i, (lab, val) in enumerate(rows[:8]):
+            xx = x0 + (i // 4) * (half + 8)
+            yy = y0 + 20 + (i % 4) * 16
+            d.text((xx, yy), lab, font=self.f[12], fill=MUTED)
+            d.text((xx + half - 10, yy), val, font=self.fb[12], fill=INK, anchor="ra")
+        y = y0 + 20 + 4 * 16 + 2
+        x = x0
+        for col, lab, shape in ((AMBER, "路线点 近/远", "o"), (BLUE, "活动物体", "s"), ((255, 230, 120), "分数球", "d"),
+                                (GOOD, "生命球", "d"), (INK, "0.5 秒后", "l")):
             if shape == "o":
-                d.ellipse([x0, y + 3, x0 + 8, y + 11], fill=col)
+                d.ellipse([x, y + 3, x + 8, y + 11], fill=col)
             elif shape == "s":
-                d.rectangle([x0, y + 3, x0 + 8, y + 11], fill=col)
+                d.rectangle([x, y + 3, x + 8, y + 11], fill=col)
             elif shape == "d":
-                d.polygon([(x0 + 4, y + 2), (x0 + 9, y + 7), (x0 + 4, y + 12), (x0 - 1, y + 7)], fill=col)
+                d.polygon([(x + 4, y + 2), (x + 9, y + 7), (x + 4, y + 12), (x - 1, y + 7)], fill=col)
             else:
-                d.line([(x0, y + 7), (x0 + 10, y + 7)], fill=col, width=2)
-            d.text((x0 + 14, y), lab, font=self.f[11], fill=MUTED)
-            y += 15 * (i % 2)
+                d.line([(x, y + 7), (x + 10, y + 7)], fill=col, width=2)
+            d.text((x + 13, y), lab, font=self.f[11], fill=MUTED)
+            x += 16 + int(d.textlength(lab, font=self.f[11])) + 8
 
     @staticmethod
     def _bar(d, x, y, w, v, col):
@@ -850,45 +830,67 @@ class Panel:
     def _contacts(self, d, x0, y0, B):
         """f8 contact slots (by direction from the route), the two largest contact pressures, the nearest rail on
         each side."""
-        d.text((x0, y0), "接触（越近条越长）", font=self.fb[13], fill=BRASS_HI)
+        self._title(d, x0, y0, "接触（越近条越长）")
         y = y0 + 22
         if "contacts" in B:
             for name, c in zip(("右侧", "下方", "左侧", "其他"), B["contacts"].reshape(-1, 8)):
                 on = c[0] > 0.5
                 d.text((x0, y - 3), name, font=self.f[12], fill=INK if on else MUTED)
-                self._bar(d, x0 + 36, y, 116, c[1] if on else 0, AMBER2)
+                self._bar(d, x0 + 36, y, 130, c[1] if on else 0, AMBER2)
                 tags = " ".join(t for t, f in (("轨", c[6]), ("动", c[7])) if on and f > 0.5)
-                d.text((x0 + 158, y - 3), tags, font=self.f[11], fill=BLUE)
+                d.text((x0 + 172, y - 3), tags, font=self.f[11], fill=BLUE)
                 y += 18
         if "contact_agg" in B:
             a = B["contact_agg"]
             d.text((x0, y - 2), f"贴着 {a[3] * 4:.0f} 处 · 其中轨道 {a[4] * 2:.0f}", font=self.f[12], fill=MUTED)
-        x1, y = x0 + 196, y0
+        x1, y = x0 + 236, y0
         if "pressure" in B:
-            d.text((x1, y), "压力", font=self.fb[13], fill=BRASS_HI)
+            self._title(d, x1, y, "压力 / 两侧轨道")
             y += 22
             for i, c in enumerate(B["pressure"].reshape(-1, 7)):
                 on = c[0] > 0.5
                 d.text((x1, y - 3), f"第 {i + 1}", font=self.f[12], fill=INK if on else MUTED)
-                self._bar(d, x1 + 36, y, 104, c[1] if on else 0, BAD)
-                d.text((x1 + 146, y - 3), "轨" if on and c[6] > 0.5 else "", font=self.f[11], fill=BLUE)
+                self._bar(d, x1 + 36, y, 150, c[1] if on else 0, BAD)
+                d.text((x1 + 192, y - 3), "轨" if on and c[6] > 0.5 else "", font=self.f[11], fill=BLUE)
                 y += 18
             if "pressure_agg" in B:
                 d.text((x1, y - 3), "总和", font=self.f[12], fill=INK)
-                self._bar(d, x1 + 36, y, 104, B["pressure_agg"][0], BAD)
+                self._bar(d, x1 + 36, y, 150, B["pressure_agg"][0], BAD)
                 y += 18
         if "rails_lr" in B:
-            y += 2
             r = B["rails_lr"].reshape(2, -1)
             for lab, rr in (("左轨", r[0]), ("右轨", r[1])):
                 on = rr[0] > 0.5
                 d.text((x1, y - 3), lab, font=self.f[12], fill=INK if on else MUTED)
-                self._bar(d, x1 + 36, y, 104, rr[1] if on else 0, BLUE)
+                self._bar(d, x1 + 36, y, 150, rr[1] if on else 0, BLUE)
                 y += 18
 
-    def _strips(self, d, x0, y0, B):
+    def _reward(self, d, x0, y0, R, kind, rec, g):
+        self._title(d, x0, y0, "奖励与价值")
+        if kind != "agent" or rec is None or g <= self.agent_start:
+            d.text((x0, y0 + 26), "TAS 控制中：没有奖励、价值或策略输出（智能体从接手帧开始控制）", font=self.f[12], fill=MUTED)
+            return
+        d.text((R, y0), f"价值估计 {rec['v']:+.2f}", font=self.fb[14], fill=AMBER, anchor="ra")
+        r = rec["r"]
+        d.text((x0, y0 + 22), "本步奖励", font=self.f[13], fill=INK)
+        d.text((x0 + 70, y0 + 22), f"{r:+.4f}", font=self.fb[14], fill=GOOD if r >= 0 else BAD)
+        d.text((R, y0 + 22), f"累计回报 {rec['ret']:+.2f}", font=self.fb[14], fill=INK, anchor="ra")
+        terms = rec.get("terms") or {}
+        half = (R - x0) / 2
+        for n, (key, lab) in enumerate(TERM_LABELS):
+            v = terms.get(key, 0.0)
+            xx = x0 + (n % 2) * (half + 8)
+            yy = y0 + 44 + (n // 2) * 16
+            col = MUTED if abs(v) < 1e-9 else (GOOD if v > 0 else BAD)
+            d.text((xx, yy), lab, font=self.f[12], fill=MUTED)
+            d.text((xx + half - 10, yy), f"{v:+.4f}", font=self.f[12], fill=col, anchor="ra")
+
+    def _strips(self, d, x0, y0, R, B, n_obs: int):
         """Every number of the observation, block by block: amber > 0, blue < 0 (normalised, clipped at 1)."""
-        d.text((x0, y0), "全部输入（按块；橙 = 正，蓝 = 负）", font=self.fb[13], fill=BRASS_HI)
+        self._title(d, x0, y0, "全部输入（按块；橙 = 正，蓝 = 负）")
+        d.text((R, y0 + 1), f"每步 {n_obs} 个数" if n_obs else "", font=self.f[12], fill=MUTED, anchor="ra")
+        if not B:
+            return
         y = y0 + 22
         used, rows = set(), []
         for lab, names in self.GROUPS:
@@ -899,13 +901,13 @@ class Panel:
         rest = [B[nm] for nm in B if nm not in used]
         if rest:
             rows.append(("其他", np.concatenate(rest)))
-        wmax = INPUT_W - 24 - 84
-        rh = max(12, min(22, (H - 12 - y) // max(len(rows), 1) - 4))
+        wmax = R - x0 - 90
+        rh = max(10, min(22, (H - 22 - y) // max(len(rows), 1) - 4))
         for lab, v in rows:
-            d.text((x0, y + rh / 2), lab, font=self.f[11], fill=MUTED, anchor="lm")
-            d.text((x0 + 80, y + rh / 2), str(len(v)), font=self.f[11], fill=(110, 104, 90), anchor="rm")
+            d.text((x0, y + rh / 2), lab, font=self.f[12], fill=MUTED, anchor="lm")
+            d.text((x0 + 84, y + rh / 2), str(len(v)), font=self.f[11], fill=(110, 104, 90), anchor="rm")
             cw = wmax / len(v)
-            xx = x0 + 84
+            xx = x0 + 90
             for j, q in enumerate(v):
                 q = max(-1.0, min(1.0, float(q)))
                 base = AMBER if q >= 0 else BLUE
@@ -914,37 +916,14 @@ class Panel:
             y += rh + 4
 
 
-    def _reward(self, d, x0, y0, kind, rec, g):
-        if kind != "agent" or rec is None or g <= self.agent_start:
-            d.text((x0, y0), "奖励与价值", font=self.fb[13], fill=BRASS_HI)
-            d.text((x0, y0 + 26), "TAS 控制中：没有奖励、价值或策略输出", font=self.f[13], fill=MUTED)
-            d.text((x0, y0 + 46), "（智能体从接手帧开始控制）", font=self.f[12], fill=MUTED)
-            return
-        d.text((x0, y0), "奖励与价值", font=self.fb[13], fill=BRASS_HI)
-        d.text((PANEL_W - 14, y0), f"价值估计 {rec['v']:+.2f}", font=self.fb[14], fill=AMBER, anchor="ra")
-        r = rec["r"]
-        d.text((x0, y0 + 22), "本步奖励", font=self.f[13], fill=INK)
-        d.text((x0 + 70, y0 + 22), f"{r:+.4f}", font=self.fb[14], fill=GOOD if r >= 0 else BAD)
-        d.text((PANEL_W - 14, y0 + 22), f"累计回报 {rec['ret']:+.2f}", font=self.fb[14], fill=INK, anchor="ra")
-        terms = rec.get("terms") or {}
-        y = y0 + 46
-        for n, (key, lab) in enumerate(TERM_LABELS):
-            v = terms.get(key, 0.0)
-            xx = x0 + (n % 2) * 160
-            yy = y + (n // 2) * 19
-            col = MUTED if abs(v) < 1e-9 else (GOOD if v > 0 else BAD)
-            d.text((xx, yy), lab, font=self.f[12], fill=MUTED)
-            d.text((xx + 150, yy), f"{v:+.4f}", font=self.f[12], fill=col, anchor="ra")
-
-
 def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, dst: Path, *, fps: float,
-                   crf: int = 26, maxrate: str = "1400k", log=print, upto: int | None = None) -> Path:
+                   crf: int = 23, maxrate: str = "6000k", log=print, upto: int | None = None) -> Path:
     """Decode the captured video, put the panel next to every frame and encode the published file (its first `upto`
     video frames only, when given: a capture whose tail ran longer than wanted)."""
     from PIL import Image
     cap = json.loads((work / "capture.json").read_text(encoding="utf-8"))
-    if tuple(cap.get("size") or ()) != (GAME_W, H):  # the panel layout and the published size assume 1024x768
-        raise RuntimeError(f"capture size {cap.get('size')} is not {GAME_W}x{H}")
+    if tuple(cap.get("size") or ()) not in ((1024, 768), (GAME_W, H)):  # 4:3: scaled to the game area
+        raise RuntimeError(f"capture size {cap.get('size')} is not 4:3 (1024x768 or {GAME_W}x{H})")
     rows = cap["rows"]
     nvid = int(cap["video_frames"])
     cut = upto is not None and upto < nvid
@@ -954,13 +933,14 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
         game_frame[first:min(first + rep, nvid)] = gf
     pn = Panel(panel, frames, meta_pub)
     ff = capture.ffmpeg_exe()
-    dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4"), "-f", "rawvideo",
-                            "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+    scale = [] if tuple(cap["size"]) == (GAME_W, H) else ["-vf", f"scale={GAME_W}:{H}:flags=lanczos"]
+    dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4")] + scale +
+                           ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
                            creationflags=capture.low_priority_flags(idle=True))
     enc = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                             "-s", f"{W}x{H}", "-r", f"{fps:g}", "-i", "-", "-an", "-c:v", "libx264", "-preset", "slow",
-                            "-crf", str(crf), "-maxrate", maxrate, "-bufsize", "2800k", "-profile:v", "high",
-                            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-threads", "2", str(dst)],
+                            "-crf", str(crf), "-maxrate", maxrate, "-bufsize", "12000k", "-profile:v", "high",
+                            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-threads", "4", str(dst)],
                            stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=capture.low_priority_flags(idle=True))
     fsize = GAME_W * H * 3
     canvas = Image.new("RGB", (W, H))

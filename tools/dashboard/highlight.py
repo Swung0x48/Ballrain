@@ -31,8 +31,8 @@ run also the ball trace. A mismatch is retried once (retail's rare ball-pair ord
 candidate is taken. The published video and json are replaced only after a verified replay and a finished encode.
 
 Output (runtime/dashboard/media/, untracked, live on the public page): only complete, verified sets, swapped in at once
-(publish): highlight-<v>.mp4 (H.264, 1024x768, 60 fps, faststart, no audio), highlight-overlay-<v>.mp4 (1366x768, the
-side panel) and highlight.json naming them (public-safe metadata only; the dashboard re-checks it). Work files stay in
+(publish): highlight-<v>.mp4 (H.264, the video copy's 4:3 picture, 60 fps, faststart, no audio), highlight-overlay-<v>.mp4
+(1920x1080: the picture at 1440x1080 and the side panel) and highlight.json naming them (public-safe metadata only; the dashboard re-checks it). Work files stay in
 runtime/video-work/; --media <dir> publishes into a draft folder instead (tests). Any failure keeps the previous set.
 """
 from __future__ import annotations
@@ -74,6 +74,7 @@ OVERLAY = "highlight-overlay.mp4"
 META = "highlight.json"
 WINDOW_S = 3600.0
 FPS = 60.0
+GAME_SIZES = ((1024, 768), (1440, 1080))  # video copy resolutions (Bin/Player.ini); 1440x1080 = the 1080p video's game area
 POST_S = 6.0  # idle game seconds after the SR tail: the airship ending
 STEP = 2  # agent frames per block (action repeat of the training)
 MAX_CANDIDATES = 5
@@ -395,8 +396,8 @@ def capture_complete(work: Path, res: dict) -> tuple[bool, str]:
         return False, f"encoder / pipe: {cap.get('server_error')} {str(cap.get('ffmpeg_err'))[:200]}"
     if cap.get("launches", 1) != 1:
         return False, f"{cap.get('launches')} game launches"
-    if list(cap.get("size") or ()) != [1024, 768]:  # what the panel layout and the page assume
-        return False, f"capture size {cap.get('size')}, expected 1024x768"
+    if tuple(cap.get("size") or ()) not in GAME_SIZES:  # 4:3 pictures the panel layout scales to its game area
+        return False, f"capture size {cap.get('size')}, expected one of {GAME_SIZES}"
     if not rows or sum(r[1] for r in rows) != cap.get("video_frames"):
         return False, "no frames / frame count mismatch"
     if rows[0][2] > 4:
@@ -460,7 +461,7 @@ def public_meta(run: D.Run, row: dict, meta: dict, res: dict, ver: dict, dur: fl
         "matched": bool(ver["matched"]),
         "duration_s": round(dur, 1) if dur else None,
         "fps": int(FPS),
-        "size": [1024, 768],
+        "size": list(res.get("capture", {}).get("size") or (1024, 768)),
         "overlay_size": [overlay.W, overlay.H],
         "files": {k: int(v) for k, v in sizes.items()},
         "v": int(time.time()),
