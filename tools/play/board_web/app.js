@@ -47,9 +47,83 @@ async function load() {
 
 function catName(e) { return e.category || "—"; } // players see the category only (HS01, ...)
 
+// ------------------------------------------------------------------ F1 timing helpers (刷紫 = 全场最佳, 刷绿 = 个人最佳)
+const F1_NAMES = { P: "刷紫 · 全场最快", G: "刷绿 · 个人最佳", Y: "常规完赛", O: "离开参考线" };
+
+function computeLapBests() {
+  // Per category: overall best & per-player best HS (higher better) and SR (lower better) across ranked rounds
+  const ov = {}, pb = {};
+  for (const e of (IDX && IDX.history) || []) {
+    if (!e.ranked || !e.finished) continue;
+    const cat = catName(e), fid = String(e.forum_id);
+    const o = ov[cat] || (ov[cat] = { hs: null, sr: null });
+    const p = (pb[cat] || (pb[cat] = {}))[fid] || (pb[cat][fid] = { hs: null, sr: null });
+    if (e.hs !== null && e.hs !== undefined) {
+      if (o.hs === null || e.hs > o.hs) o.hs = e.hs;
+      if (p.hs === null || e.hs > p.hs) p.hs = e.hs;
+    }
+    if (e.sr !== null && e.sr !== undefined) {
+      if (o.sr === null || e.sr < o.sr) o.sr = e.sr;
+      if (p.sr === null || e.sr < p.sr) p.sr = e.sr;
+    }
+  }
+  return { ov, pb };
+}
+
+function lapGrade(e, kind, bests) {
+  if (!e || !e.ranked || !e.finished) return "";
+  const val = e[kind];
+  if (val === null || val === undefined) return "";
+  const cat = catName(e), fid = String(e.forum_id);
+  const o = bests.ov[cat], p = bests.pb[cat] && bests.pb[cat][fid];
+  if (kind === "hs") {
+    if (o && o.hs !== null && val >= o.hs) return "P";
+    if (p && p.hs !== null && val >= p.hs) return "G";
+  } else {
+    if (o && o.sr !== null && val <= o.sr + 0.0005) return "P";
+    if (p && p.sr !== null && val <= p.sr + 0.0005) return "G";
+  }
+  return "";
+}
+
+function f1ValEl(text, grade, label) {
+  if (!grade) return document.createTextNode(text);
+  return el("span", { cls: `f1-val ${grade}`, title: `${label}：${F1_NAMES[grade]}`, text });
+}
+
+function f1StripEl(items) {
+  if (!items || !items.length) return el("span", { cls: "user", text: "—" });
+  const box = el("span", { cls: "f1-strip" });
+  for (const [lbl, code, t] of items) {
+    const tip = `${lbl}：${t !== null && t !== undefined ? `${fmt(t, 2)} s` : "—"}（${F1_NAMES[code] || ""}）`;
+    box.append(el("i", { cls: code, title: tip }));
+  }
+  return box;
+}
+
+function f1LegendEl(withOff = true) {
+  const wrap = el("div", { cls: "f1-legend" },
+    el("span", {}, el("i", { cls: "f1-dot P" }), "刷紫 = 全场最快"),
+    el("span", {}, el("i", { cls: "f1-dot G" }), "刷绿 = 个人最佳"),
+    el("span", {}, el("i", { cls: "f1-dot Y" }), "常规完赛"));
+  if (withOff) wrap.append(el("span", {}, el("i", { cls: "f1-dot O" }), "离开参考线"));
+  return wrap;
+}
+
+function segBestFor(cat) {
+  const t = ((IDX && IDX.tasks) || []).find((x) => x.id === cat || x.name === cat);
+  return (t && t.seg_best) || { overall: {}, players: {} };
+}
+
+function playerShortName(fid) {
+  const p = PLAYERS[fid];
+  return p ? (p.nickname || p.username) : `#${fid}`;
+}
+
 // ------------------------------------------------------------------ views
 function viewBoards() {
   const v = $view(); v.replaceChildren();
+  const bests = computeLapBests();
   for (const t of IDX.tasks || []) {
     const sec = el("section", { cls: "sec" });
     sec.append(el("h2", { cls: "plank" }, el("span", { text: t.name }), el("span", { cls: "where", text: t.where })));
@@ -57,42 +131,54 @@ function viewBoards() {
     const hs = t.goal === "HS";
     const tb = el("table");
     tb.append(el("tr", {}, el("th", { text: "#" }), el("th", { text: "玩家" }), el("th", { cls: "num", text: hs ? "HS" : "SR" }),
-      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { cls: "num", text: "前缀用时" }), el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
+      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { text: "分段" }), el("th", { cls: "num", text: "前缀用时" }),
+      el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
     t.board.forEach((e, i) => {
+      const gHs = lapGrade(e, "hs", bests), gSr = lapGrade(e, "sr", bests);
+      const c1 = hs ? f1ValEl(String(e.hs), gHs, "HS") : f1ValEl(fmt(e.sr), gSr, "SR");
+      const c2 = hs ? f1ValEl(fmt(e.sr), gSr, "SR") : f1ValEl(String(e.hs ?? "—"), gHs, "HS");
       tb.append(el("tr", {}, el("td", {}, el("span", { cls: "rank", text: String(i + 1) })), el("td", {}, playerCell(e.forum_id)),
-        el("td", { cls: "num", text: hs ? String(e.hs) : fmt(e.sr) }), el("td", { cls: "num", text: hs ? fmt(e.sr) : String(e.hs ?? "—") }),
-        el("td", { cls: "num", text: e.handover_sr !== null && e.handover_sr !== undefined ? `${fmt(e.handover_sr, 2)} s` : "—" }), el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", { text: day(e.time) }),
+        el("td", { cls: "num" }, c1), el("td", { cls: "num" }, c2),
+        el("td", {}, f1StripEl(e.f1)),
+        el("td", { cls: "num", text: e.handover_sr !== null && e.handover_sr !== undefined ? `${fmt(e.handover_sr, 2)} s` : "—" }),
+        el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", { text: day(e.time) }),
         el("td", {}, el("a", { href: `${PAGE}/rounds/${e.id}`, text: "看这局" }))));
     });
-    if (!t.board.length) tb.append(el("tr", {}, el("td", { colspan: "8", cls: "empty", text: "还没有人上榜。" })));
+    if (!t.board.length) tb.append(el("tr", {}, el("td", { colspan: "9", cls: "empty", text: "还没有人上榜。" })));
     for (const r of t.refs || []) {
       tb.append(el("tr", { cls: "ref" }, el("td", { text: "" }), el("td", { text: r.label }),
         el("td", { cls: "num", text: hs ? String(r.hs) : fmt(r.sr) }), el("td", { cls: "num", text: hs ? fmt(r.sr) : String(r.hs ?? "—") }),
-        el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" })));
+        el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" })));
     }
-    box.append(tb); sec.append(box); v.append(sec);
+    box.append(tb, f1LegendEl(true)); sec.append(box); v.append(sec);
   }
 }
 
 function historyTable(rows) {
+  const bests = computeLapBests();
   const tb = el("table");
   tb.append(el("tr", {}, el("th", { text: "时间" }), el("th", { text: "玩家" }), el("th", { text: "任务" }), el("th", { text: "结局" }),
-    el("th", { cls: "num", text: "HS" }), el("th", { cls: "num", text: "SR" }), el("th", { cls: "num", text: "接手后" }), el("th", { text: "" })));
+    el("th", { cls: "num", text: "HS" }), el("th", { cls: "num", text: "SR" }), el("th", { text: "分段" }),
+    el("th", { cls: "num", text: "接手后" }), el("th", { text: "" })));
   for (const e of rows) {
     const tag = e.status !== "verified" ? el("span", { cls: "badge no", text: "未核对" })
       : !e.ranked ? el("span", { cls: "badge dim", text: e.speed !== 1 ? `速度 ×${e.speed}` : "不计榜" }) : el("span", { cls: "badge ok", text: "计榜" });
+    const gHs = lapGrade(e, "hs", bests), gSr = lapGrade(e, "sr", bests);
     tb.append(el("tr", {}, el("td", { text: day(e.time) }), el("td", {}, playerCell(e.forum_id)), el("td", { text: catName(e) }),
-      el("td", {}, e.end, tag), el("td", { cls: "num", text: e.hs ?? "—" }), el("td", { cls: "num", text: fmt(e.sr) }),
+      el("td", {}, e.end, tag),
+      el("td", { cls: "num" }, f1ValEl(e.hs !== null && e.hs !== undefined ? String(e.hs) : "—", gHs, "HS")),
+      el("td", { cls: "num" }, f1ValEl(fmt(e.sr), gSr, "SR")),
+      el("td", {}, f1StripEl(e.f1)),
       el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", {}, el("a", { href: `${PAGE}/rounds/${e.id}`, text: "看这局" }))));
   }
-  if (!rows.length) tb.append(el("tr", {}, el("td", { colspan: "8", cls: "empty", text: "还没有记录。" })));
+  if (!rows.length) tb.append(el("tr", {}, el("td", { colspan: "9", cls: "empty", text: "还没有记录。" })));
   return tb;
 }
 
 function viewRecent() {
   const v = $view(); v.replaceChildren();
   const sec = el("section", { cls: "sec" }, el("h2", { cls: "plank" }, el("span", { text: "最近的记录" })));
-  sec.append(el("div", { cls: "stone" }, historyTable(IDX.history || [])));
+  sec.append(el("div", { cls: "stone" }, f1LegendEl(true), historyTable(IDX.history || [])));
   v.append(sec);
 }
 
@@ -101,7 +187,7 @@ function viewPlayer(fid) {
   const p = PLAYERS[fid];
   const sec = el("section", { cls: "sec" }, el("h2", { cls: "plank" }, el("span", { text: p ? (p.nickname || p.username) : `#${fid}` }),
     el("span", { cls: "where", text: p ? `@${p.username}` : "" })));
-  sec.append(el("div", { cls: "stone" }, historyTable((IDX.history || []).filter((e) => String(e.forum_id) === String(fid)))));
+  sec.append(el("div", { cls: "stone" }, f1LegendEl(true), historyTable((IDX.history || []).filter((e) => String(e.forum_id) === String(fid)))));
   v.append(sec);
 }
 
@@ -126,10 +212,16 @@ async function viewRound(id, pending) {
   v.replaceChildren();
   const head = el("h2", { cls: "plank" }, el("span", { text: catName(R) }), el("span", { cls: "where" }, playerCell(R.forum_id), ` · ${day(R.time)}`));
   v.append(el("section", { cls: "sec" }, head));
+  const bests = computeLapBests();
+  const gHs = lapGrade(R, "hs", bests), gSr = lapGrade(R, "sr", bests);
   const cards = el("div", { cls: "cards" });
-  const card = (k, val) => cards.append(el("div", { cls: "card" }, el("div", { cls: "k", text: k }), el("div", { cls: "v", text: val })));
+  const card = (k, val, grade = "") => {
+    const tag = grade ? el("span", { cls: `f1-pill ${grade}`, text: grade === "P" ? "刷紫" : "刷绿" }) : null;
+    cards.append(el("div", { cls: `card${grade ? ` f1-${grade}` : ""}` },
+      el("div", { cls: "k" }, k, tag), el("div", { cls: "v", text: val })));
+  };
   card("结局", R.end);
-  card("HS", R.hs ?? "—"); card("SR", R.sr !== null ? `${fmt(R.sr)} s` : "—");
+  card("HS", R.hs ?? "—", gHs); card("SR", R.sr !== null ? `${fmt(R.sr)} s` : "—", gSr);
   card("接手后用时", `${fmt(R.player_s, 2)} s`); card("接手时 SR", `${fmt(R.handover_sr, 2)} s`);
   card("分数", R.points ?? "—"); card("命", R.lives ?? "—"); card("终点小球", R.followers ?? "—");
   card("核对", R.status === "verified" ? "✓ 逐帧一致" : "未通过");
@@ -155,17 +247,45 @@ async function viewRound(id, pending) {
   right.append(el("h3", { text: "速度（水平，单位/秒）" }), sp, el("h3", { text: "玩家的按键" }), kb);
   grid.append(left, right); v.append(grid);
   if (R.segments && R.segments.length) {
+    const sb = segBestFor(catName(R));
+    const pbest = (sb.players && sb.players[String(R.forum_id)]) || {};
+    const elig = R.status === "verified" && R.speed === 1;
+    const bar = el("div", { cls: "f1-bar" });
     const tb = el("table");
-    tb.append(el("tr", {}, el("th", { text: "路段（路线进度 s）" }), el("th", { cls: "num", text: "这局" }), el("th", { cls: "num", text: "TAS" }), el("th", { cls: "num", text: "差" }), el("th", { text: "" })));
+    tb.append(el("tr", {}, el("th", { text: "路段（路线进度 s）" }), el("th", { cls: "num", text: "这局" }),
+      el("th", { cls: "num", text: "全场紫标" }), el("th", { cls: "num", text: "差紫" }),
+      el("th", { cls: "num", text: "TAS" }), el("th", { cls: "num", text: "差 TAS" }), el("th", { text: "" })));
     for (const g of R.segments) {
-      const d = g.tas !== null ? g.t - g.tas : null;
-      tb.append(el("tr", {}, el("td", { text: `${g.s0} → ${g.s1}` }), el("td", { cls: "num", text: `${fmt(g.t, 2)} s` }),
+      const k = `${g.s0}-${g.s1}`;
+      const ov = sb.overall && sb.overall[k];
+      const pb = pbest[k];
+      let code = "Y";
+      if (g.offline || g.t === null || g.t === undefined || !elig) code = "O";
+      else if (ov && g.t <= ov.t + 0.0005) code = "P";
+      else if (pb && g.t <= pb.t + 0.0005) code = "G";
+      bar.append(el("div", { cls: `f1-seg ${code}`, title: `${g.s0} → ${g.s1}：${fmt(g.t, 2)} s（${F1_NAMES[code]}）` },
+        el("b", { text: `${fmt(g.t, 2)} s` }), el("span", { text: `${g.s0}→${g.s1}` })));
+      const dOv = ov && !g.offline && g.t !== null ? g.t - ov.t : null;
+      const dTas = g.tas !== null && g.tas !== undefined ? g.t - g.tas : null;
+      const pill = code === "P" ? el("span", { cls: "f1-pill P", text: "刷紫" })
+        : code === "G" ? el("span", { cls: "f1-pill G", text: "刷绿" }) : null;
+      const ovCell = ov
+        ? el("td", { cls: "num" }, el("span", { cls: "f1-t-P", text: `${fmt(ov.t, 2)} s` }),
+             el("span", { cls: "user", text: ` ${playerShortName(ov.forum_id)}` }))
+        : el("td", { cls: "num", text: "—" });
+      tb.append(el("tr", {},
+        el("td", { text: `${g.s0} → ${g.s1}` }),
+        el("td", { cls: `num f1-t-${code}` }, `${fmt(g.t, 2)} s`, pill),
+        ovCell,
+        el("td", { cls: `num ${dOv === null ? "" : dOv <= 0.0005 ? "f1-t-P" : "slower"}`,
+                   text: dOv === null ? "—" : dOv <= 0.0005 ? "0.00" : `+${fmt(dOv, 2)}` }),
         el("td", { cls: "num", text: g.tas !== null ? `${fmt(g.tas, 2)} s` : "—" }),
-        el("td", { cls: `num ${d === null ? "" : d < 0 ? "faster" : "slower"}`, text: d === null ? "—" : `${d > 0 ? "+" : ""}${fmt(d, 2)}` }),
+        el("td", { cls: `num ${dTas === null ? "" : dTas < 0 ? "faster" : "slower"}`, text: dTas === null ? "—" : `${dTas > 0 ? "+" : ""}${fmt(dTas, 2)}` }),
         el("td", { text: g.offline ? "离开参考线（走了别的线）" : "" })));
     }
-    v.append(el("div", { cls: "panel mt" }, el("h3", { text: "分段用时（接手后，按 TAS 参考线的路线进度切）" }), tb,
-      el("p", { cls: "meta", text: "走了别的线的路段按参考线投影，用时只作参考。" })));
+    v.append(el("div", { cls: "panel mt" }, el("h3", { text: "分段用时（F1 刷紫 / 刷绿 · 按 TAS 参考线进度切）" }),
+      f1LegendEl(true), bar, tb,
+      el("p", { cls: "meta", text: "刷紫 = 全部核对 1× 局中最快，刷绿 = 该玩家个人最快；离开参考线的路段不参与刷紫刷绿。" })));
   }
   // ---- the map
   const ctx = cv.getContext("2d");

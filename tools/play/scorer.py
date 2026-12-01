@@ -236,6 +236,93 @@ def end_name(e) -> str:
     return END_NAMES.get(e, e or "?")
 
 
+_SEG_CACHE: dict[str, tuple[int, list]] = {}
+
+
+def _round_segments(rid: str) -> list:
+    p = BOARD / "rounds" / f"{rid}.json"
+    try:
+        st = p.stat()
+    except OSError:
+        return []
+    cached = _SEG_CACHE.get(rid)
+    if cached is not None and cached[0] == st.st_mtime_ns:
+        return cached[1]
+    try:
+        segs = json.loads(p.read_text(encoding="utf-8")).get("segments") or []
+    except Exception:  # noqa: BLE001
+        segs = []
+    _SEG_CACHE[rid] = (st.st_mtime_ns, segs)
+    return segs
+
+
+def _f1_segments(rounds: list, spots: dict) -> tuple[dict, dict]:
+    """Compute F1-style overall best (purple) and personal best (green) per segment & category."""
+    # cat -> {"overall": {seg_key: {t, id, forum_id}}, "players": {fid_str: {seg_key: {t, id}}}}
+    by_cat: dict[str, dict] = {}
+    round_segs: dict[str, list] = {}
+    for e in rounds:
+        rid = e.get("id")
+        if not rid:
+            continue
+        segs = _round_segments(rid)
+        if not segs:
+            continue
+        round_segs[rid] = segs
+        if e.get("status") != "verified" or e.get("speed") != 1.0:
+            continue
+        if e.get("finished") and e.get("goal") == "HS" and (e.get("hs") or 0) < 4500:
+            continue  # skip death / missed-pickup non-HS runs so they don't steal HS purple sectors
+        cat = spots.get(e.get("task"), {}).get("category")
+        if not cat:
+            continue
+        rec = by_cat.setdefault(cat, {"overall": {}, "players": {}})
+        fid = int(e["forum_id"])
+        pbest = rec["players"].setdefault(str(fid), {})
+        for g in segs:
+            if g.get("offline") or g.get("t") is None:
+                continue
+            k = f"{g['s0']}-{g['s1']}"
+            t = float(g["t"])
+            ov = rec["overall"].get(k)
+            if ov is None or t < ov["t"]:
+                rec["overall"][k] = {"t": round(t, 3), "id": rid, "forum_id": fid}
+            pb = pbest.get(k)
+            if pb is None or t < pb["t"]:
+                pbest[k] = {"t": round(t, 3), "id": rid}
+
+    f1_by_round: dict[str, list] = {}
+    for e in rounds:
+        rid = e.get("id")
+        segs = round_segs.get(rid)
+        if not segs:
+            continue
+        cat = spots.get(e.get("task"), {}).get("category")
+        rec = by_cat.get(cat) if cat else None
+        elig = (e.get("status") == "verified" and e.get("speed") == 1.0 and rec is not None
+                and not (e.get("finished") and e.get("goal") == "HS" and (e.get("hs") or 0) < 4500))
+        pbest = rec["players"].get(str(int(e["forum_id"])), {}) if elig else {}
+        strip = []
+        for g in segs:
+            k = f"{g['s0']}-{g['s1']}"
+            lbl = f"{g['s0']}→{g['s1']}"
+            t = g.get("t")
+            if g.get("offline") or t is None or not elig:
+                code = "O"
+            else:
+                ov = rec["overall"].get(k)
+                pb = pbest.get(k)
+                if ov is not None and float(t) <= ov["t"] + 0.0005:
+                    code = "P"
+                elif pb is not None and float(t) <= pb["t"] + 0.0005:
+                    code = "G"
+                else:
+                    code = "Y"
+            strip.append([lbl, code, round(float(t), 2) if t is not None else None])
+        f1_by_round[rid] = strip
+    return by_cat, f1_by_round
+
+
 def build_index(scored: dict, tasks_t: dict) -> dict:
     players = {}
     for a in db_rows("SELECT forum_id, username, nickname, leaderboard FROM accounts"):
@@ -248,6 +335,7 @@ def build_index(scored: dict, tasks_t: dict) -> dict:
     # boards per category (goal + level: HS01, SR01, ...), as players choose; each round names its hand-over spot
     spots = {t["id"]: {"name": t["name"], "category": f"{t.get('goal')}{int(t.get('level', 1)):02d}",
                        "where": t.get("where", "")} for t in tasks_t["tasks"]}
+    seg_best_by_cat, f1_by_round = _f1_segments(rounds, spots)
     cats = {}
     for t in tasks_t["tasks"]:
         c = spots[t["id"]]["category"]
@@ -265,19 +353,23 @@ def build_index(scored: dict, tasks_t: dict) -> dict:
             if e["forum_id"] not in best or key < best[e["forum_id"]][0]:
                 best[e["forum_id"]] = (key, e)
         c["where"] = ""
-        c["board"] = [summary(e) for _, e in sorted(best.values(), key=lambda x: x[0])]
+        c["board"] = [summary(e, f1_by_round) for _, e in sorted(best.values(), key=lambda x: x[0])]
         c["refs"] = refs.get(g, [])
+        c["seg_best"] = seg_best_by_cat.get(c["id"], {"overall": {}, "players": {}})
         tasks.append(c)
-    history = [summary(e) for e in sorted(rounds, key=lambda e: e["time"], reverse=True)]
+    history = [summary(e, f1_by_round) for e in sorted(rounds, key=lambda e: e["time"], reverse=True)]
     return {"version": 2, "updated": time.strftime("%Y-%m-%d %H:%M"), "tz": TZ, "tasks": tasks,
             "spots": {k: {"name": v["name"], "category": v["category"]} for k, v in spots.items()},
             "players": list(players.values()), "history": history}
 
 
-def summary(e: dict) -> dict:
+def summary(e: dict, f1_by_round: dict | None = None) -> dict:
     keys = ("id", "time", "forum_id", "task", "goal", "end", "finished", "ranked", "status", "speed", "hs", "sr",
             "handover_sr", "player_s", "points", "lives", "followers")
-    return {k: e.get(k) for k in keys}
+    out = {k: e.get(k) for k in keys}
+    if f1_by_round is not None and e.get("id") in f1_by_round:
+        out["f1"] = f1_by_round[e["id"]]
+    return out
 
 
 PUBLIC_ROUND = ("id", "time", "forum_id", "task", "goal", "end", "finished", "ranked", "status", "speed", "hs", "points",
