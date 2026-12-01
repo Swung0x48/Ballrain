@@ -121,8 +121,7 @@ def category(task: dict) -> str:
     return f"{goal(task)}{int(task.get('level', 1)):02d}"
 
 
-CATEGORY_TEXT = {"HS": "第 {level} 关 · 冲高分：AI 开到关卡里随机一个位置，你接手玩到飞船",
-                 "SR": "第 {level} 关 · 竞速：AI 开到关卡里随机一个位置，你接手玩到飞船"}
+CATEGORY_TEXT = {}  # no description in the list: the category name says it (the guide explains the play)
 
 
 class LoginApp(PoolApp):

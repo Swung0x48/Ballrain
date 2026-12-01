@@ -264,8 +264,7 @@ def build_index(scored: dict, tasks_t: dict) -> dict:
             key = (-(e["hs"] or 0), e["sr"] or 1e9) if g == "HS" else (e["sr"] or 1e9, -(e["hs"] or 0))
             if e["forum_id"] not in best or key < best[e["forum_id"]][0]:
                 best[e["forum_id"]] = (key, e)
-        c["where"] = (f"第 {c['level']} 关 · " + ("冲高分" if g == "HS" else "竞速")
-                      + "：AI 开到关卡里随机一个位置，你接手玩到飞船")
+        c["where"] = ""
         c["board"] = [summary(e) for _, e in sorted(best.values(), key=lambda x: x[0])]
         c["refs"] = refs.get(g, [])
         tasks.append(c)

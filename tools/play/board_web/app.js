@@ -53,7 +53,7 @@ function viewBoards() {
     const hs = t.goal === "HS";
     const tb = el("table");
     tb.append(el("tr", {}, el("th", { text: "#" }), el("th", { text: "玩家" }), el("th", { cls: "num", text: hs ? "HS" : "SR" }),
-      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { text: "交接点" }), el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
+      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { text: "放下的地方" }), el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
     t.board.forEach((e, i) => {
       tb.append(el("tr", {}, el("td", {}, el("span", { cls: "rank", text: String(i + 1) })), el("td", {}, playerCell(e.forum_id)),
         el("td", { cls: "num", text: hs ? String(e.hs) : fmt(e.sr) }), el("td", { cls: "num", text: hs ? fmt(e.sr) : String(e.hs ?? "—") }),
@@ -120,7 +120,7 @@ async function viewRound(id) {
   card("核对", R.status === "verified" ? "✓ 逐帧一致" : "未通过");
   v.append(el("div", { cls: "panel mt" }, cards,
     el("p", { cls: "meta" }, el("a", { href: `/leaderboard/tas/${encodeURIComponent(R.id)}.tas`, download: "", text: "下载这局的 .tas" }),
-      "（从关卡开始的整局按键，含 AI 开的那段，可用 TASSupport 回放）")));
+      "（从关卡开始的整局按键，含接手前的那段，可用 TASSupport 回放）")));
   if (!R.traj || !R.traj.x.length) return;
   const T = R.traj;
   const grid = el("div", { cls: "grid2" });
@@ -131,8 +131,8 @@ async function viewRound(id) {
   const fit = el("button", { type: "button", text: "交接后" });
   const slider = el("input", { type: "range", min: "0", max: String(T.x.length - 1), value: String(T.handover_index), step: "1" });
   const clock = el("span", { cls: "clock" });
-  left.append(el("div", { cls: "legend" }, el("span", {}, el("span", { cls: "sw ai" }), "AI 开的那段"),
-    el("span", {}, el("span", { cls: "sw you" }), "玩家那段"), el("span", { text: "★ 交接点 · x 向右、z 向上（和游戏一致）" })),
+  left.append(el("div", { cls: "legend" }, el("span", {}, el("span", { cls: "sw ai" }), "接手前"),
+    el("span", {}, el("span", { cls: "sw you" }), "接手后"), el("span", { text: "★ 放下的地方 · x 向右、z 向上（和游戏一致）" })),
   cv, el("div", { cls: "ctl" }, play, rate, fit, slider, clock));
   const right = el("div", { cls: "panel" });
   const sp = el("canvas", { width: "600", height: "180" });
@@ -191,7 +191,7 @@ async function viewRound(id) {
     const [bx, bz] = P(pts[idx][0], pts[idx][1]);
     ctx.fillStyle = "#fff"; ctx.strokeStyle = "#000"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(bx, bz, 6, 0, 7); ctx.fill(); ctx.stroke();
     const t = T.f[idx] * DELTA_S, th = T.f[T.handover_index] * DELTA_S;
-    clock.textContent = idx < T.handover_index ? `AI · ${t.toFixed(2)} s` : `接手后 ${(t - th).toFixed(2)} s`;
+    clock.textContent = idx < T.handover_index ? `接手前 · ${t.toFixed(2)} s` : `接手后 ${(t - th).toFixed(2)} s`;
     drawSpeed(); drawKeys();
   }
   // ---- speed and keys
