@@ -40,8 +40,7 @@ async function load() {
   document.getElementById("updated").textContent = `数据更新于 ${IDX.updated}（${IDX.tz}）`;
 }
 
-function taskName(id) { const p = (IDX.spots || {})[id]; return p ? `${p.category} · ${p.name}` : id; }
-function spotName(id) { const p = (IDX.spots || {})[id]; return p ? p.name : id; }
+function taskName(id) { const p = (IDX.spots || {})[id]; return p ? p.category : id; } // players see the category only
 
 // ------------------------------------------------------------------ views
 function viewBoards() {
