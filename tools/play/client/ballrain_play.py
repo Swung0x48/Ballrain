@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -455,7 +455,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
     last_sr = arr["sr_ms"][-1]
     sr_ms = (float(sr_fin) if (end == "LevelFinish" and sr_fin is not None) else float(last_sr)) - sr0
     fin = arr["ball_pos"][arr["ball_found"]][-1] if arr["ball_found"].any() else None
-    summary = {"client_version": VERSION, "completion_id": comp["completion_id"], "task": comp["task"],
+    summary = {"client_version": VERSION, "completion_id": comp["completion_id"], "task": comp["task"], "goal": comp.get("goal"),
                "prefix_sha256": comp["prefix_sha256"], "prefix_frames": int(comp["prefix_frames"]),
                "handover_frame": k, "expect_pos": comp["expect_pos"],
                "handover_pos": [round(float(x), 6) for x in arr["ball_pos"][0]], "replay_tries": tries,

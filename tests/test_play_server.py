@@ -43,8 +43,8 @@ def play(tmp_path):
         idx.append({"file": f"{sha}.bin", "sha256": sha, "frames": 100, "expect_pos": [1, 2, i]})
     (lives / "index.json").write_text(json.dumps(idx))
     (data / "tasks.json").write_text(json.dumps({"version": 2, "game_files": {"base.cmo": "0" * 64}, "tasks": [
-        {"id": "a", "name": "测试任务", "where": "x", "lives": "lives/a"},
-        {"id": "empty", "name": "空", "where": "y", "lives": "lives/none"}]}, ensure_ascii=False), encoding="utf-8")
+        {"id": "a", "name": "测试任务", "goal": "HS", "where": "x", "lives": "lives/a"},
+        {"id": "empty", "name": "空", "goal": "SR", "where": "y", "lives": "lives/none"}]}, ensure_ascii=False), encoding="utf-8")
     app = PlayApp(load_play_config(tmp_path / "play.toml"))
     app.login.rl.rules = {k: (1000.0, 1000) for k in ("login", "poll_addr", "poll", "public", "badauth", "api", "chunk")}
     yield app, forum
@@ -104,6 +104,7 @@ def test_flow(play):
     assert r.status == 200, r.body.decode()
     m = json.loads(r.body)
     assert [s["id"] for s in m["tasks"]] == ["a"] and m["tasks"][0]["ready"] == 3 and m["game_files"]
+    assert m["tasks"][0]["name"] == "【HS】测试任务" and m["tasks"][0]["goal"] == "HS" and m["tasks"][0]["title"] == "测试任务"
     assert json.loads(call(app, "GET", "/v1/game/stretches", token=tok).body)["stretches"] == m["tasks"]  # 0.1.0 name
     seen = []
     for i in range(6):  # least served first: each life once, then each twice
@@ -113,7 +114,7 @@ def test_flow(play):
         c = json.loads(r.body)
         raw = zlib.decompress(base64.b64decode(c["prefix_zb64"]))
         assert hashlib.sha256(raw).hexdigest() == c["prefix_sha256"] and c["prefix_frames"] == 100
-        assert c["task"] == c["stretch"] == "a" and c["speed"] == 1.0
+        assert c["task"] == c["stretch"] == "a" and c["goal"] == "HS" and c["speed"] == 1.0
         seen.append(c["expect_pos"][2])
     assert sorted(seen[:3]) == [0, 1, 2] and sorted(seen[3:]) == [0, 1, 2]
     assert sorted(r["served"] for r in app.store.q("SELECT served FROM life_served")) == [2, 2, 2]
@@ -125,7 +126,7 @@ def test_flow(play):
     assert r.status == 200, r.body
     assert len(list((app.cfg.data_dir / "records").rglob("*.zip"))) == 1
     line = json.loads((app.cfg.data_dir / "records.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert line["task"] == "a" and line["files"] == ["round.npz", "round.json", "round.tas"]
+    assert line["task"] == "a" and line["goal"] == "HS" and line["files"] == ["round.npz", "round.json", "round.tas"]
     for bad in (b"not a zip", zipped({"../evil.npz": b"x"}), zipped({"a.exe": b"x"})):
         assert call(app, "POST", "/v1/game/records", bad, token=tok, headers=h).status == 400
     assert call(app, "POST", "/v1/game/records", good, token=tok, headers={"X-Completion-Id": "unknown-id-123"}).status == 400

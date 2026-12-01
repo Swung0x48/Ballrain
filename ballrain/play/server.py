@@ -19,7 +19,7 @@ Public paths (behind the tunnel, under PATH = /v1/game, and the login under OAUT
   runtime/play/records/<forum id>/ and listed in records.jsonl. Never extracted here.
 
 Data the backend decides (runtime/play/, never in git: the prefixes contain TAS frames):
-  tasks.json  {"version": 2, "game_files": {name: sha256}, "tasks": [{"id", "name", "where", "level", "speed",
+  tasks.json  {"version": 2, "game_files": {name: sha256}, "tasks": [{"id", "name", "goal": "HS" | "SR", "where", "level", "speed",
                "countdown", "lives": "<dir relative to runtime/play>", "enabled": true,
                "generate": {...} (policy tasks: what ballrain.play.keeper generates)}]}
   <lives dir>/index.json  [{"file": "<sha256>.bin", "sha256", "frames", "expect_pos": [x, y, z], ...metadata}]
@@ -87,6 +87,18 @@ def _json(kind: str, **fields) -> Response:
     """A play message (not one of the pool protocol's): {"protocol": 1, "type": kind, ...}."""
     body = json.dumps({"protocol": P.PROTOCOL_VERSION, "type": kind, **fields}, ensure_ascii=False).encode("utf-8")
     return Response(200, body, headers=[("Cache-Control", "no-store")])
+
+
+GOALS = ("HS", "SR")
+
+
+def goal(task: dict) -> str:
+    """The task's goal: "HS" (high score: point and life balls, followers to the finish) or "SR" (fastest to the
+    airship). Every task states it (tasks.json "goal"); a task without one is refused rather than guessed."""
+    g = str(task.get("goal", "")).upper()
+    if g not in GOALS:
+        raise RuntimeError(f"task {task.get('id')!r} has no goal (HS or SR) in tasks.json")
+    return g
 
 
 class LoginApp(PoolApp):
@@ -235,9 +247,17 @@ class PlayApp:
         for s in t["tasks"]:
             n = len(self._life_list(s)) if s.get("enabled", True) else 0
             if n:
-                items.append({**{k: s.get(k) for k in ("id", "name", "where", "level", "speed", "countdown")}, "ready": n})
+                g = goal(s)
+                # the goal leads the shown name (0.1.x clients print name and where only)
+                items.append({**{k: s.get(k) for k in ("id", "where", "level", "speed", "countdown")},
+                              "name": f"【{g}】{s['name']}", "title": s["name"], "goal": g, "ready": n})
         # "stretches": the same list for 0.1.0 clients
         return _json("tasks", tasks=items, stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN)
+
+    def _goal_of(self, task_id: str) -> str | None:
+        t = self.tasks.get() or {}
+        s = next((x for x in t.get("tasks", []) if x["id"] == task_id), None)
+        return goal(s) if s else None
 
     def _life_list(self, s: dict) -> list:
         d = (self.cfg.data_dir / s["lives"]).resolve()
@@ -278,7 +298,7 @@ class PlayApp:
         cv = str(o.get("client_version", ""))[:32]
         self.store.q("INSERT INTO completions (completion_id, forum_id, stretch, prefix_sha, created, client_version) "
                      "VALUES (?, ?, ?, ?, ?, ?)", (cid, int(acct["forum_id"]), s["id"], sha, self.store.now(), cv))
-        return _json("completion", completion_id=cid, task=s["id"], stretch=s["id"], level=int(s.get("level", 1)),
+        return _json("completion", completion_id=cid, task=s["id"], stretch=s["id"], goal=goal(s), level=int(s.get("level", 1)),
                      prefix_frames=int(life["frames"]), prefix_sha256=sha,
                      prefix_zb64=base64.b64encode(zlib.compress(raw, 9)).decode("ascii"),
                      expect_pos=[float(x) for x in life["expect_pos"]], tol=float(s.get("tol", 1e-6)),
@@ -319,7 +339,8 @@ class PlayApp:
                                                       len(body), sha, self.store.now()))
         self.store.q("UPDATE completions SET records = records + 1 WHERE completion_id = ?", (cid,))
         line = {"time": stamp, "record_id": rid, "completion_id": cid, "forum_id": int(acct["forum_id"]),
-                "username": acct["username"], "task": row["stretch"], "prefix_sha256": row["prefix_sha"],
+                "username": acct["username"], "task": row["stretch"], "goal": self._goal_of(row["stretch"]),
+                "prefix_sha256": row["prefix_sha"],
                 "file": str(f.relative_to(self.cfg.data_dir)).replace("\\", "/"), "size": len(body), "sha256": sha,
                 "files": [i.filename for i in infos]}
         with (self.cfg.data_dir / "records.jsonl").open("a", encoding="utf-8") as fh:

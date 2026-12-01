@@ -32,7 +32,7 @@
 ## 服务端数据（`runtime/play/`，不进 git：前缀都以 HS01_4740 TAS 的帧开头）
 
 - `config.toml`：`[play] public_base_url / port / forum_config（论坛应用的 id 和密钥从这个文件的 [forum] 读）/ redirect_uri`。
-- `tasks.json`：任务表，改了立即生效（按修改时间重读）；`lives/<任务>/index.json` + `<sha256>.bin`：每条命。
+- `tasks.json`：任务表，改了立即生效（按修改时间重读）。每个任务必须写 `goal`：`HS`（高分）或 `SR`（竞速），列表里显示成「【HS】名称」，交接和上传记录里也带着它；没写的任务服务端拒绝而不是猜。`lives/<任务>/index.json` + `<sha256>.bin`：每条命。
 - 模型任务带 `generate`：`ckpt`（文件或通配，取修改时间最新的，例如 `runtime/frozen-ckpts/mt50-ckpt_*.pt`）、`handover_s`、
   `policy_from`、`label`（无头标签 hlw-64..68）、`fresh`（保持多少条当前检查点、还没发出去的命，默认 10）、`max_served`（发出这么多次后退役，
   默认 3）、`max_lives`（索引上限，默认 60）。`keeper.py` 每分钟一轮、一次只跑一个引擎、各任务轮流每轮最多生成 3 条；
