@@ -252,8 +252,8 @@ async function viewRound(id, pending) {
     const elig = R.status === "verified" && R.speed === 1;
     const bar = el("div", { cls: "f1-bar" });
     const tb = el("table");
-    tb.append(el("tr", {}, el("th", { text: "路段（路线进度 s）" }), el("th", { cls: "num", text: "这局" }),
-      el("th", { cls: "num", text: "全场紫标" }), el("th", { cls: "num", text: "差紫" }),
+    tb.append(el("tr", {}, el("th", { text: "路段" }), el("th", { cls: "num", text: "这局" }),
+      el("th", { cls: "num", text: "全场最快" }), el("th", { cls: "num", text: "差最快" }),
       el("th", { cls: "num", text: "TAS" }), el("th", { cls: "num", text: "差 TAS" }), el("th", { text: "" })));
     for (const g of R.segments) {
       const k = `${g.s0}-${g.s1}`;
@@ -267,25 +267,23 @@ async function viewRound(id, pending) {
         el("b", { text: `${fmt(g.t, 2)} s` }), el("span", { text: `${g.s0}→${g.s1}` })));
       const dOv = ov && !g.offline && g.t !== null ? g.t - ov.t : null;
       const dTas = g.tas !== null && g.tas !== undefined ? g.t - g.tas : null;
-      const pill = code === "P" ? el("span", { cls: "f1-pill P", text: "刷紫" })
-        : code === "G" ? el("span", { cls: "f1-pill G", text: "刷绿" }) : null;
       const ovCell = ov
         ? el("td", { cls: "num" }, el("span", { cls: "f1-t-P", text: `${fmt(ov.t, 2)} s` }),
              el("span", { cls: "user", text: ` ${playerShortName(ov.forum_id)}` }))
         : el("td", { cls: "num", text: "—" });
       tb.append(el("tr", {},
         el("td", { text: `${g.s0} → ${g.s1}` }),
-        el("td", { cls: `num f1-t-${code}` }, `${fmt(g.t, 2)} s`, pill),
+        el("td", { cls: "num" }, el("span", { cls: `seg-val ${code}`, title: F1_NAMES[code], text: `${fmt(g.t, 2)} s` })),
         ovCell,
         el("td", { cls: `num ${dOv === null ? "" : dOv <= 0.0005 ? "f1-t-P" : "slower"}`,
                    text: dOv === null ? "—" : dOv <= 0.0005 ? "0.00" : `+${fmt(dOv, 2)}` }),
         el("td", { cls: "num", text: g.tas !== null ? `${fmt(g.tas, 2)} s` : "—" }),
         el("td", { cls: `num ${dTas === null ? "" : dTas < 0 ? "faster" : "slower"}`, text: dTas === null ? "—" : `${dTas > 0 ? "+" : ""}${fmt(dTas, 2)}` }),
-        el("td", { text: g.offline ? "离开参考线（走了别的线）" : "" })));
+        el("td", { text: g.offline ? "离开参考线" : "" })));
     }
-    v.append(el("div", { cls: "panel mt" }, el("h3", { text: "分段用时（F1 刷紫 / 刷绿 · 按 TAS 参考线进度切）" }),
-      f1LegendEl(true), bar, tb,
-      el("p", { cls: "meta", text: "刷紫 = 全部核对 1× 局中最快，刷绿 = 该玩家个人最快；离开参考线的路段不参与刷紫刷绿。" })));
+    v.append(el("div", { cls: "panel mt" }, el("h3", { text: "分段用时（按 TAS 参考线的路线进度切）" }),
+      f1LegendEl(true), bar, el("div", { cls: "tscroll" }, tb),
+      el("p", { cls: "meta", text: "刷紫 = 全部核对 1× 局中最快，刷绿 = 该玩家个人最快；离开参考线的路段不参与对比。" })));
   }
   // ---- the map
   const ctx = cv.getContext("2d");

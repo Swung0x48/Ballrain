@@ -36,7 +36,8 @@ a { color: var(--amber); }
 .plank .where { font: 400 13px/1.3 "Microsoft YaHei", sans-serif; color: #f3e4c0; letter-spacing: 0; }
 .stone { background: #cdbf9b url("/assets/stone2.jpg") 0 0 / 256px auto; color: var(--parch-ink); padding: 10px 12px 12px;
          border: 1px solid #6b4a17; border-top: 0; overflow-x: auto; }
-.panel { background: var(--panel); border: 1px solid #2a3150; border-radius: 6px; padding: 12px 14px; }
+.panel { background: var(--panel); border: 1px solid #2a3150; border-radius: 6px; padding: 12px 14px; min-width: 0; max-width: 100%; }
+.tscroll { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 5px 8px; white-space: nowrap; }
 th { font-size: 12.5px; color: var(--parch-muted); border-bottom: 1px solid rgba(58, 40, 18, .35); }
@@ -112,7 +113,7 @@ h3 { margin: 18px 0 6px; color: var(--amber); font: 900 16px/1.3 "Ballrain Serif
 .doc .dl .mbtn { color: #d8d4cc; }
 .doc table.files td, .doc table.files th { width: auto; padding: 3px 8px; }
 
-/* F1-style sector & lap timing: purple = overall best (刷紫), green = personal best (刷绿), yellow = normal */
+/* Sector & lap timing colors: purple = overall best (刷紫), green = personal best (刷绿), yellow = normal */
 .f1-val { display: inline-block; border-radius: 4px; padding: 1px 6px; font-weight: 700; line-height: 1.3; }
 .f1-val.P { background: #7e22ce; color: #fff; box-shadow: 0 1px 4px rgba(126, 34, 206, .4); }
 .f1-val.G { background: #15803d; color: #fff; box-shadow: 0 1px 3px rgba(21, 128, 61, .3); }
@@ -135,17 +136,26 @@ h3 { margin: 18px 0 6px; color: var(--amber); font: 900 16px/1.3 "Ballrain Serif
 .f1-pill { display: inline-block; font-size: 11px; font-weight: 700; padding: 0 5px; border-radius: 3px; margin-left: 5px; vertical-align: 1px; line-height: 1.45; }
 .f1-pill.P { background: #9333ea; color: #fff; }
 .f1-pill.G { background: #16a34a; color: #fff; }
-.f1-pill.Y { background: rgba(234, 179, 8, .22); color: #fde047; }
-.f1-bar { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 12px; }
-.f1-seg { display: inline-flex; flex-direction: column; align-items: center; padding: 4px 8px; border-radius: 5px;
-          font-size: 12px; font-variant-numeric: tabular-nums; line-height: 1.25; min-width: 66px; }
+.f1-bar { display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 6px; margin: 8px 0 12px; }
+.f1-seg { display: flex; flex-direction: column; align-items: center; padding: 5px 6px; border-radius: 5px;
+          font-size: 12px; font-variant-numeric: tabular-nums; line-height: 1.25; }
 .f1-seg b { font-size: 13px; }
 .f1-seg span { font-size: 10.5px; opacity: .88; }
 .f1-seg.P { background: linear-gradient(180deg, #a855f7, #7e22ce); color: #fff; box-shadow: 0 0 8px rgba(168, 85, 247, .45); }
 .f1-seg.G { background: linear-gradient(180deg, #22c55e, #15803d); color: #fff; }
 .f1-seg.Y { background: rgba(234, 179, 8, .18); color: #fde047; border: 1px solid rgba(234, 179, 8, .4); }
 .f1-seg.O { background: rgba(148, 163, 184, .14); color: #94a3b8; border: 1px solid rgba(148, 163, 184, .28); }
+.seg-val { display: inline-block; padding: 1px 6px; border-radius: 4px; font-variant-numeric: tabular-nums; }
+.seg-val.P { background: #7e22ce; color: #fff; font-weight: 700; box-shadow: 0 0 6px rgba(168, 85, 247, .45); }
+.seg-val.G { background: #15803d; color: #fff; font-weight: 700; }
+.seg-val.Y { color: #fde047; }
+.seg-val.O { color: var(--muted); }
 .f1-t-P { color: #d896ff !important; font-weight: 700; }
 .f1-t-G { color: #4ade80 !important; font-weight: 700; }
 .f1-t-Y { color: #fde047; }
 .f1-t-O { color: var(--muted); }
+@media (max-width: 640px) {
+  .panel { padding: 10px 10px; }
+  .panel table th, .panel table td { padding: 5px 6px; font-size: 13px; }
+  .f1-bar { grid-template-columns: repeat(auto-fill, minmax(68px, 1fr)); gap: 5px; }
+}
