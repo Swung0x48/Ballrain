@@ -12,7 +12,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-sys.path.insert(0, r"D:\repos\Ballrain")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import numpy as np  # noqa: E402
 from ballrain import instances  # noqa: E402
 from ballrain.client import GameLauncher  # noqa: E402
