@@ -208,6 +208,13 @@ class FfmpegSink:
         return info
 
 
+def maxrate_for(duration_s: float, *, limit_mb: float = 60.0, ceiling_k: int = 3600) -> str:
+    """An x264 -maxrate that keeps a clip of this length under limit_mb MiB (the dashboard serves media up to 64 MiB),
+    at most ceiling_k kbit/s (enough for 1080p at crf 24)."""
+    k = int(limit_mb * 8 * 1048.576 / max(float(duration_s), 1.0))
+    return f"{max(min(k, ceiling_k), 300)}k"
+
+
 def encode_final(src: Path, dst: Path, *, fps: float = 60.0, crf: int = 26, maxrate: str = "1400k",
                  threads: int = 2, vf: str | None = None, timeout: float = 3 * 3600) -> None:
     """The published file: H.264 high, yuv420p, faststart, no audio, capped bitrate; idle priority."""

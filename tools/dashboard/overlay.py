@@ -917,7 +917,7 @@ class Panel:
 
 
 def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, dst: Path, *, fps: float,
-                   crf: int = 23, maxrate: str = "6000k", log=print, upto: int | None = None) -> Path:
+                   crf: int = 24, maxrate: str | None = None, log=print, upto: int | None = None) -> Path:
     """Decode the captured video, put the panel next to every frame and encode the published file (its first `upto`
     video frames only, when given: a capture whose tail ran longer than wanted)."""
     from PIL import Image
@@ -932,6 +932,8 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
     for first, rep, gf, _ms in rows:
         game_frame[first:min(first + rep, nvid)] = gf
     pn = Panel(panel, frames, meta_pub)
+    if maxrate is None:  # the dashboard serves media up to 64 MB (server.MEDIA_MAX)
+        maxrate = capture.maxrate_for(nvid / fps)
     ff = capture.ffmpeg_exe()
     scale = [] if tuple(cap["size"]) == (GAME_W, H) else ["-vf", f"scale={GAME_W}:{H}:flags=lanczos"]
     dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4")] + scale +
@@ -939,7 +941,7 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
                            creationflags=capture.low_priority_flags(idle=True))
     enc = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                             "-s", f"{W}x{H}", "-r", f"{fps:g}", "-i", "-", "-an", "-c:v", "libx264", "-preset", "slow",
-                            "-crf", str(crf), "-maxrate", maxrate, "-bufsize", "12000k", "-profile:v", "high",
+                            "-crf", str(crf), "-maxrate", maxrate, "-bufsize", f"{int(maxrate[:-1]) * 2}k", "-profile:v", "high",
                             "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-threads", "4", str(dst)],
                            stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=capture.low_priority_flags(idle=True))
     fsize = GAME_W * H * 3
