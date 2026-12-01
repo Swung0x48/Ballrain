@@ -34,7 +34,7 @@
 
 - `config.toml`：`[play] public_base_url / port / forum_config（论坛应用的 id 和密钥从这个文件的 [forum] 读）/ redirect_uri`。
 - `tasks.json`：任务表，改了立即生效（按修改时间重读）。每个任务必须写 `goal`：`HS`（高分）或 `SR`（竞速），列表里显示成「【HS】名称」，交接和上传记录里也带着它；没写的任务服务端拒绝而不是猜。`lives/<任务>/index.json` + `<sha256>.bin`：每条命。
-- 模型任务带 `generate`：`ckpt`（文件或通配，取修改时间最新的，例如 `runtime/frozen-ckpts/mt50-ckpt_*.pt`）、`handover_s`、
+- 模型任务带 `generate`：`ckpt`（文件、通配（取修改时间最新的），或 `@runtime/play/main_ckpt.txt`：指针文件，第一行是当前主线的冻结检查点，主线每次重启时由主线会话改写；现在所有任务都用它）、`handover_s`、
   `policy_from`、`label`（无头标签 hlw-64..68）、`fresh`（保持多少条当前检查点、还没发出去的命，默认 10）、`max_served`（发出这么多次后退役，
   默认 3）、`max_lives`（索引上限，默认 60）。`keeper.py` 每分钟一轮、一次只跑一个引擎、各任务轮流每轮最多生成 3 条；
   退役的条目立即离开 index.json，文件 10 分钟后才移到 `retired/`（正在读旧索引的请求还能读到文件）；任务至少留一条。
@@ -60,3 +60,8 @@ BML+ MIT、BallancePlayer MIT）、`试玩.cmd`、`说明.txt`。不含 Ballance
 - 只测过本机：跨机器的逐位回放（玩家电脑上的正式版回放和无头的交接点一致）没验证过；不一致时照样交接，记 `replay_matched = false`。
 - 依赖 x86 的 VC++ 2015-2022 运行库（BML+ 和 BallrainIO 都要），包里不带。
 - 没有代码签名；杀毒软件可能拦 BallrainIO / Player.exe。
+
+## 分析
+
+- `tools/play/replay_records.py`：在正式版副本里重放记录，逐帧核对位置，读官方 HS（分数、命、终点小球）。
+- `tools/play/segment_table.py`：匹配的记录在 hs4741 参考线上的分段时间（SR 计时，只算玩家那段），附 TAS 自己的分段时间；输出 `runtime/play/analysis/segments.{csv,md}`，只带论坛 ID。走捷径的线投影到参考线上会让个别分段显得很快，比较时要看线。
