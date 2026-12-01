@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.12"
+VERSION = "0.1.13"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -434,7 +434,6 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frame
     tas.save_raw(fast, frames[:k - lead])
     os.environ["BALLRAIN_BANNER_FRAME"] = str(k)   # BallrainIO 0.3.4 draws the countdown from frame k - lead on
     os.environ["BALLRAIN_BANNER_LEAD"] = str(lead)
-    os.environ["BALLRAIN_BANNER_HOLD"] = "1"   # 0.3.5: "press Enter" on the held frame, the wait keeps the window responsive
     sc = SessionConfig(level=int(comp.get("level", 1)), out_dir=run_dir / "game", copy="game", timeout_ms=30 * 60 * 1000,
                        max_frames=400000, skip_render=False, prefix=fast, trace=False, launch="direct")
     s = AgentSession(sc, GameLauncher("game", runtime=PLAY, recipe=instances.launch_direct))
@@ -489,40 +488,14 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
         say(f"  提示：这次交接的状态和服务端记录的差了一点（偏差 {dev:.3g}），照样玩，记录会标出来。")
     rows = [snapshot(s, -1, 0.0, 0.0)]
     sr0 = rows[0][6]
+    f5, f10 = Edge("f5"), Edge("f10")
+    say("  开始！（F5 = 换一个交接点重来，F10 = 回任务列表）")
+    one = tas.make_frames([DELTA], [0])
     end, n, late = None, 0, 0
     restart = quit_ = False
-    pre_keys, hold_enter = 0, False
-    if not args.no_keyboard:
-        # the game stays on the hand-over frame until Enter: keys pressed meanwhile (a camera turn, Space) are latched
-        # and go into the first frame with what is held then (pre-input); Enter itself never reaches the game
-        say("  已到交接点，游戏停在这一帧：可以先按住方向键、按 Shift+←/→ 转视角，准备好后按 回车 开始"
-            "（F5 = 换一个交接点，F10 = 回任务列表）。")
-        ent, f5h, f10h = Edge("enter"), Edge("f5"), Edge("f10")
-        latched = 0
-        while True:
-            if ent():
-                break
-            if f5h():
-                restart, end = True, "restart"
-                break
-            if f10h():
-                quit_, end = True, "quit"
-                break
-            k_now = read_game_keys(tas)
-            if k_now & tas.KEY_SHIFT and k_now & (tas.KEY_LEFT | tas.KEY_RIGHT):
-                latched = k_now & (tas.KEY_SHIFT | tas.KEY_LEFT | tas.KEY_RIGHT)  # the last camera turn pressed
-            if k_now & tas.KEY_SPACE:
-                latched |= tas.KEY_SPACE
-            time.sleep(0.004)
-        pre_keys = latched
-        hold_enter = True
-    f5, f10 = Edge("f5"), Edge("f10")
-    if end is None:
-        say("  开始！（F5 = 换一个交接点重来，F10 = 回任务列表）")
-    one = tas.make_frames([DELTA], [0])
     t0 = t_start = time.perf_counter()
     try:
-        while end is None:
+        while True:
             if period:
                 due = t0 + n * period
                 now = time.perf_counter()
@@ -541,14 +514,6 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
                 restart, end = True, "restart"
                 break
             keys = read_game_keys(tas)
-            if hold_enter:  # the Enter that started the round is not a game key until it is released
-                if keys & tas.KEY_ENTER:
-                    keys &= ~tas.KEY_ENTER
-                else:
-                    hold_enter = False
-            if pre_keys:
-                keys |= pre_keys
-                pre_keys = 0
             one["keys"][0] = keys
             ev0 = len(s.tracker.events)
             ta = time.perf_counter()
