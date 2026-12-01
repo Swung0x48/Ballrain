@@ -22,9 +22,12 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import http.client
 import json
 import os
 import shutil
+import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -42,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.18"
+VERSION = "0.1.19"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -101,9 +104,89 @@ class ServerError(Exception):
         self.status = status
 
 
+def _create_connection_ipv4_first(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None,
+                                  rotate: int = 0) -> socket.socket:
+    """Connect preferring IPv4 over IPv6 (avoids broken IPv6 routes causing TLS handshake timeouts)."""
+    host, port = address
+    infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    v4 = [x for x in infos if x[0] == socket.AF_INET]
+    v6 = [x for x in infos if x[0] != socket.AF_INET]
+    if v4 and rotate:
+        k = rotate % len(v4)
+        v4 = v4[k:] + v4[:k]
+    ordered = v4 + v6
+    err = None
+    for af, socktype, proto, _, sa in ordered:
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as e:
+            err = e
+            if sock is not None:
+                sock.close()
+    raise err or OSError(f"cannot connect to {host}:{port}")
+
+
+class _IPv4HTTPConnection(http.client.HTTPConnection):
+    _rotate = 0
+
+    def connect(self):
+        self.sock = _create_connection_ipv4_first((self.host, self.port), self.timeout, self.source_address,
+                                                  rotate=self._rotate)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    _rotate = 0
+
+    def connect(self):
+        sock = _create_connection_ipv4_first((self.host, self.port), self.timeout, self.source_address,
+                                             rotate=self._rotate)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+def _make_opener(proxy: str | None = None, *, direct: bool = False, rotate: int = 0) -> urllib.request.OpenerDirector:
+    class _HConn(_IPv4HTTPConnection):
+        _rotate = rotate
+
+    class _HSConn(_IPv4HTTPSConnection):
+        _rotate = rotate
+
+    class _HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_HConn, req)
+
+    class _HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(_HSConn, req, context=self._context)
+
+    handlers = [_HTTPHandler(), _HTTPSHandler(context=ssl.create_default_context())]
+    if direct:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    elif proxy:
+        handlers.insert(0, urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
+
+
 class Api:
-    def __init__(self, base: str, token: str | None):
-        self.base, self.token = base.rstrip("/"), token
+    def __init__(self, base: str, token: str | None, proxy: str | None = None):
+        self.base, self.token, self.proxy = base.rstrip("/"), token, proxy
+        self._prefer_direct = False
 
     def _req(self, method: str, path: str, body: bytes | None = None, ctype="application/json", headers=None,
              auth=True, timeout=60.0) -> dict:
@@ -114,22 +197,45 @@ class Api:
             h["Authorization"] = f"Bearer {self.token}"
         h.update(headers or {})
         url = self.base + (path if path.startswith("/v1/") else API + path)  # /v1/oauth/login is shared with other services
-        req = urllib.request.Request(url, data=body, method=method, headers=h)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = r.read(8 << 20)
-        except urllib.error.HTTPError as e:
-            data = e.read(1 << 16)
+        # Up to 3 attempts on network/TLS-handshake failure: IPv4-first (rotating IPs across retries), plus a direct
+        # fallback if an implicit Windows system proxy is stale/broken.
+        has_sys_proxy = (not self.proxy) and bool(urllib.request.getproxies())
+        attempts = [
+            (self._prefer_direct, 0, min(timeout, 20.0)),
+            (self._prefer_direct, 1, min(timeout, 25.0)),
+            (not self._prefer_direct if has_sys_proxy else self._prefer_direct, 2, timeout),
+        ]
+        last_err = None
+        for idx, (direct, rot, t_out) in enumerate(attempts):
+            req = urllib.request.Request(url, data=body, method=method, headers=h)
+            opener = _make_opener(self.proxy, direct=direct, rotate=rot)
             try:
-                o = json.loads(data)
-                rs = o.get("reason") or {}
-                msg = rs.get("message") or (rs.get("params") or {}).get("detail") or rs.get("code") or e.code
-                raise ServerError(f"{msg}（{rs.get('code', e.code)}）", e.code) from None
-            except ValueError:
-                raise ServerError(f"服务端返回 HTTP {e.code}", e.code) from None
-        except (urllib.error.URLError, OSError, TimeoutError) as e:
-            raise ServerError(f"连不上服务端：{getattr(e, 'reason', e)}") from None
-        return json.loads(data)
+                with opener.open(req, timeout=t_out) as r:
+                    data = r.read(8 << 20)
+                if direct != self._prefer_direct and has_sys_proxy:
+                    self._prefer_direct = direct
+                return json.loads(data)
+            except urllib.error.HTTPError as e:
+                data = e.read(1 << 16)
+                try:
+                    o = json.loads(data)
+                    rs = o.get("reason") or {}
+                    msg = rs.get("message") or (rs.get("params") or {}).get("detail") or rs.get("code") or e.code
+                    raise ServerError(f"{msg}（{rs.get('code', e.code)}）", e.code) from None
+                except ValueError:
+                    raise ServerError(f"服务端返回 HTTP {e.code}", e.code) from None
+            except (urllib.error.URLError, OSError, TimeoutError, ssl.SSLError) as e:
+                last_err = e
+                # Only retry on safe/idempotent methods or pre-request handshake/connect errors
+                reason = str(getattr(e, "reason", e)).lower()
+                is_handshake_or_conn = any(k in reason for k in ("handshake", "timed out", "timeout", "refused",
+                                                                 "reset", "unreachable", "eof", "ssl"))
+                if idx + 1 >= len(attempts) or (method not in ("GET", "HEAD") and not is_handshake_or_conn):
+                    break
+                time.sleep(0.5)
+        detail = getattr(last_err, "reason", last_err)
+        hint = "（如浏览器能打开网页，请检查代理的系统代理模式，或用 --proxy http://127.0.0.1:端口）"
+        raise ServerError(f"连不上服务端：{detail}{hint}") from None
 
     def post_json(self, path, obj, **kw):
         return self._req("POST", path, json.dumps({"protocol": 1, **obj}).encode("utf-8"), **kw)
@@ -713,6 +819,7 @@ def main() -> int:
                 pass
     ap = argparse.ArgumentParser(description="Ballrain 试玩工具")
     ap.add_argument("--server", default=None, help="服务端地址（默认 config.json 里的，或 https://ballrain.swung0x48.com）")
+    ap.add_argument("--proxy", default=None, help="HTTP 代理地址（如 http://127.0.0.1:7890；不填则跟随系统代理并自动回退直连）")
     ap.add_argument("--ballance", type=Path, default=None, help="你的 Ballance 安装目录（只在第一次需要）")
     ap.add_argument("--task", "--stretch", dest="stretch", default=None, help="直接玩这个任务（任务列表里的编号或 id）")
     ap.add_argument("--speed", type=float, default=None, help="调试用：游戏速度倍数（默认 1 = 正常速度，0.25 = 1/4 慢动作）")
@@ -753,7 +860,7 @@ def main() -> int:
         return 0
     hashes = game_hashes(game)
     # 2. token
-    api = Api(server, None)
+    api = Api(server, None, proxy=args.proxy or cfg.get("proxy"))
     tok = sys.stdin.readline().strip() if args.token_stdin else None
     if not tok and (PLAY / "token").is_file():
         tok = (PLAY / "token").read_text(encoding="ascii").strip()
