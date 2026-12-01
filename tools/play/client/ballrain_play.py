@@ -45,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.19"
+VERSION = "0.1.20"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -160,7 +160,40 @@ class _IPv4HTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
 
 
-def _make_opener(proxy: str | None = None, *, direct: bool = False, rotate: int = 0) -> urllib.request.OpenerDirector:
+def _system_proxy_info() -> tuple[dict[str, str], str]:
+    """Return usable HTTP(S) system proxies plus a short Chinese note for PAC / SOCKS cases."""
+    raw = urllib.request.getproxies()
+    usable = {k: v for k, v in raw.items() if k in ("http", "https") and v.lower().startswith(("http://", "https://"))}
+    if usable:
+        p = usable.get("https") or usable.get("http")
+        return usable, f"系统代理 {p}"
+    socks = next((v for v in raw.values() if "socks" in v.lower()), None)
+    if socks:
+        return {}, f"直连（检测到仅 SOCKS 代理 {socks}，工具仅支持 HTTP 代理，请改开 HTTP 系统代理或加 --proxy）"
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as k:
+            pac, _ = winreg.QueryValueEx(k, "AutoConfigURL")
+            if pac:
+                return {}, "直连（检测到 PAC 自动代理脚本，工具不读 PAC；如连不上请改用梯子的系统代理或加 --proxy）"
+    except Exception:  # noqa: BLE001
+        pass
+    return {}, "直连"
+
+
+def _make_ssl_context(*, tls12_only: bool = True) -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    if tls12_only:
+        # OpenSSL 3.5+ (Python 3.14) enables X25519MLKEM768 by default, making ClientHello ~1529 bytes
+        # (>1460 MSS, 2 TCP packets). Many home routers / PPPoE / middleboxes drop fragmented ClientHello,
+        # causing "_ssl.c: The handshake operation timed out". TLS 1.2 keeps ClientHello ~196 bytes (1 packet).
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def _make_opener(proxy: str | None = None, *, direct: bool = False, rotate: int = 0,
+                 tls12_only: bool = True) -> urllib.request.OpenerDirector:
     class _HConn(_IPv4HTTPConnection):
         _rotate = rotate
 
@@ -175,11 +208,14 @@ def _make_opener(proxy: str | None = None, *, direct: bool = False, rotate: int 
         def https_open(self, req):
             return self.do_open(_HSConn, req, context=self._context)
 
-    handlers = [_HTTPHandler(), _HTTPSHandler(context=ssl.create_default_context())]
+    handlers = [_HTTPHandler(), _HTTPSHandler(context=_make_ssl_context(tls12_only=tls12_only))]
     if direct:
         handlers.insert(0, urllib.request.ProxyHandler({}))
     elif proxy:
         handlers.insert(0, urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    else:
+        usable, _ = _system_proxy_info()
+        handlers.insert(0, urllib.request.ProxyHandler(usable))
     return urllib.request.build_opener(*handlers)
 
 
@@ -197,18 +233,21 @@ class Api:
             h["Authorization"] = f"Bearer {self.token}"
         h.update(headers or {})
         url = self.base + (path if path.startswith("/v1/") else API + path)  # /v1/oauth/login is shared with other services
-        # Up to 3 attempts on network/TLS-handshake failure: IPv4-first (rotating IPs across retries), plus a direct
-        # fallback if an implicit Windows system proxy is stale/broken.
-        has_sys_proxy = (not self.proxy) and bool(urllib.request.getproxies())
+        # Up to 3 attempts on network/TLS-handshake failure:
+        #   1) IPv4-first + single-packet TLS 1.2 (196B ClientHello, avoids OpenSSL 3.5 PQ 1529B fragmentation)
+        #   2) IPv4-first (next IP) + default TLS 1.3
+        #   3) Direct fallback (if an implicit system proxy failed) + TLS 1.2
+        usable_sys, _ = _system_proxy_info()
+        has_sys_proxy = (not self.proxy) and bool(usable_sys)
         attempts = [
-            (self._prefer_direct, 0, min(timeout, 20.0)),
-            (self._prefer_direct, 1, min(timeout, 25.0)),
-            (not self._prefer_direct if has_sys_proxy else self._prefer_direct, 2, timeout),
+            (self._prefer_direct, 0, True, min(timeout, 20.0)),
+            (self._prefer_direct, 1, False, min(timeout, 25.0)),
+            (not self._prefer_direct if has_sys_proxy else self._prefer_direct, 2, True, timeout),
         ]
         last_err = None
-        for idx, (direct, rot, t_out) in enumerate(attempts):
+        for idx, (direct, rot, tls12, t_out) in enumerate(attempts):
             req = urllib.request.Request(url, data=body, method=method, headers=h)
-            opener = _make_opener(self.proxy, direct=direct, rotate=rot)
+            opener = _make_opener(self.proxy, direct=direct, rotate=rot, tls12_only=tls12)
             try:
                 with opener.open(req, timeout=t_out) as r:
                     data = r.read(8 << 20)
@@ -226,7 +265,6 @@ class Api:
                     raise ServerError(f"服务端返回 HTTP {e.code}", e.code) from None
             except (urllib.error.URLError, OSError, TimeoutError, ssl.SSLError) as e:
                 last_err = e
-                # Only retry on safe/idempotent methods or pre-request handshake/connect errors
                 reason = str(getattr(e, "reason", e)).lower()
                 is_handshake_or_conn = any(k in reason for k in ("handshake", "timed out", "timeout", "refused",
                                                                  "reset", "unreachable", "eof", "ssl"))
@@ -234,7 +272,7 @@ class Api:
                     break
                 time.sleep(0.5)
         detail = getattr(last_err, "reason", last_err)
-        hint = "（如浏览器能打开网页，请检查代理的系统代理模式，或用 --proxy http://127.0.0.1:端口）"
+        hint = "（如浏览器能打开网页，请确认已开梯子的“HTTP 系统代理”而非 PAC/浏览器插件，或加 --proxy http://127.0.0.1:端口）"
         raise ServerError(f"连不上服务端：{detail}{hint}") from None
 
     def post_json(self, path, obj, **kw):
@@ -860,7 +898,10 @@ def main() -> int:
         return 0
     hashes = game_hashes(game)
     # 2. token
-    api = Api(server, None, proxy=args.proxy or cfg.get("proxy"))
+    proxy_arg = args.proxy or cfg.get("proxy")
+    _, net_desc = _system_proxy_info()
+    say(f"网络：{f'指定代理 {proxy_arg}' if proxy_arg else net_desc}")
+    api = Api(server, None, proxy=proxy_arg)
     tok = sys.stdin.readline().strip() if args.token_stdin else None
     if not tok and (PLAY / "token").is_file():
         tok = (PLAY / "token").read_text(encoding="ascii").strip()
