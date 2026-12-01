@@ -335,7 +335,7 @@ class TriangleSet:
         if HAVE_NUMBA and owner_mask is None and self.grid is not None:
             g = self.grid
             return _ray_down_grid(P, float(g.origin[0]), float(g.origin[1]), g.cell, int(g.shape[0]), int(g.shape[1]),
-                                  g.start.astype(np.int64), g.items.astype(np.int64), self.A, self.B, self.C, 1e-9)
+                                  g._start64(), g._items64(), self.A, self.B, self.C, 1e-9)
         if self.grid is None:
             pi = np.repeat(np.arange(M), len(self.A))
             ti = np.tile(np.arange(len(self.A)), M)

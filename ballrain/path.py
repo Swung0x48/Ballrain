@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -221,10 +222,26 @@ class ReferencePath:
         lo, hi = self.sector_range[s]
         return max(0.0, lo - margin), min(self.length, hi + margin)
 
-    def _segments(self, s_lo: float, s_hi: float) -> np.ndarray:
+    def _segment_bounds(self, s_lo: float, s_hi: float) -> tuple[int, int]:
         i0 = int(np.clip(np.searchsorted(self.cum, s_lo, side="right") - 1, 0, len(self.seg) - 1))
         i1 = int(np.clip(np.searchsorted(self.cum, s_hi, side="left"), i0 + 1, len(self.seg)))
+        return i0, i1
+
+    def _segments(self, s_lo: float, s_hi: float) -> np.ndarray:
+        i0, i1 = self._segment_bounds(s_lo, s_hi)
         return np.arange(i0, i1)
+
+    def _nearest_slice(self, p: np.ndarray, i0: int, i1: int) -> dict:
+        A = self.P[i0:i1]
+        d = self.seg[i0:i1]
+        t = np.clip(((p - A) * d).sum(1) / self.L2[i0:i1], 0.0, 1.0)
+        diff = p - (A + d * t[:, None])
+        dist2 = (diff * diff).sum(1)
+        k = int(np.argmin(dist2))
+        i = i0 + k
+        return {"s": float(self.cum[i] + t[k] * self.seg_len[i]), "seg": i, "t": float(t[k]),
+                "point": A[k] + d[k] * t[k], "tangent": self._tan[i], "dist": float(math.sqrt(dist2[k])),
+                "sector": int(self.seg_sector[i])}
 
     def nearest(self, p, cand: np.ndarray) -> dict:
         p = np.asarray(p, np.float64)
@@ -242,16 +259,23 @@ class ReferencePath:
                 ahead: float = 30.0, margin: float = 20.0, reacquire: float = 5.0) -> dict:
         """Projection of p with continuity (see the module docstring). Returns dict(s, seg, t, point,
         tangent (horizontal unit), dist, sector, jump, mode)."""
+        p = np.asarray(p, np.float64)
         lo, hi = self.arc_window(sector, margin)
-        glob = self.nearest(p, self._segments(lo, hi))
         if s_prev is None:
+            glob = self._nearest_slice(p, *self._segment_bounds(lo, hi))
             glob.update(jump=True, mode="init")
             return glob
         wlo, whi = max(lo, s_prev - back), min(hi, s_prev + ahead)
         if whi <= wlo:
+            glob = self._nearest_slice(p, *self._segment_bounds(lo, hi))
             glob.update(jump=True, mode="window_empty")
             return glob
-        win = self.nearest(p, self._segments(wlo, whi))
+        win = self._nearest_slice(p, *self._segment_bounds(wlo, whi))
+        # Since glob["dist"] >= 0, win["dist"] <= reacquire guarantees win["dist"] <= glob["dist"] + reacquire.
+        if win["dist"] <= reacquire:
+            win.update(jump=False, mode="window")
+            return win
+        glob = self._nearest_slice(p, *self._segment_bounds(lo, hi))
         if win["dist"] <= glob["dist"] + reacquire:
             win.update(jump=False, mode="window")
             return win
