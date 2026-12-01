@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.8"
+VERSION = "0.1.11"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -243,6 +243,44 @@ def setup_game(src: Path) -> Path:
     return dst
 
 
+def sync_overlay(game: Path) -> int:
+    """Bring the game copy's mod files (BML+, BallancePlayer, BallrainIO, configs) up to this package's overlay: a newer
+    client may ship a newer BallrainIO than the one the copy was made with. Returns the number of files replaced."""
+    ov = overlay_dir()
+    n = 0
+    for p in ov.rglob("*"):
+        if not p.is_file():
+            continue
+        q = game / p.relative_to(ov)
+        if p.suffix.lower() in (".ini", ".cfg") and q.is_file():
+            continue  # settings the game rewrites (window size and place, BML options): the player's own stay
+        try:
+            same = q.is_file() and q.stat().st_size == p.stat().st_size and sha256(q) == sha256(p)
+        except OSError:
+            same = False
+        if not same:
+            q.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, q)
+            n += 1
+    return n
+
+
+def open_game_for_settings(game: Path) -> None:
+    """Start the game copy as a plain game (no hand-over: the mod stays idle without its variables) so the player can
+    change Ballance's own settings (keys, sound, graphics), and wait until it is closed."""
+    import subprocess
+    exe = game / "Bin" / "Player.exe"
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("BALLRAIN_", "BMMO_"))}
+    say("游戏已打开：在游戏的“选项”里调好按键、声音、画面等设置，然后退出游戏，这里会自动回到任务列表。")
+    say("（这次只是调设置，不会交接，也不会上传记录。）")
+    try:
+        subprocess.run([str(exe)], cwd=str(exe.parent), env=env)
+    except OSError as e:
+        say(f"打不开游戏：{e}")
+        return
+    say("游戏已关闭，设置已保存在游戏副本里。")
+
+
 def game_hashes(game: Path) -> dict:
     return {f: (sha256(game / f) if (game / f).is_file() else None) for f in CHECK_FILES}
 
@@ -352,6 +390,25 @@ def _progress(s, fast: int, lead_s: float, stop) -> None:
         sys.stdout.flush()
 
 
+def safe_split(frames, k: int, lead_frames: int, margin: int = 132) -> int:
+    """Where the fast replay stops: lead_frames before the hand-over k, moved earlier while the game would be paused
+    there. The prefixes pause with Esc (a press toggles the pause menu, e.g. to collect the following balls), and a
+    replay stopped inside a pause cannot hand over (no game frame runs while the menu is open). Not paused = an even
+    number of Esc presses before the split, and none in the margin before it. 0 = the whole prefix is sent at normal
+    speed by the client."""
+    from ballrain import tas
+    esc = (np.asarray(frames["keys"][:k]) & tas.KEY_ESC) != 0
+    press = np.flatnonzero(esc & ~np.concatenate([[False], esc[:-1]]))  # frames where Esc goes down
+    j = max(0, k - max(0, int(lead_frames)))
+    while j > 0:
+        before = int(np.searchsorted(press, j))  # presses at frames < j
+        near = before > 0 and press[before - 1] >= j - margin
+        if before % 2 == 0 and not near and not esc[j - 1]:
+            return j
+        j = int(press[before - 1]) if before > 0 else 0  # jump back to just before that press, then re-check
+    return 0
+
+
 def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frames: int):
     """Launch the game and let the mod replay the prefix up to lead_frames before the hand-over (full speed, console
     progress bar). Returns (session, the remaining prefix frames, which the caller sends at normal speed)."""
@@ -369,10 +426,10 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frame
     instances.LAUNCH_RECIPE = instances.launch_direct
     gc = instances.get_copy("game", PLAY)
     if instances.running_in_copy(gc):
-        raise SystemExit("试玩用的游戏已经在运行，请先关掉它")
+        raise RuntimeError("试玩用的游戏已经在运行，请先关掉它")
     frames = tas.load_raw(prefix)
     k = len(frames)
-    lead = max(0, min(int(lead_frames), k - 1))
+    lead = k - safe_split(frames, k, int(lead_frames))
     fast = run_dir / "prefix_fast.bin"
     tas.save_raw(fast, frames[:k - lead])
     os.environ["BALLRAIN_BANNER_FRAME"] = str(k)   # BallrainIO 0.3.4 draws the countdown from frame k - lead on
@@ -421,7 +478,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
             s.act(tail[i:i + 1], repeat=1)
         except Exception as e:  # noqa: BLE001  (the game was closed during the approach)
             s.close(kill=True)
-            raise SystemExit(f"游戏在交接前退出了：{type(e).__name__}") from None
+            raise RuntimeError(f"游戏在交接前退出了：{type(e).__name__}") from None
     k = int(s.frames_done)
     expect = np.asarray(comp["expect_pos"], np.float64)
     p = ball_pos(s)
@@ -573,7 +630,20 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_dir = PLAY / "runs" / f"{stamp}_{st['id']}_{n:02d}"
         run_dir.mkdir(parents=True, exist_ok=True)
-        sm = play_round(comp, prefix, run_dir, args, hashes)
+        try:
+            sm = play_round(comp, prefix, run_dir, args, hashes)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as e:  # noqa: BLE001  (the game closed or failed before or during the round: back to the list)
+            say(f"这一局没能进行下去（{type(e).__name__}：{str(e)[:120]}），回到任务列表。")
+            try:  # a game still open from this round (ours: the play copy) is closed
+                from ballrain import instances
+                gc = instances.get_copy("game", PLAY)
+                for pid in instances.running_in_copy(gc):
+                    instances.stop_handle(instances.ProcessHandle(pid, gc.exe), 0.1)
+            except Exception:  # noqa: BLE001
+                pass
+            return
         n += 1
         pack(run_dir, comp["completion_id"])
         flush_outbox(api)
@@ -607,6 +677,7 @@ def main() -> int:
     ap.add_argument("--no-keyboard", type=float, default=0.0, help=argparse.SUPPRESS)  # tests: no key reads, F5 after S s
     ap.add_argument("--token-stdin", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--reinstall", action="store_true", help="重新从 Ballance 目录复制游戏")
+    ap.add_argument("--settings", action="store_true", help="只打开游戏调设置（不交接、不上传），关掉游戏后退出")
     args = ap.parse_args()
     global KEYBOARD_OFF
     if args.no_keyboard:
@@ -631,6 +702,12 @@ def main() -> int:
         cfg["ballance_dir"] = str(src)
         save_cfg(cfg)
         setup_game(src)
+    n_new = sync_overlay(game)
+    if n_new:
+        say(f"已更新游戏副本里的 {n_new} 个模组文件（随新版本一起来的）。")
+    if args.settings:
+        open_game_for_settings(game)
+        return 0
     hashes = game_hashes(game)
     # 2. token
     api = Api(server, None)
@@ -684,11 +761,15 @@ def main() -> int:
             say("  （服务端暂时没有可玩的任务）")
         for i, x in enumerate(items, 1):
             say(f"  {i}. {x['name']}  —— {x.get('where', '')}" + (f"（{x['ready']} 个交接点）" if x.get("ready") else ""))
+        say("  g. 只打开游戏调设置（按键、声音、画面）")
         say("  0. 退出")
         v = ask("输入编号后按回车：")
         if v == "0" or (not v and not sys.stdin.isatty()):
             return 0
         if not v:
+            continue
+        if v.lower() == "g":
+            open_game_for_settings(game)
             continue
         if v.lower() == "s" and me is not None:
             try:
