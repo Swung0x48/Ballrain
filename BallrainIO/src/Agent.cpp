@@ -311,6 +311,7 @@ bool BallrainIO::AgentReadEnvironment() {
     m_PrefixEvents = GetEnvS("BALLRAIN_PREFIX_EVENTS") == "1";
     m_Level = std::atoi(GetEnvS("BALLRAIN_LEVEL").c_str());
     m_SkipRender = GetEnvS("BALLRAIN_SKIP_RENDER") == "1";
+    BannerInit();
     m_ExitWhenDone = GetEnvS("BALLRAIN_EXIT") == "1";
     const std::string loads = GetEnvS("BALLRAIN_LOADS");
     if (!loads.empty() && loads != "1") {
@@ -695,6 +696,8 @@ void BallrainIO::AgentProcess() {
         case Phase::Running: {
             if (!m_Playing)
                 return;
+            if (m_InPrefix)   // 0.3.4: progress of a prefix replay for the play tool's bar (display only)
+                H32(m_Shm, H_FRAMES) = (uint32_t) m_FrameIndex;
             if (m_WantTrac && ball) {
                 if (m_Trac.size() < m_Trac.capacity()) {
                     TracRec t;

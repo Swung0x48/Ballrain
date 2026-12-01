@@ -939,6 +939,7 @@ void BallrainIO::OnProcess() {
     }
     if (!m_Active)
         return;
+    BannerDraw();       // BALLRAIN_BANNER_FRAME only (Banner.cpp)
     CaptureProcess();   // BALLRAIN_CAPTURE only: which frames are rendered and written (Capture.cpp)
 
     if (m_SendExitLevel) {

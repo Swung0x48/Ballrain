@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -319,9 +319,43 @@ def snapshot(s, keys: int, t_wall: float, act_ms: float) -> tuple:
             int(s.tracker.sector), btype, found, float(t_wall), float(act_ms))
 
 
-def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool):
-    """Launch the game, replay the prefix, compare the hand-over with expect_pos; a different state: a new process
-    (the retail game orders ball-ball contacts per process), up to replay_tries. Returns (session, tries)."""
+LEAD_S = 3.0  # the last seconds before the hand-over run at normal speed, with the in-game countdown (BallrainIO 0.3.4)
+
+
+def _progress(s, fast: int, lead_s: float, stop) -> None:
+    """Console bar while the game replays the first part of the prefix at full speed (the mod's frame counter in the
+    shared-memory header), with the time left until the hand-over."""
+    t0, f0, t_f0, shown = time.perf_counter(), None, None, False
+    while not stop.wait(0.25):
+        fd = 0
+        try:
+            if s.chan is not None:
+                fd = int(s.chan.header()["frames_done"])
+        except Exception:  # noqa: BLE001  (the channel is not up yet)
+            pass
+        now = time.perf_counter()
+        if fd <= 0 or fast <= 0:
+            line = f"  启动游戏…… {now - t0:4.0f} 秒"
+        else:
+            if f0 is None:
+                f0, t_f0 = fd, now
+            rate = (fd - f0) / (now - t_f0) if now - t_f0 > 0.5 and fd > f0 else 0.0
+            left = ((fast - fd) / rate if rate > 0 else 0.0) + lead_s
+            done = min(1.0, fd / fast)
+            bar = "#" * int(30 * done) + "-" * (30 - int(30 * done))
+            line = f"  回放到交接点 [{bar}] {100 * done:3.0f}%  离接手还有约 {left:3.0f} 秒"
+        sys.stdout.write(chr(13) + line + "   ")
+        sys.stdout.flush()
+        shown = True
+    if shown:
+        sys.stdout.write(chr(10))
+        sys.stdout.flush()
+
+
+def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frames: int):
+    """Launch the game and let the mod replay the prefix up to lead_frames before the hand-over (full speed, console
+    progress bar). Returns (session, the remaining prefix frames, which the caller sends at normal speed)."""
+    import threading
     from ballrain import instances, tas
     from ballrain.client import AgentSession, GameLauncher, SessionConfig
     os.environ["BALLRAIN_VISIBLE"] = "0" if hidden else "1"
@@ -336,15 +370,20 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool):
     gc = instances.get_copy("game", PLAY)
     if instances.running_in_copy(gc):
         raise SystemExit("试玩用的游戏已经在运行，请先关掉它")
-    expect = np.asarray(comp["expect_pos"], np.float64)
-    n_pref = int(comp["prefix_frames"])
-    tries = []
-    for j in range(int(comp.get("replay_tries", 4))):
-        d = run_dir / f"game{j}"
-        sc = SessionConfig(level=int(comp.get("level", 1)), out_dir=d, copy="game", timeout_ms=30 * 60 * 1000,
-                           max_frames=400000, skip_render=False, prefix=prefix, trace=False, launch="direct")
-        s = AgentSession(sc, GameLauncher("game", runtime=PLAY, recipe=instances.launch_direct))
-        t0 = time.perf_counter()
+    frames = tas.load_raw(prefix)
+    k = len(frames)
+    lead = max(0, min(int(lead_frames), k - 1))
+    fast = run_dir / "prefix_fast.bin"
+    tas.save_raw(fast, frames[:k - lead])
+    os.environ["BALLRAIN_BANNER_FRAME"] = str(k)   # BallrainIO 0.3.4 draws the countdown from frame k - lead on
+    os.environ["BALLRAIN_BANNER_LEAD"] = str(lead)
+    sc = SessionConfig(level=int(comp.get("level", 1)), out_dir=run_dir / "game", copy="game", timeout_ms=30 * 60 * 1000,
+                       max_frames=400000, skip_render=False, prefix=fast, trace=False, launch="direct")
+    s = AgentSession(sc, GameLauncher("game", runtime=PLAY, recipe=instances.launch_direct))
+    stop = threading.Event()
+    th = threading.Thread(target=_progress, args=(s, k - lead, lead / 264.0, stop), daemon=True)
+    th.start()
+    try:
         s.start()
         # the intro as BallanceEnv._intro (after a prefix past the spawn it has nothing to do)
         if not s.tracker.flags.started:
@@ -357,37 +396,43 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool):
                 s.act(pulse, repeat=1, stop=["CamNavActive", "BallNavActive", "GameOver"])
         if not s.tracker.flags.ball_nav and not s.ended:
             s.run_until(0, ["BallNavActive", "GameOver", "LevelFinish"], DELTA)
-        p = ball_pos(s)
-        dev = float(np.max(np.abs(p - expect))) if np.isfinite(p).all() else float("inf")
-        ok = int(s.frames_done) == n_pref and dev <= float(comp.get("tol", 1e-6))
-        tries.append({"try": j, "frame": int(s.frames_done), "max_abs_dev": dev, "wall_s": round(time.perf_counter() - t0, 1)})
-        say(f"  回放第 {j + 1} 次：帧 {s.frames_done}/{n_pref}，和交接点偏差 {dev:.3g}，{tries[-1]['wall_s']} 秒"
-            + ("" if ok else "（不一致，换一个新进程）"))
-        if ok or j + 1 == int(comp.get("replay_tries", 4)):
-            return s, tries
-        s.stop()
-        s.close(kill=True)
-    raise RuntimeError("unreachable")
+    finally:
+        stop.set()
+        th.join(2.0)
+    return s, frames[int(s.frames_done):k]
 
 
 def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> dict:
     from ballrain import tas
     from ballrain.protocol import Ev
     from ballrain.transport import PeerGone, Timeout
+    speed = float(args.speed) if args.speed is not None else 1.0  # normal speed; --speed is a debugging option
+    period = (1.0 / (264.0 * speed)) if speed > 0 else 0.0
     say(f"启动游戏，回放到交接点（{comp['prefix_frames']} 帧）……")
-    s, tries = start_game(comp, prefix, run_dir, args.hidden)
+    s, tail = start_game(comp, prefix, run_dir, args.hidden, int(LEAD_S * 264))
+    # the last frames of the prefix at normal speed: the player sees the approach (and the mod's countdown), no pause
+    if len(tail):
+        say(f"  {len(tail) / 264.0:.0f} 秒后交给你，先看着……")
+    t0 = time.perf_counter()
+    for i in range(len(tail)):
+        if period:
+            wait_until(t0 + i * period)
+        try:
+            s.act(tail[i:i + 1], repeat=1)
+        except Exception as e:  # noqa: BLE001  (the game was closed during the approach)
+            s.close(kill=True)
+            raise SystemExit(f"游戏在交接前退出了：{type(e).__name__}") from None
     k = int(s.frames_done)
+    expect = np.asarray(comp["expect_pos"], np.float64)
+    p = ball_pos(s)
+    dev = float(np.max(np.abs(p - expect))) if np.isfinite(p).all() else float("inf")
+    tries = [{"try": 0, "frame": k, "max_abs_dev": dev, "wall_s": round(time.perf_counter() - t0, 1)}]
+    if k != int(comp["prefix_frames"]) or dev > float(comp.get("tol", 1e-6)):
+        say(f"  提示：这次交接的状态和服务端记录的差了一点（偏差 {dev:.3g}），照样玩，记录会标出来。")
     rows = [snapshot(s, -1, 0.0, 0.0)]
     sr0 = rows[0][6]
-    speed = float(args.speed) if args.speed is not None else 1.0  # normal speed; --speed is a debugging option
-    countdown = min(3.0, float(comp.get("countdown", 2)))
     f5, f10 = Edge("f5"), Edge("f10")
-    say("  准备")
-    for c in range(int(countdown), 0, -1):
-        say(f"  准备 ... {c}")
-        time.sleep(1.0)
     say("  开始！（F5 = 换一个交接点重来，F10 = 回任务列表）")
-    period = (1.0 / (264.0 * speed)) if speed > 0 else 0.0
     one = tas.make_frames([DELTA], [0])
     end, n, late = None, 0, 0
     restart = quit_ = False

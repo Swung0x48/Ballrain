@@ -30,7 +30,7 @@ public:
     explicit BallrainIO(IBML *bml) : IMod(bml) {}
 
     const char *GetID() override { return "BallrainIO"; }
-    const char *GetVersion() override { return "0.3.3"; }
+    const char *GetVersion() override { return "0.3.4"; }
     const char *GetName() override { return "BallrainIO"; }
     const char *GetAuthor() override { return "Swung0x48"; }
     const char *GetDescription() override { return "Ballrain episode I/O (legacy TAS replay, agent mode)."; }
@@ -176,6 +176,10 @@ private:
     uint32_t m_CaptureTailLeft = 0;
     bool m_CaptureTailActive = false;
     void CaptureProcess();
+    void BannerInit();   // Banner.cpp: the play tool's hand-over countdown
+    void BannerDraw();
+    long long m_BannerFrame = -1;
+    long long m_BannerLead = 792;
     void CaptureClose();
     static void CaptureRenderCallback(CKRenderContext *rc, void *self);
     void CaptureFrame(CKRenderContext *rc);

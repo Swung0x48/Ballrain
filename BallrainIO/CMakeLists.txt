@@ -24,6 +24,7 @@ add_library(BallrainIO SHARED
         src/TASHook.h
         src/Agent.cpp
         src/Capture.cpp
+        src/Banner.cpp
         src/Ivp2002.h
         src/Wire.h
 )

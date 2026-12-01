@@ -124,7 +124,7 @@ def copy_tree(src: Path, dst: Path, skip_dir=lambda p: False, skip_file=lambda p
             shutil.copy2(p, q)
 
 
-def build(source_copy: Path, out: Path) -> Path:
+def build(source_copy: Path, out: Path, mod: Path | None = None) -> Path:
     import ballrain_play
     import numpy
     v = ballrain_play.VERSION
@@ -162,6 +162,8 @@ def build(source_copy: Path, out: Path) -> Path:
         shutil.copy2(source_copy / f, ov / f)
     for d in OVERLAY_DIRS:
         copy_tree(source_copy / d, ov / d)
+    if mod is not None:  # a newer BallrainIO than the source copy's (the play tool's hand-over countdown needs 0.3.4)
+        shutil.copy2(mod, ov / "ModLoader" / "Mods" / "BallrainIO.bmodp")
     (ov / "Bin" / "Player.ini").write_text(PLAYER_INI.replace("\n", "\r\n"), encoding="ascii", newline="")
     # licenses, launcher, readme
     lic = root / "licenses"
@@ -212,9 +214,11 @@ def main():
                     help="a game copy to take BML+, BallancePlayer and BallrainIO from (read only)")
     ap.add_argument("--out", type=Path, default=REPO / "runtime/play/dist")
     ap.add_argument("--no-7z", action="store_true", help="skip the .7z (needs 7-Zip)")
+    ap.add_argument("--mod", type=Path, default=REPO / "BallrainIO/build-play/BallrainIO.bmodp",
+                    help="BallrainIO.bmodp to ship (default: BallrainIO/build-play, else the source copy's)")
     ap.add_argument("--publish", action="store_true", help="copy the archives to runtime/play/downloads (the guide's download buttons)")
     a = ap.parse_args()
-    z = build(a.source_copy, a.out)
+    z = build(a.source_copy, a.out, a.mod if a.mod and a.mod.is_file() else None)
     size = z.stat().st_size
     folder = a.out / z.stem.replace("-windows-x64", "")
     tot = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
