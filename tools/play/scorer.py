@@ -47,7 +47,7 @@ DELTA = np.float32(3.7878787517547607)
 MARKS = (440, 530, 740, 805, 1040, 1300, 1460, 1525, 1640, 1662, 1723, 1830, 1960, 2040, 2300, 2387)
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 STEP = 4  # trajectory points every 4 frames (66 per second of game time)
-OFFLINE_DIST = 15.0  # a projection this far from the reference line (or a reacquire jump) marks a shortcut segment
+OFFLINE_DIST = 19.0  # normal S2 ramp near s=1300 is ~16 m from the TAS jump line; true shortcuts/falls exceed 20 m or reacquire
 TZ = "UTC-4"
 
 
