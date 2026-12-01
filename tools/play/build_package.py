@@ -6,7 +6,7 @@ Layout:
   BallrainPlay-<v>/
     试玩.cmd              launcher (runtime\\python.exe app\\ballrain_play.py)
     说明.html             short Chinese start guide (tools/play/readme_local_zh.html); the full guide is served
-                          online at /v1/game/guide (tools/play/guide_zh.html)
+                          online at /rollingstart/guide (tools/play/guide_zh.html)
     runtime/              CPython (copied from this interpreter's base install; python314._pth pins sys.path to
                           Lib, DLLs and ..\\app, so no installed Python, PYTHON* variable or user site is used)
     app/                  ballrain_play.py, the ballrain modules it needs (client, tas, protocol, transport, instances,
@@ -235,7 +235,7 @@ def main():
             subprocess.run([exe, "a", "-t7z", "-mx=9", "-bso0", "-bsp0", str(s7), folder.name], cwd=str(a.out), check=True)
             print(f"{s7}  7z {s7.stat().st_size / 1e6:.1f} MB, sha256 {hashlib.sha256(s7.read_bytes()).hexdigest()}")
             outs.append(s7)
-    if a.publish:  # the play service offers the newest of each on /v1/game/guide
+    if a.publish:  # the play service offers the newest of each on /rollingstart/guide
         dl = REPO / "runtime/play/downloads"
         dl.mkdir(parents=True, exist_ok=True)
         for f in outs:

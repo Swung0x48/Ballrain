@@ -911,7 +911,12 @@ def make_server(app: PoolApp, host: str = "127.0.0.1", port: int = 8099, max_con
         def do_PUT(self):
             self._send(_error(payload(Reason.BAD_MESSAGE, detail="method not allowed"), 405), close=True)
 
-        do_DELETE = do_PATCH = do_PUT
+        def do_PATCH(self):  # only for an app that takes it (ballrain.play.server: PATCH /v1/rollingstart/me)
+            if "PATCH" in getattr(app, "EXTRA_METHODS", ()):
+                return self._do()
+            return self.do_PUT()
+
+        do_DELETE = do_PUT
 
     busy = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n"
             b"Connection: close\r\nContent-Length: " + str(len(_BUSY)).encode() + b"\r\n\r\n" + _BUSY)

@@ -105,12 +105,22 @@ def test_flow(play):
     m = json.loads(r.body)
     assert [s["id"] for s in m["tasks"]] == ["HS01"] and m["tasks"][0]["ready"] == 3 and m["game_files"]
     assert m["tasks"][0]["name"] == "HS01" and m["tasks"][0]["goal"] == "HS" and m["tasks"][0]["spots"] == 1
-    assert m["guide_url"] == f"{PUBLIC}/v1/game/guide" and m["notice"] == []
-    g = call(app, "GET", "/v1/game/guide")  # public, the repo's guide unless runtime/play/guide.html exists
+    assert m["guide_url"] == f"{PUBLIC}/rollingstart/guide" and m["notice"] == []
+    # the 动态起步 API serves the same list (0.1.14+); /v1/game/tasks stays for released clients
+    assert json.loads(call(app, "GET", "/v1/rollingstart/categories", token=tok).body)["tasks"] == m["tasks"]
+    g = call(app, "GET", "/rollingstart/guide")  # public, the repo's guide unless runtime/play/guide.html exists
     gb = g.body.decode()
-    assert g.status == 200 and "text/html" in g.ctype and "HS01" in gb and "__V__" not in gb and "/leaderboard/style.css?v=" in gb
+    assert g.status == 200 and "text/html" in g.ctype and "HS01" in gb and "__V__" not in gb
+    assert "/rollingstart/static/style.css?v=" in gb and "接力" not in gb
+    r = call(app, "GET", "/v1/game/guide")
+    assert r.status == 301 and dict(r.headers)["Location"] == "/rollingstart/guide"
     (app.cfg.data_dir / "guide.html").write_text("<p>live guide</p>", encoding="utf-8")
-    assert call(app, "GET", "/v1/game/guide").body == b"<p>live guide</p>"
+    assert call(app, "GET", "/rollingstart/guide").body == b"<p>live guide</p>"
+    me = json.loads(call(app, "PATCH", "/v1/rollingstart/me", {"leaderboard": False}, token=tok).body)
+    assert me["leaderboard"] is False
+    assert json.loads(call(app, "GET", "/v1/rollingstart/me", token=tok).body)["leaderboard"] is False
+    assert call(app, "PATCH", "/v1/rollingstart/me", {"leaderboard": "no"}, token=tok).status == 400
+    call(app, "PATCH", "/v1/rollingstart/me", {"leaderboard": True}, token=tok)
     assert json.loads(call(app, "GET", "/v1/game/stretches", token=tok).body)["stretches"] == m["tasks"]  # 0.1.0 name
     seen = []
     for i in range(6):  # least served first: each life once, then each twice
@@ -175,21 +185,42 @@ def test_board_routes(play):
     b = app.cfg.data_dir / "board"
     (b / "rounds").mkdir(parents=True)
     (b / "tas").mkdir()
-    (b / "rounds" / "abcdefgh12.json").write_text('{"id": "abcdefgh12"}', encoding="utf-8")
+    (b / "rounds" / "abcdefgh12.json").write_text('{"id": "abcdefgh12", "task": "a"}', encoding="utf-8")
     (b / "rounds" / "hidden0001.json").write_text('{"id": "hidden0001"}', encoding="utf-8")
     (b / "tas" / "abcdefgh12.tas").write_bytes(b"tas")
-    (b / "index.json").write_text(json.dumps({"history": [{"id": "abcdefgh12"}]}), encoding="utf-8")
-    page = call(app, "GET", "/leaderboard")
-    assert page.status == 200 and "script-src 'self'" in dict(page.headers)["Content-Security-Policy"]
-    assert call(app, "GET", "/leaderboard/app.js").status == 200
-    assert call(app, "GET", "/leaderboard/api/index.json").status == 200
+    (b / "index.json").write_text(json.dumps({
+        "updated": "u", "tz": "UTC-4", "spots": {"a": {"name": "A", "category": "HS01"}},
+        "tasks": [{"id": "HS01", "board": [{"id": "abcdefgh12", "task": "a", "forum_id": 7}]}],
+        "players": [{"forum_id": 7, "username": "p", "nickname": "P"}],
+        "history": [{"id": "abcdefgh12", "task": "a", "forum_id": 7}]}), encoding="utf-8")
+    (b / "geom_l1.json").write_text('{"walk": []}', encoding="utf-8")
     (b / "buffer.json").write_text('{"categories": []}', encoding="utf-8")
-    assert call(app, "GET", "/leaderboard/api/buffer.json").body == b'{"categories": []}'
-    assert call(app, "GET", "/leaderboard/api/round/abcdefgh12.json").body == b'{"id": "abcdefgh12"}'
-    assert call(app, "GET", "/leaderboard/tas/abcdefgh12.tas").body == b"tas"
-    assert call(app, "GET", "/leaderboard/api/round/hidden0001.json").status == 404  # not in the index (opted out)
-    assert call(app, "GET", "/leaderboard/api/round/..%2Fx.json").status == 404
-    assert call(app, "POST", "/leaderboard/api/index.json").status == 405
+    # pages: one page for every view, scripts under /rollingstart/static
+    for path in ("/rollingstart", "/rollingstart/recent", "/rollingstart/players/7", "/rollingstart/rounds/abcdefgh12"):
+        page = call(app, "GET", path)
+        assert page.status == 200 and "script-src 'self'" in dict(page.headers)["Content-Security-Policy"], path
+        assert b"/rollingstart/static/app.js?v=" in page.body and b"__V__" not in page.body
+    assert call(app, "GET", "/rollingstart/static/app.js").status == 200
+    assert call(app, "GET", "/rollingstart/nothing").status == 404
+    # the API: plain JSON resources, no .json
+    j_ = lambda path: json.loads(call(app, "GET", path).body)  # noqa: E731
+    assert j_("/v1/rollingstart/buffer") == {"categories": []}
+    lb = j_("/v1/rollingstart/leaderboard")
+    assert lb["categories"][0]["id"] == "HS01" and lb["categories"][0]["board"][0]["category"] == "HS01"
+    assert j_("/v1/rollingstart/players")["players"][0]["username"] == "p"
+    assert [r["id"] for r in j_("/v1/rollingstart/rounds")["rounds"]] == ["abcdefgh12"]
+    assert j_("/v1/rollingstart/rounds?player=7")["rounds"] and not j_("/v1/rollingstart/rounds?player=8")["rounds"]
+    assert j_("/v1/rollingstart/rounds/abcdefgh12") == {"id": "abcdefgh12", "task": "a", "category": "HS01"}
+    assert j_("/v1/rollingstart/levels/1/geometry") == {"walk": []}
+    t = call(app, "GET", "/v1/rollingstart/rounds/abcdefgh12.tas")
+    assert t.body == b"tas" and "attachment" in dict(t.headers)["Content-Disposition"]
+    assert call(app, "GET", "/v1/rollingstart/rounds/hidden0001").status == 404  # not in the index (opted out)
+    assert call(app, "GET", "/v1/rollingstart/rounds/..%2Fx").status == 404
+    assert call(app, "POST", "/v1/rollingstart/leaderboard").status == 405
+    assert call(app, "GET", "/v1/rollingstart/categories").status == 401  # the player's API needs the token
+    # the old pages move
+    r = call(app, "GET", "/leaderboard")
+    assert r.status == 301 and dict(r.headers)["Location"] == "/rollingstart"
 
 
 def test_downloads(play):
@@ -200,15 +231,17 @@ def test_downloads(play):
     (d / "BallrainPlay-0.1.10-windows-x64.zip").write_bytes(b"zip-bytes")
     (d / "BallrainPlay-0.1.10-windows-x64.7z").write_bytes(b"7z-bytes")
     (d / "notes.txt").write_text("x")
-    g = call(app, "GET", "/v1/game/guide").body.decode()
-    assert "/v1/game/download/BallrainPlay-0.1.10-windows-x64.zip" in g and "BallrainPlay-0.1.10-windows-x64.7z" in g
+    g = call(app, "GET", "/rollingstart/guide").body.decode()
+    assert "/v1/rollingstart/downloads/BallrainPlay-0.1.10-windows-x64.zip" in g and "BallrainPlay-0.1.10-windows-x64.7z" in g
     assert "0.1.9" not in g and "<!--DOWNLOADS-->" not in g
     assert hashlib.sha256(b"zip-bytes").hexdigest()[:16] in g
-    r = call(app, "GET", "/v1/game/download/BallrainPlay-0.1.10-windows-x64.7z")
+    r = call(app, "GET", "/v1/rollingstart/downloads/BallrainPlay-0.1.10-windows-x64.7z")
     assert r.status == 200 and r.body == b"7z-bytes" and "attachment" in dict(r.headers)["Content-Disposition"]
-    assert call(app, "GET", "/v1/game/download/notes.txt").status == 404
-    assert call(app, "GET", "/v1/game/download/..%2Fstate.sqlite3").status == 404
-    assert call(app, "GET", "/v1/game/download/BallrainPlay-9.9.9-windows-x64.zip").status == 404
+    assert call(app, "GET", "/v1/rollingstart/downloads/notes.txt").status == 404
+    assert call(app, "GET", "/v1/rollingstart/downloads/..%2Fstate.sqlite3").status == 404
+    assert call(app, "GET", "/v1/rollingstart/downloads/BallrainPlay-9.9.9-windows-x64.zip").status == 404
+    old = call(app, "GET", "/v1/game/download/BallrainPlay-0.1.10-windows-x64.7z")  # 0.1.x guide links
+    assert old.status == 301 and dict(old.headers)["Location"] == "/v1/rollingstart/downloads/BallrainPlay-0.1.10-windows-x64.7z"
 
 
 def test_update_notice(play):

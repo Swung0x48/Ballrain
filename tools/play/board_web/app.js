@@ -1,10 +1,14 @@
 "use strict";
 // Ballrain relay leaderboard: #            -> the boards (one per task)
-//                             #recent      -> every recorded round, newest first
-//                             #p=<id>      -> one player's rounds
-//                             #r=<id>      -> one round: top view with 2D playback, speed, keys, segments
+// 动态起步 pages (one page, the view drawn from the path):
+//   /rollingstart                    -> the boards (one per category)
+//   /rollingstart/recent             -> every recorded round, newest first
+//   /rollingstart/players/<forum id> -> one player's rounds
+//   /rollingstart/rounds/<id>        -> one round: top view with 2D playback, speed, keys, segments
+// Data from the API under /v1/rollingstart. Old /leaderboard#... links arrive here with their fragment and are mapped.
 // Every name or text from the data goes in with textContent (never innerHTML).
-const API = "/leaderboard/api";
+const API = "/v1/rollingstart";
+const PAGE = "/rollingstart";
 const DELTA_S = 3.7878787517547607 / 1000;
 const KEYS = [["↑", 1], ["↓", 2], ["←", 4], ["→", 8], ["Shift", 16], ["空格", 32], ["Q", 64]];
 let IDX = null, GEOM = null, PLAYERS = {};
@@ -27,20 +31,21 @@ const day = (t) => (t ? `${t.slice(4, 6)}-${t.slice(6, 8)} ${t.slice(9, 11)}:${t
 function playerCell(fid) {
   const p = PLAYERS[fid];
   if (!p) return el("span", { text: `#${fid}` });
-  const a = el("a", { href: `#p=${fid}`, text: p.nickname || p.username });
+  const a = el("a", { href: `${PAGE}/players/${fid}`, text: p.nickname || p.username });
   const u = el("a", { cls: "user", href: `https://forum.ballance.top/u/${encodeURIComponent(p.username)}`, target: "_blank",
                       rel: "noopener noreferrer", text: `@${p.username}` });
   return el("span", {}, a, u);
 }
 
 async function load() {
-  const r = await fetch(`${API}/index.json`, { cache: "no-cache" });
-  IDX = await r.json();
-  PLAYERS = Object.fromEntries((IDX.players || []).map((p) => [p.forum_id, p]));
+  const get = async (res) => (await fetch(`${API}/${res}`, { cache: "no-cache" })).json();
+  const [lb, pl, rr] = await Promise.all([get("leaderboard"), get("players"), get("rounds")]);
+  IDX = { updated: lb.updated, tz: lb.tz, tasks: lb.categories || [], history: rr.rounds || [] };
+  PLAYERS = Object.fromEntries((pl.players || []).map((p) => [p.forum_id, p]));
   document.getElementById("updated").textContent = `数据更新于 ${IDX.updated}（${IDX.tz}）`;
 }
 
-function taskName(id) { const p = (IDX.spots || {})[id]; return p ? p.category : id; } // players see the category only
+function catName(e) { return e.category || "—"; } // players see the category only (HS01, ...)
 
 // ------------------------------------------------------------------ views
 function viewBoards() {
@@ -57,7 +62,7 @@ function viewBoards() {
       tb.append(el("tr", {}, el("td", {}, el("span", { cls: "rank", text: String(i + 1) })), el("td", {}, playerCell(e.forum_id)),
         el("td", { cls: "num", text: hs ? String(e.hs) : fmt(e.sr) }), el("td", { cls: "num", text: hs ? fmt(e.sr) : String(e.hs ?? "—") }),
         el("td", { cls: "num", text: e.handover_sr !== null && e.handover_sr !== undefined ? `${fmt(e.handover_sr, 2)} s` : "—" }), el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", { text: day(e.time) }),
-        el("td", {}, el("a", { href: `#r=${e.id}`, text: "看这局" }))));
+        el("td", {}, el("a", { href: `${PAGE}/rounds/${e.id}`, text: "看这局" }))));
     });
     if (!t.board.length) tb.append(el("tr", {}, el("td", { colspan: "8", cls: "empty", text: "还没有人上榜。" })));
     for (const r of t.refs || []) {
@@ -76,9 +81,9 @@ function historyTable(rows) {
   for (const e of rows) {
     const tag = e.status !== "verified" ? el("span", { cls: "badge no", text: "未核对" })
       : !e.ranked ? el("span", { cls: "badge dim", text: e.speed !== 1 ? `速度 ×${e.speed}` : "不计榜" }) : el("span", { cls: "badge ok", text: "计榜" });
-    tb.append(el("tr", {}, el("td", { text: day(e.time) }), el("td", {}, playerCell(e.forum_id)), el("td", { text: taskName(e.task) }),
+    tb.append(el("tr", {}, el("td", { text: day(e.time) }), el("td", {}, playerCell(e.forum_id)), el("td", { text: catName(e) }),
       el("td", {}, e.end, tag), el("td", { cls: "num", text: e.hs ?? "—" }), el("td", { cls: "num", text: fmt(e.sr) }),
-      el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", {}, el("a", { href: `#r=${e.id}`, text: "看这局" }))));
+      el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", {}, el("a", { href: `${PAGE}/rounds/${e.id}`, text: "看这局" }))));
   }
   if (!rows.length) tb.append(el("tr", {}, el("td", { colspan: "8", cls: "empty", text: "还没有记录。" })));
   return tb;
@@ -103,12 +108,12 @@ function viewPlayer(fid) {
 // ------------------------------------------------------------------ one round
 async function viewRound(id) {
   const v = $view(); v.replaceChildren(el("p", { cls: "meta", text: "加载中……" }));
-  const r = await fetch(`${API}/round/${encodeURIComponent(id)}.json`);
+  const r = await fetch(`${API}/rounds/${encodeURIComponent(id)}`);
   if (!r.ok) { v.replaceChildren(el("p", { cls: "meta", text: "没有这局（可能玩家关掉了上榜）。" })); return; }
   const R = await r.json();
-  if (!GEOM) { try { GEOM = await (await fetch(`${API}/geom_l1.json`)).json(); } catch (e) { GEOM = {}; } }
+  if (!GEOM) { try { GEOM = await (await fetch(`${API}/levels/1/geometry`)).json(); } catch (e) { GEOM = {}; } }
   v.replaceChildren();
-  const head = el("h2", { cls: "plank" }, el("span", { text: taskName(R.task) }), el("span", { cls: "where" }, playerCell(R.forum_id), ` · ${day(R.time)}`));
+  const head = el("h2", { cls: "plank" }, el("span", { text: catName(R) }), el("span", { cls: "where" }, playerCell(R.forum_id), ` · ${day(R.time)}`));
   v.append(el("section", { cls: "sec" }, head));
   const cards = el("div", { cls: "cards" });
   const card = (k, val) => cards.append(el("div", { cls: "card" }, el("div", { cls: "k", text: k }), el("div", { cls: "v", text: val })));
@@ -118,7 +123,7 @@ async function viewRound(id) {
   card("分数", R.points ?? "—"); card("命", R.lives ?? "—"); card("终点小球", R.followers ?? "—");
   card("核对", R.status === "verified" ? "✓ 逐帧一致" : "未通过");
   v.append(el("div", { cls: "panel mt" }, cards,
-    el("p", { cls: "meta" }, el("a", { href: `/leaderboard/tas/${encodeURIComponent(R.id)}.tas`, download: "", text: "下载这局的 .tas" }),
+    el("p", { cls: "meta" }, el("a", { href: `${API}/rounds/${encodeURIComponent(R.id)}.tas`, download: "", text: "下载这局的 .tas" }),
       "（从关卡开始的整局按键，含接手前的那段，可用 TASSupport 回放）")));
   if (!R.traj || !R.traj.x.length) return;
   const T = R.traj;
@@ -253,7 +258,7 @@ async function viewRound(id) {
 async function showBuffer() {
   const box = document.getElementById("buffer");
   try {
-    const r = await fetch(`${API}/buffer.json`, { cache: "no-cache" });
+    const r = await fetch(`${API}/buffer`, { cache: "no-cache" });
     if (!r.ok) return;
     const B = await r.json();
     box.replaceChildren();
@@ -278,16 +283,19 @@ async function showBuffer() {
 // ------------------------------------------------------------------ routing
 async function route() {
   try {
+    const h = location.hash.replace(/^#/, ""); // old /leaderboard#r=... links
+    const old = h.startsWith("r=") ? `${PAGE}/rounds/${h.slice(2)}` : h.startsWith("p=") ? `${PAGE}/players/${h.slice(2)}`
+      : h === "recent" ? `${PAGE}/recent` : null;
+    if (old) { location.replace(old); return; }
     if (!IDX) await load();
-    const h = location.hash.replace(/^#/, "");
-    if (h.startsWith("r=")) await viewRound(h.slice(2));
-    else if (h.startsWith("p=")) viewPlayer(h.slice(2));
-    else if (h === "recent") viewRecent();
+    const m = location.pathname.replace(/\/+$/, "").match(/^\/rollingstart(?:\/(recent|players|rounds)(?:\/([^/]+))?)?$/);
+    if (m && m[1] === "rounds" && m[2]) await viewRound(decodeURIComponent(m[2]));
+    else if (m && m[1] === "players" && m[2]) viewPlayer(m[2]);
+    else if (m && m[1] === "recent") viewRecent();
     else viewBoards();
     window.scrollTo(0, 0);
   } catch (e) {
     $view().replaceChildren(el("p", { cls: "meta", text: "加载失败，请稍后刷新。" }));
   }
 }
-window.addEventListener("hashchange", route);
 document.addEventListener("DOMContentLoaded", () => { route(); showBuffer(); setInterval(showBuffer, 60000); });

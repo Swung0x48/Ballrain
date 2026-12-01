@@ -1,30 +1,41 @@
 """The hand-over play service (server side): expert players play stretches of level 1 from states our model (or a TAS
 prefix) reached, at normal speed, and their runs come back as training demonstrations.
 
-Public paths (behind the tunnel, under PATH = /v1/game, and the login under OAUTH = /v1/oauth):
-- GET/POST /v1/oauth/login (the login pages; POST login_start / login_poll, also at /v1/game/login for 0.1.x clients),
-  GET /v1/oauth (the OAuth redirect URI registered at the forum): the forum login of the pool gateway
-  (ballrain.pool.server_app, same pages, rules and token format), with its own account / token store
-  (runtime/play/state.sqlite3): a play token is not a pool token and logging in here does not end a pool login.
-- GET  /v1/game/tasks (token): what the player chooses from: one entry per category, goal + level (HS01, SR01, HS02 ...;
-  id = name), with the number of ready hand-overs, and the reference hashes of the game files. The hand-over spots
-  (tasks.json tasks) are never listed: each completion of a category draws one (weighted by "weight").
-  /v1/game/stretches is the same list under its 0.1.0 name.
-- POST /v1/game/completions (token): {"type": "completion_request", "task": id, "client_version": v} -> one hand-over of
-  that task: the prefix frames (zlib + base64 of the headerless 8-byte frames, ballrain.tas.save_raw), its sha256, the
+The mode is called 动态起步 (rolling start). Pages and API are apart: pages under RS_PAGE = /rollingstart, the API under
+RS_API = /v1/rollingstart (RESTful resources, no .json suffix; downloaded files keep theirs), the login under OAUTH = /v1/oauth.
+
+Pages (public; one index.html, tools/play/board_web, drawn from the path): /rollingstart (boards + remnant buffer),
+/rollingstart/recent, /rollingstart/players/<forum id>, /rollingstart/rounds/<id>, /rollingstart/guide (the usage guide:
+runtime/play/guide.html overrides tools/play/guide_zh.html, so it changes without a client release),
+/rollingstart/static/{app.js,style.css} (referenced with ?v=<content hash>).
+
+Login: GET/POST /v1/oauth/login (the login pages; POST login_start / login_poll, also at /v1/game/login for 0.1.x
+clients), GET /v1/oauth (the OAuth redirect URI registered at the forum): the forum login of the pool gateway
+(ballrain.pool.server_app, same pages, rules and token format), with its own account / token store
+(runtime/play/state.sqlite3): a play token is not a pool token and logging in here does not end a pool login.
+
+The player's API (token):
+- GET  /v1/rollingstart/categories: what the player chooses from: one entry per category, goal + level (HS01, SR01, HS02
+  ...; id = name), with the number of ready hand-overs, the reference hashes of the game files, guide_url, notice
+  (tasks.json "notice" + an update notice from the User-Agent) and latest_version. The hand-over spots (tasks.json tasks)
+  are never listed: each completion of a category draws one (weighted by "weight").
+- POST /v1/rollingstart/completions: {"type": "completion_request", "task": category, "client_version": v} -> one
+  hand-over: the prefix frames (zlib + base64 of the headerless 8-byte frames, ballrain.tas.save_raw), its sha256, the
   expected ball position at the hand-over, tolerance, retail replay tries, speed, countdown. Nothing is generated per
-  request: the prefix is one of the task's prepared lives (the least served one; ballrain.play.keeper keeps a stock of
-  fresh lives of the current checkpoint and retires used and outdated ones), or a TAS prefix. 0.1.0 clients send
-  "stretch" for "task".
-- GET  /leaderboard (public): the relay leaderboard page (tools/play/board_web) and its data (/leaderboard/api/index.json,
-  /leaderboard/api/round/<id>.json, /leaderboard/api/geom_l1.json, /leaderboard/tas/<id>.tas), written by
-  tools/play/scorer.py into runtime/play/board; a round is served only while the index lists it.
-- GET/POST /v1/game/me (token): the account's leaderboard switch ({"type": "me_update", "leaderboard": bool}).
-- GET  /v1/game/guide: the usage guide (public, HTML), linked from the task list (guide_url); runtime/play/guide.html
-  overrides tools/play/guide_zh.html, so the guide changes without a client release. tasks.json "notice": lines the
-  client prints above the task list.
-- POST /v1/game/records (token, X-Completion-Id): one finished round as a zip (npz + json + .tas), stored under
+  request: the prefix is one of the drawn task's prepared lives (the least served, newest checkpoint one;
+  ballrain.play.keeper keeps a stock of fresh lives of the current checkpoint and retires used and outdated ones), or a
+  TAS prefix.
+- POST /v1/rollingstart/records (X-Completion-Id): one finished round as a zip (npz + json + .tas), stored under
   runtime/play/records/<forum id>/ and listed in records.jsonl. Never extracted here.
+- GET / PATCH /v1/rollingstart/me: the account's leaderboard switch (PATCH {"leaderboard": true | false}).
+
+The public API (GET): /v1/rollingstart/buffer (the remnant buffer), /leaderboard, /players, /rounds[?player=<forum id>],
+/rounds/<id>, /rounds/<id>.tas, /levels/1/geometry, /downloads/<package .zip | .7z>. The board data is written by
+tools/play/scorer.py into runtime/play/board; a round is served only while the index lists it.
+
+Old paths: /leaderboard* -> 301 /rollingstart (the page maps #r= / #p= / #recent), /v1/game/guide -> /rollingstart/guide,
+/v1/game/download/X -> /v1/rollingstart/downloads/X, /v1/game -> /rollingstart; the API of BallrainPlay <= 0.1.13
+(/v1/game/{tasks,stretches,completions,records,me}, me_update by POST) stays until those clients are gone.
 
 Data the backend decides (runtime/play/, never in git: the prefixes contain TAS frames):
   tasks.json  {"version": 2, "game_files": {name: sha256}, "tasks": [{"id", "name", "goal": "HS" | "SR", "where", "level", "speed",
@@ -69,13 +80,13 @@ from ballrain.pool.server_store import Store
 
 PATH = "/v1/game"
 OAUTH = "/v1/oauth"
-LB = "/leaderboard"
-STATIC = {"": ("index.html", "text/html; charset=utf-8"), "/": ("index.html", "text/html; charset=utf-8"),
-          "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
+LB = "/leaderboard"   # 0.1.x pages (redirected to RS_PAGE)
+RS_PAGE = "/rollingstart"   # 动态起步 pages
+RS_API = "/v1/rollingstart"   # 动态起步 API (RESTful resources; files keep their extension)
+RS_PAGES = re.compile(r"^/rollingstart(/|/recent|/players/\d{1,12}|/rounds/[A-Za-z0-9_-]{8,64})?$")
+RS_ROUND = re.compile(r"^/v1/rollingstart/rounds/([A-Za-z0-9_-]{8,64})(\.tas)?$")
 BOARD_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; "
              "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-LB_ROUND = re.compile(r"^/leaderboard/api/round/([A-Za-z0-9_-]{8,64})\.json$")
-LB_TAS = re.compile(r"^/leaderboard/tas/([A-Za-z0-9_-]{8,64})\.tas$")
 DL_RE = re.compile(r"^BallrainPlay-(\d+)\.(\d+)\.(\d+)-windows-x64\.(zip|rar|7z)$")
 DL_NAMES = {"zip": "zip", "rar": "rar", "7z": "7z（中文文件名不会乱码）"}
 CLIENT_MIN = "0.1.0"
@@ -98,6 +109,16 @@ CREATE TABLE IF NOT EXISTS records (
     record_id TEXT PRIMARY KEY, completion_id TEXT NOT NULL, forum_id INTEGER NOT NULL, file TEXT NOT NULL,
     size INTEGER NOT NULL, sha256 TEXT NOT NULL, created INTEGER NOT NULL);
 """
+
+
+def _plain(obj) -> Response:
+    """A public API resource: plain JSON."""
+    return Response(200, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                    "application/json; charset=utf-8", [("Cache-Control", "no-cache")])
+
+
+def _redirect(location: str) -> Response:
+    return Response(301, b"", "text/plain; charset=utf-8", [("Location", location), ("Cache-Control", "no-cache")])
 
 
 def _json(kind: str, **fields) -> Response:
@@ -183,6 +204,8 @@ def load_play_config(path) -> PlayConfig:
 
 
 class PlayApp:
+    EXTRA_METHODS = ("PATCH",)  # make_server passes PATCH through (PATCH /v1/rollingstart/me)
+
     def __init__(self, cfg: PlayConfig, forum: ForumClient | None = None, log=None, clock=time.time):
         self.cfg = cfg
         self.log = log or (lambda m: None)
@@ -216,6 +239,8 @@ class PlayApp:
                 OAUTH: "/pool/oauth/callback"}.get(path)
 
     def body_limit(self, method: str, path: str) -> int:
+        if path in (f"{RS_API}/completions", f"{RS_API}/records", f"{RS_API}/me") and method in ("POST", "PATCH"):
+            return MAX_RECORD if path.endswith("/records") else JSON_LIMIT
         if method != "POST":
             return 0
         inner = self._inner(path)
@@ -224,7 +249,8 @@ class PlayApp:
         return {f"{PATH}/completions": JSON_LIMIT, f"{PATH}/records": MAX_RECORD, f"{PATH}/me": JSON_LIMIT}.get(path, 0)
 
     def preauth(self, method, path, headers, client=""):
-        if path not in (f"{PATH}/completions", f"{PATH}/records", f"{PATH}/me") or self.body_limit(method, path) == 0:
+        if path not in (f"{PATH}/completions", f"{PATH}/records", f"{PATH}/me", f"{RS_API}/completions",
+                        f"{RS_API}/records", f"{RS_API}/me") or self.body_limit(method, path) == 0:
             return None
         try:
             self._auth(headers, client)
@@ -243,6 +269,16 @@ class PlayApp:
             return self.login.handle(method, inner + (f"?{u.query}" if u.query else ""), headers, body, client)
         hl = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
         try:
+            if u.path == RS_PAGE or u.path.startswith(RS_PAGE + "/") or u.path.startswith(RS_API + "/"):
+                return self.rolling_start(method, u, hl, body, client)
+            # 0.1.x pages and files: moved (the fragment of /leaderboard#r=... is kept by the browser, the page maps it)
+            if (u.path == LB or u.path.startswith(LB + "/")) and method == "GET":
+                return _redirect(RS_PAGE)
+            if u.path == f"{PATH}/guide" and method == "GET":
+                return _redirect(f"{RS_PAGE}/guide")
+            if u.path.startswith(f"{PATH}/download/") and method == "GET":
+                return _redirect(f"{RS_API}/downloads/" + u.path[len(f"{PATH}/download/"):])
+            # 0.1.x clients (BallrainPlay <= 0.1.13): the /v1/game API stays until they are gone
             if u.path in (f"{PATH}/tasks", f"{PATH}/stretches") and method == "GET":
                 self._auth(hl, client)
                 return self.menu(hl.get("user-agent", ""))
@@ -255,27 +291,99 @@ class PlayApp:
             if u.path == f"{PATH}/me" and method in ("GET", "POST"):
                 _, acct = self._auth(hl, client)
                 return self.me(acct, body if method == "POST" else None)
-            if u.path == LB or u.path.startswith(LB + "/"):
-                if method != "GET":
-                    return _error(payload(Reason.BAD_MESSAGE, detail="method not allowed"), 405)
-                self.login._limit("public", client or "?")
-                return self.board(u.path)
-            if u.path.startswith(f"{PATH}/download/") and method == "GET":
-                self.login._limit("public", client or "?")
-                return self.download(u.path[len(f"{PATH}/download/"):])
-            if u.path == f"{PATH}/guide" and method == "GET":
-                self.login._limit("public", client or "?")
-                return self.guide()
             if u.path in (PATH, f"{PATH}/") and method == "GET":
-                return self.login._page("Ballrain 试玩", "<p>这是 Ballrain 试玩工具的服务端。请用试玩工具登录。</p>"
-                                        f"<p><a href=\"{PATH}/guide\">使用说明</a> · "
-                                        f"<a href=\"{OAUTH}/login\">用论坛账号登录</a></p>")
+                return _redirect(RS_PAGE)
             return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
         except P.ProtocolError as e:
             return _safe_error(e.payload)
         except Exception as e:  # noqa: BLE001
             self.log(f"internal error on {method} {u.path[:80]}: {type(e).__name__}: {str(e)[:200]}")
             return _safe_error(lambda: payload(Reason.INTERNAL_ERROR), 500)
+
+    def rolling_start(self, method: str, u, hl: dict, body: bytes, client: str) -> Response:
+        """动态起步: pages under /rollingstart, the API under /v1/rollingstart (see the module docstring)."""
+        import urllib.parse
+        path = u.path
+        if path.startswith(RS_PAGE):
+            if method != "GET":
+                return _error(payload(Reason.BAD_MESSAGE, detail="method not allowed"), 405)
+            self.login._limit("public", client or "?")
+            if path == f"{RS_PAGE}/guide":
+                return self.guide()
+            if path in (f"{RS_PAGE}/static/app.js", f"{RS_PAGE}/static/style.css"):
+                name = path.rsplit("/", 1)[1]
+                ctype = "text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8"
+                return Response(200, (REPO / "tools/play/board_web" / name).read_bytes(), ctype,
+                                [("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff")])
+            if RS_PAGES.match(path):  # one page; the script draws the view from the path
+                page = (REPO / "tools/play/board_web/index.html").read_bytes().replace(b"__V__", self._web_hash().encode())
+                return Response(200, page, "text/html; charset=utf-8", [("Cache-Control", "no-cache"),
+                                ("Content-Security-Policy", BOARD_CSP), ("X-Content-Type-Options", "nosniff")])
+            return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
+        res = path[len(RS_API):]
+        if res in ("/categories", "/completions", "/records", "/me"):  # the player's API (token)
+            _, acct = self._auth(hl, client)
+            if res == "/categories" and method == "GET":
+                return self.menu(hl.get("user-agent", ""))
+            if res == "/completions" and method == "POST":
+                return self.complete(acct, body)
+            if res == "/records" and method == "POST":
+                return self.record(acct, hl, body)
+            if res == "/me" and method in ("GET", "PATCH"):
+                if method == "PATCH":
+                    o = P.loads_strict(body, JSON_LIMIT)
+                    if not isinstance(o, dict) or not isinstance(o.get("leaderboard"), bool):
+                        raise P.ProtocolError(Reason.BAD_MESSAGE, detail='PATCH /me takes {"leaderboard": true | false}')
+                    body = json.dumps({"type": "me_update", "leaderboard": o["leaderboard"]}).encode()
+                return self.me(acct, body if method == "PATCH" else None)
+            return _error(payload(Reason.BAD_MESSAGE, detail="method not allowed"), 405)
+        if method != "GET":
+            return _error(payload(Reason.BAD_MESSAGE, detail="method not allowed"), 405)
+        self.login._limit("public", client or "?")
+        bdir = self.cfg.data_dir / "board"
+        idx = self._board_index.get() or {}
+        if res == "/buffer":
+            f = bdir / "buffer.json"
+            return _plain(json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {"categories": []})
+        if res == "/leaderboard":
+            return _plain({"updated": idx.get("updated"), "tz": idx.get("tz"),
+                           "categories": [{**c, "board": [self._with_cat(e, idx) for e in c.get("board", [])]}
+                                          for c in idx.get("tasks", [])]})
+        if res == "/players":
+            return _plain({"players": idx.get("players", [])})
+        if res == "/rounds":
+            q = urllib.parse.parse_qs(u.query, max_num_fields=4)
+            rows = idx.get("history", [])
+            if q.get("player", [""])[0].isdigit():
+                rows = [e for e in rows if str(e.get("forum_id")) == q["player"][0]]
+            return _plain({"updated": idx.get("updated"), "tz": idx.get("tz"),
+                           "rounds": [self._with_cat(e, idx) for e in rows]})
+        if res == "/levels/1/geometry":
+            f = bdir / "geom_l1.json"
+            if f.is_file():
+                return Response(200, f.read_bytes(), "application/json; charset=utf-8",
+                                [("Cache-Control", "public, max-age=3600")])
+        if res.startswith("/downloads/"):
+            return self.download(res[len("/downloads/"):])
+        m = RS_ROUND.match(path)
+        if m and m.group(1) in self._board_ids():
+            if m.group(2):  # the .tas file
+                f = bdir / "tas" / f"{m.group(1)}.tas"
+                if f.is_file():
+                    return Response(200, f.read_bytes(), "application/octet-stream",
+                                    [("Content-Disposition", f'attachment; filename="ballrain_{m.group(1)}.tas"'),
+                                     ("Cache-Control", "public, max-age=300")])
+            else:
+                f = bdir / "rounds" / f"{m.group(1)}.json"
+                if f.is_file():
+                    return _plain(self._with_cat(json.loads(f.read_text(encoding="utf-8")), idx))
+        return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
+
+    @staticmethod
+    def _with_cat(e: dict, idx: dict) -> dict:
+        """A round with its category (HS01, ...): pages show the category only."""
+        sp = (idx.get("spots") or {}).get(e.get("task"), {})
+        return {**e, "category": sp.get("category")}
 
     def _auth(self, headers, client):
         headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -320,11 +428,11 @@ class PlayApp:
         m = re.match(r"BallrainPlay/(\d+)\.(\d+)\.(\d+)", user_agent or "")
         if latest and m and tuple(int(x) for x in m.groups()) < latest:
             lv = ".".join(map(str, latest))
-            notice.insert(0, f"有新版本 {lv}（你在用 {'.'.join(m.groups())}），请到 {self.cfg.public_base_url}{PATH}/guide 下载更新"
+            notice.insert(0, f"有新版本 {lv}（你在用 {'.'.join(m.groups())}），请到 {self.cfg.public_base_url}{RS_PAGE}/guide 下载更新"
                              "（输入 h 打开）。解压到新文件夹即可，登录和游戏副本不用重来。")
         # "stretches": the same list for 0.1.0 clients
         return _json("tasks", tasks=items, stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN,
-                     guide_url=f"{self.cfg.public_base_url}{PATH}/guide", notice=notice,
+                     guide_url=f"{self.cfg.public_base_url}{RS_PAGE}/guide", notice=notice,
                      latest_version=".".join(map(str, latest)) if latest else None)
 
     def me(self, acct, body: bytes | None) -> Response:
@@ -338,37 +446,9 @@ class PlayApp:
         return _json("me", forum_id=int(a["forum_id"]), username=a["username"], nickname=a["nickname"],
                      leaderboard=bool(a["leaderboard"]))
 
-    def board(self, path: str) -> Response:
-        """The public leaderboard: static page files (tools/play/board_web), the board data the scorer writes
-        (runtime/play/board), a round or its .tas only when the current index lists it (opted-out players vanish)."""
-        bdir = self.cfg.data_dir / "board"
-        rest = path[len(LB):]
-        if rest in STATIC:
-            name, ctype = STATIC[rest]
-            f = REPO / "tools/play/board_web" / name
-            if f.is_file():
-                body = f.read_bytes()
-                if name == "index.html":  # the CDN keeps scripts a day: their URLs carry a content hash
-                    body = body.replace(b"__V__", self._web_hash().encode())
-                return Response(200, body, ctype, [("Cache-Control", "no-cache"), ("Content-Security-Policy", BOARD_CSP),
-                                                             ("X-Content-Type-Options", "nosniff")])
-        if rest in ("/api/index.json", "/api/geom_l1.json", "/api/buffer.json"):
-            f = bdir / rest[len("/api/"):]
-            if f.is_file():
-                return Response(200, f.read_bytes(), "application/json; charset=utf-8", [("Cache-Control", "no-cache")])
-        m = LB_ROUND.match(path) or LB_TAS.match(path)
-        if m and m.group(1) in self._board_ids():
-            if path.endswith(".json"):
-                f, ctype, extra = bdir / "rounds" / f"{m.group(1)}.json", "application/json; charset=utf-8", []
-            else:
-                f, ctype = bdir / "tas" / f"{m.group(1)}.tas", "application/octet-stream"
-                extra = [("Content-Disposition", f'attachment; filename="ballrain_{m.group(1)}.tas"')]
-            if f.is_file():
-                return Response(200, f.read_bytes(), ctype, [("Cache-Control", "public, max-age=300")] + extra)
-        return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
-
     @staticmethod
     def _web_hash() -> str:
+        """Content hash of the page scripts, in their URLs (the CDN keeps scripts a day)."""
         return hashlib.sha256(b"".join((REPO / "tools/play/board_web" / n).read_bytes()
                                        for n in ("app.js", "style.css"))).hexdigest()[:12]
 
@@ -414,7 +494,7 @@ class PlayApp:
         items = self.downloads()
         if not items:
             return '<p>下载暂时不可用。</p>'
-        btn = "".join(f'<a class="mbtn" href="{PATH}/download/{_h.escape(n)}" download><span>下载 {_h.escape(DL_NAMES[e])}</span></a>'
+        btn = "".join(f'<a class="mbtn" href="{RS_API}/downloads/{_h.escape(n)}" download><span>下载 {_h.escape(DL_NAMES[e])}</span></a>'
                       for e, n, v, b, h in items)
         rows = "".join(f'<tr><td><code>{_h.escape(n)}</code></td><td class="num">{b / 1e6:.1f} MB</td>'
                        f'<td><code>{h[:16]}…</code></td></tr>' for e, n, v, b, h in items)

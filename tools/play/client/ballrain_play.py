@@ -42,9 +42,9 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.13"
+VERSION = "0.1.14"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
-API = "/v1/game"
+API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
 DELTA = np.float32(3.7878787517547607)
 
@@ -111,7 +111,8 @@ class Api:
         if auth and self.token:
             h["Authorization"] = f"Bearer {self.token}"
         h.update(headers or {})
-        req = urllib.request.Request(self.base + API + path, data=body, method=method, headers=h)
+        url = self.base + (path if path.startswith("/v1/") else API + path)  # /v1/oauth/login is shared with other services
+        req = urllib.request.Request(url, data=body, method=method, headers=h)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = r.read(8 << 20)
@@ -132,7 +133,7 @@ class Api:
 
 
 def login(api: Api) -> str:
-    o = api.post_json("/login", {"type": "login_start", "client_version": VERSION}, auth=False)
+    o = api.post_json("/v1/oauth/login", {"type": "login_start", "client_version": VERSION}, auth=False)
     if o.get("type") != "login_started":
         raise ServerError(f"登录失败：{o}")
     say("")
@@ -146,7 +147,7 @@ def login(api: Api) -> str:
     t_end = time.time() + float(o.get("expires_in_s", 600))
     while time.time() < t_end:
         time.sleep(float(o.get("poll_s", 2)))
-        r = api.post_json("/login", {"type": "login_poll", "login_id": o["login_id"], "poll_secret": o["poll_secret"]},
+        r = api.post_json("/v1/oauth/login", {"type": "login_poll", "login_id": o["login_id"], "poll_secret": o["poll_secret"]},
                           auth=False)
         st = r.get("status")
         if st == "ok":
@@ -725,7 +726,7 @@ def main() -> int:
     # 3. menu
     while True:
         try:
-            m = api._req("GET", "/tasks")
+            m = api._req("GET", "/categories")
         except ServerError as e:
             say(f"读不到任务列表：{e}")
             if "token" in str(e).lower() or "令牌" in str(e):
@@ -753,7 +754,7 @@ def main() -> int:
         try:
             me = api._req("GET", "/me")
             lb = bool(me.get("leaderboard"))
-            say(f"接力榜：{'上榜' if lb else '不上榜'}（输入 s 切换；榜单在 {DEFAULT_SERVER}/leaderboard）")
+            say(f"动态起步排行榜：{'上榜' if lb else '不上榜'}（输入 s 切换；榜单在 {DEFAULT_SERVER}/rollingstart）")
         except ServerError:
             me, lb = None, None
         say("任务列表（第 1 关）：选一个来玩")
@@ -773,9 +774,9 @@ def main() -> int:
             continue
         if v.lower() == "s" and me is not None:
             try:
-                r = api.post_json("/me", {"type": "me_update", "leaderboard": not lb})
-                say("已设为上榜：你的局会出现在接力榜上（显示论坛昵称和用户名）。" if r.get("leaderboard")
-                    else "已设为不上榜：你的局和名字不会出现在接力榜上（约 1 分钟内生效）。")
+                r = api._req("PATCH", "/me", json.dumps({"leaderboard": not lb}).encode("utf-8"))
+                say("已设为上榜：你的局会出现在排行榜上（显示论坛昵称和用户名）。" if r.get("leaderboard")
+                    else "已设为不上榜：你的局和名字不会出现在排行榜上（约 1 分钟内生效）。")
             except ServerError as e:
                 say(f"没改成：{e}")
             continue

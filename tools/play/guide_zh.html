@@ -3,29 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>怎么玩 · Ballrain 接力</title>
+<title>怎么玩 · Ballrain 动态起步</title>
 <link rel="icon" href="/assets/ball.png">
-<link rel="stylesheet" href="/leaderboard/style.css?v=__V__">
+<link rel="stylesheet" href="/rollingstart/static/style.css?v=__V__">
 </head>
 <body>
 <div class="wrap">
   <header class="top">
     <div class="brand">
-      <a class="title" href="/leaderboard">BALLRAIN 接力</a>
+      <a class="title" href="/rollingstart">BALLRAIN 动态起步</a>
       <div class="sub">怎么玩 · 从放下的地方接手，玩到飞船。</div>
     </div>
     <nav class="menu">
-      <a class="mbtn" href="/leaderboard"><span>榜单</span></a>
-      <a class="mbtn" href="/leaderboard#recent"><span>最近</span></a>
-      <a class="mbtn on" href="/v1/game/guide"><span>怎么玩</span></a>
+      <a class="mbtn" href="/rollingstart"><span>榜单</span></a>
+      <a class="mbtn" href="/rollingstart/recent"><span>最近</span></a>
+      <a class="mbtn on" href="/rollingstart/guide"><span>怎么玩</span></a>
     </nav>
   </header>
 
   <section class="sec doc">
-    <h2 class="plank"><span>接力是什么</span></h2>
+    <h2 class="plank"><span>动态起步是什么</span></h2>
     <div class="stone">
       <p>玩法：<b>从放下的地方接手</b>。每局把球放在关卡里的某个位置（比如 U 形弯入口），从那一帧起交给你，你按正常速度玩到飞船。
-         每一局都会自动上传，服务端重放核对后按官方结算成绩上<a href="/leaderboard">接力榜</a>。</p>
+         每一局都会自动上传，服务端重放核对后按官方结算成绩上<a href="/rollingstart">排行榜</a>。</p>
       <p>目前开放：<b>HS01</b>。</p>
     </div>
   </section>
@@ -86,7 +86,7 @@
             在游戏设置里改过按键的，用你改过的那套。</td></tr>
         <tr><th><kbd>F5</kbd></th><td>放弃这一局，换一个新的交接点重来（这一局也会上传）。</td></tr>
         <tr><th><kbd>F10</kbd></th><td>结束，回任务列表。</td></tr>
-        <tr><th>任务列表里</th><td><kbd>h</kbd> 打开这份说明，<kbd>s</kbd> 切换上不上接力榜，<kbd>g</kbd> 只打开游戏调设置（按键、声音、画面；不交接、不上传）。</td></tr>
+        <tr><th>任务列表里</th><td><kbd>h</kbd> 打开这份说明，<kbd>s</kbd> 切换上不上排行榜，<kbd>g</kbd> 只打开游戏调设置（按键、声音、画面；不交接、不上传）。</td></tr>
       </table>
       <div class="callout warn"><b>按键是全局读取的</b>：游戏窗口不用点，焦点在哪都能玩。但也因此，<b>玩的时候别在别的程序里打字</b>，那些按键同样会被读进游戏。</div>
       <div class="callout">每局放下的位置是随机的；同一个位置每次的状态（速度、方向）也不完全一样，这是正常的。交接后先看清自己在哪。</div>
@@ -94,13 +94,13 @@
   </section>
 
   <section class="sec doc">
-    <h2 class="plank"><span>接力榜和记录</span></h2>
+    <h2 class="plank"><span>排行榜和记录</span></h2>
     <div class="stone">
       <ul>
         <li>每局结束后自动上传：每一帧的球位置、速度、按键、视角、计时，加一个可以直接回放的 <code>.tas</code>，以及游戏文件的校验值。</li>
-        <li>服务端会重放每一局核对，成绩取官方结算（HS、分数、命、终点小球、SR）。过关、核对通过、正常速度的局进<a href="/leaderboard">接力榜</a>，
+        <li>服务端会重放每一局核对，成绩取官方结算（HS、分数、命、终点小球、SR）。过关、核对通过、正常速度的局进<a href="/rollingstart">排行榜</a>，
             每人只显示最好的一局；所有局都能在你的记录页看到。</li>
-        <li><b>接力榜是公开的</b>：会显示你的论坛昵称和用户名、每一局的轨迹、按键和 <code>.tas</code>。不想上榜：在任务列表里输入 <kbd>s</kbd> 回车，
+        <li><b>排行榜是公开的</b>：会显示你的论坛昵称和用户名、每一局的轨迹、按键和 <code>.tas</code>。不想上榜：在任务列表里输入 <kbd>s</kbd> 回车，
             你的局和名字约 1 分钟内从榜上消失（需要 0.1.5 或更新的版本）。</li>
         <li>不包含你电脑上的路径或 Windows 用户名。服务端只保存你的论坛 ID、用户名和昵称，不保存邮箱。</li>
         <li>本机也留一份：<code>%USERPROFILE%\.ballrain\play\runs</code>。没传上去的（比如断网）在 <code>outbox</code>，下次启动自动补传。</li>

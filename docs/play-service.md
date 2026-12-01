@@ -7,28 +7,51 @@
 
 | 部分 | 位置 | 说明 |
 |---|---|---|
-| 服务端 | `ballrain/play/server.py` | `python -m ballrain.play.server serve`，本机 127.0.0.1:8097，隧道路径 `https://ballrain.swung0x48.com/v1/game/*` |
+| 服务端 | `ballrain/play/server.py` | `python -m ballrain.play.server serve`，本机 127.0.0.1:8097，隧道转发 `/rollingstart*`、`/v1/rollingstart/*`、`/v1/oauth*`，还有旧的 `/v1/game/*`、`/leaderboard*` |
 | 交接前缀 | `tools/play/make_lives.py` | 冻结检查点在无头引擎（contact-pressure，球序 retail）里从 TAS 第 968 帧开到 s ≥ S，存每条命的按键；或者 TAS 前 K 帧 |
 | 滚动更新 | `tools/play/keeper.py` | 常驻：每个任务保持若干条当前检查点、没发出去过的交接，用旧了的和旧检查点的退役（见下） |
 | 玩家端 | `tools/play/client/ballrain_play.py` | 登录、复制游戏、菜单、回放 + 核对交接点、键盘接管、记录、上传 |
 | 打包 | `tools/play/build_package.py` | 自带 Python 运行时的文件夹 + zip（`runtime/play/dist/`） |
 | 端到端测试 | `tools/play/e2e_local.py` | 假论坛 + 本机服务端（8197 端口，隧道不转发）+ 干净文件夹里的包，环境变量清空 |
 
-## 接口（`/v1/game`，登录在 `/v1/oauth`）
+## 地址（玩法名「动态起步」：页面在 `/rollingstart`，接口在 `/v1/rollingstart`，登录在 `/v1/oauth`）
+
+页面和接口分开（用户 2026-11-30 定）：接口按 RESTful 资源命名，不带 `.json` 后缀；下载的文件（`.tas`、`.zip`、`.7z`）保留后缀。
+
+页面（公开，同一个 `index.html`，脚本按路径画）：
+
+- `/rollingstart`：每个类别的榜单（HS01 ……）和残局缓冲条；`/rollingstart/recent`：最近的记录；
+  `/rollingstart/players/<论坛 ID>`：一个玩家的全部记录；`/rollingstart/rounds/<id>`：一局（俯视图 + 2D 回放、速度、按键、分段）。
+- `/rollingstart/guide`：完整使用说明（含下载区）。默认 `tools/play/guide_zh.html`，有 `runtime/play/guide.html` 时用后者（改了立即生效）。
+- `/rollingstart/static/{app.js,style.css}`：页面用 `?v=<内容哈希>` 引用（Cloudflare 会把缓存改成一天）。
+
+玩家端接口（令牌）：
 
 - 登录：`GET/POST /v1/oauth/login`（登录页；`POST` 是 login_start / login_poll，0.1.x 客户端发到 `/v1/game/login`，同样有效），
   `GET /v1/oauth` 是论坛 OAuth 的回调地址。和算力池网关同一套论坛 OAuth 登录代码（`PoolApp.PATH` / `CALLBACK_PATH`），
   但账号和令牌存在 `runtime/play/state.sqlite3`，和算力池令牌互不影响。
   论坛应用只需登记一个回调地址：`https://ballrain.swung0x48.com/v1/oauth`（用户 2026-11-30 定的统一地址）。
   算力池网关以后重开时，它的登录也要改到这个地址（现在它还用 `/pool/oauth/callback`，网关没在运行）。
-- `GET /v1/game/tasks`（令牌）：玩家看到的只有类别：目标 + 关卡，HS01、SR01、HS02……（id 就是名字），附现成交接数；具体从哪个交接点开始（`tasks.json` 的任务）不列出，每次 completions 由服务端按 `weight`（默认 1）随机抽一个。旧客户端发任务 id 也仍然有效。
-- `POST /v1/game/completions`（令牌）：`{"protocol": 1, "type": "completion_request", "task": id}`（0.1.0 发 `stretch`）→ 这个任务的一个交接：
+- `GET /v1/rollingstart/categories`：玩家看到的只有类别：目标 + 关卡，HS01、SR01、HS02……（id 就是名字），附现成交接数；
+  具体从哪个交接点开始（`tasks.json` 的任务）不列出，每次 completions 由服务端按 `weight`（默认 1）随机抽一个。
+  附 `guide_url`、`notice`（`tasks.json` 的 `notice` 加上按 User-Agent 判断的新版本提醒）、`latest_version`。
+- `POST /v1/rollingstart/completions`：`{"protocol": 1, "type": "completion_request", "task": 类别}` → 一个交接：
   前缀帧（zlib + base64）、sha256、交接点球位置 `expect_pos`、容差、回放次数、速度、倒数。前缀是哪一种（模型的命 / TAS）由服务端决定，
-  请求进来时不生成任何东西：从这个任务现成的命里取被发出次数最少的一条（`life_served` 表计数）。
-- `GET /v1/game/download/<BallrainPlay-x.y.z-windows-x64.zip|.7z>`（公开）：`runtime/play/downloads/` 里的试玩包；说明页的“下载”一节列出每种格式最新的一个（版本、大小、sha256）。`build_package.py --publish` 打 zip 和 7z（7z 的文件名一律 UTF-8，避免乱码）并放进去。
-- `GET /v1/game/guide`（公开）：完整使用说明。默认是 `tools/play/guide_zh.html`，有 `runtime/play/guide.html` 时用后者（改了立即生效）；任务列表带 `guide_url`，客户端 0.1.4 起在列表上方显示链接，输入 h 打开。`tasks.json` 的 `notice`（字符串列表）会显示在列表上方，用来发通知。包里的 `说明.html` 只剩上手步骤，其余都在线上。
-- `POST /v1/game/records`（令牌，`X-Completion-Id`）：一局的 zip（`round.npz`、`round.json`、`round.tas`），存到
+  请求进来时不生成任何东西：从抽到的任务现成的命里取被发出次数最少、检查点最新的一条（`life_served` 表计数）。
+- `POST /v1/rollingstart/records`（`X-Completion-Id`）：一局的 zip（`round.npz`、`round.json`、`round.tas`），存到
   `runtime/play/records/<论坛 ID>/`，`runtime/play/records.jsonl` 记一行。服务端不解压。
+- `GET /v1/rollingstart/me`、`PATCH /v1/rollingstart/me` `{"leaderboard": true | false}`：上不上排行榜（默认上）。
+
+公开接口：
+
+- `GET /v1/rollingstart/buffer`：残局缓冲（每个类别现成数 / 目标、百分比、生成速度）；`/leaderboard`：每个类别的榜单；
+  `/players`；`/rounds`（`?player=<论坛 ID>`）；`/rounds/<id>`：一局的全部数据；`/rounds/<id>.tas`：这一局的 TAS 文件；
+  `/levels/1/geometry`：俯视图用的第 1 关几何。数据由 `tools/play/scorer.py` 写在 `runtime/play/board/`，只有索引里列着的局才能取。
+- `GET /v1/rollingstart/downloads/<BallrainPlay-x.y.z-windows-x64.zip|.7z>`：`runtime/play/downloads/` 里的试玩包；说明页的“下载”一节列出每种格式最新的一个（版本、大小、sha256）。`build_package.py --publish` 打 zip 和 7z（7z 的文件名一律 UTF-8，避免乱码）并放进去。
+
+旧地址（0.1.x 客户端和旧链接）：`/leaderboard*` → 301 `/rollingstart`（`#r=` / `#p=` / `#recent` 由页面脚本换成新路径），
+`/v1/game/guide` → `/rollingstart/guide`，`/v1/game/download/X` → `/v1/rollingstart/downloads/X`，`/v1/game` → `/rollingstart`；
+`/v1/game/{tasks,stretches,completions,records,me}` 照旧可用，等 0.1.13 及更早的客户端没人用了再删。
 
 ## 服务端数据（`runtime/play/`，不进 git：前缀都以 HS01_4740 TAS 的帧开头）
 
@@ -38,7 +61,7 @@
   `policy_from`、`label`（无头标签 hlw-64..68）、`fresh`（保持多少条当前检查点、还没发出去的命，默认 10）、`max_served`（发出这么多次后退役，
   默认 3）、`max_lives`（索引上限，默认 60）。`keeper.py` 每分钟一轮、一次只跑一个引擎、各任务轮流每轮最多生成 3 条；
   退役的条目立即离开 index.json，文件 10 分钟后才移到 `retired/`（正在读旧索引的请求还能读到文件）；任务至少留一条。
-- 换模型、换交接点、加段落：重新跑 `make_lives.py`、改 `stretches.json`，玩家端不用更新。
+- 换模型、换交接点、加任务：改 `tasks.json`（keeper 自己生成），玩家端不用更新。
 
 ## 玩家端
 

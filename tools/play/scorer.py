@@ -1,5 +1,5 @@
 """Leaderboard scorer for the play service: verifies uploaded rounds by replaying them in our own retail copy and builds
-the public board data (runtime/play/board/) that ballrain.play.server serves under /leaderboard.
+the public board data (runtime/play/board/) that ballrain.play.server serves under /v1/rollingstart (pages: /rollingstart).
 
 Every round in runtime/play/records.jsonl is scored once (board/scored.json keeps the outcome):
 1. Trust checks on what the client uploaded: the first prefix_frames frames of round.tas must hash to the prefix the
