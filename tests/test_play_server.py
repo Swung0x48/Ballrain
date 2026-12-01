@@ -166,3 +166,23 @@ def test_keeper_retires(tmp_path, monkeypatch):
     assert left == ["2.bin", "3.bin"]  # the served-out life 4 and the old checkpoint's 0, 1 retired
     keeper.sweep(d, 0.0)
     assert sorted(p.name for p in (d / "retired").iterdir()) == ["0.bin", "1.bin", "4.bin"]
+
+
+def test_board_routes(play):
+    app, _ = play
+    b = app.cfg.data_dir / "board"
+    (b / "rounds").mkdir(parents=True)
+    (b / "tas").mkdir()
+    (b / "rounds" / "abcdefgh12.json").write_text('{"id": "abcdefgh12"}', encoding="utf-8")
+    (b / "rounds" / "hidden0001.json").write_text('{"id": "hidden0001"}', encoding="utf-8")
+    (b / "tas" / "abcdefgh12.tas").write_bytes(b"tas")
+    (b / "index.json").write_text(json.dumps({"history": [{"id": "abcdefgh12"}]}), encoding="utf-8")
+    page = call(app, "GET", "/leaderboard")
+    assert page.status == 200 and "script-src 'self'" in dict(page.headers)["Content-Security-Policy"]
+    assert call(app, "GET", "/leaderboard/app.js").status == 200
+    assert call(app, "GET", "/leaderboard/api/index.json").status == 200
+    assert call(app, "GET", "/leaderboard/api/round/abcdefgh12.json").body == b'{"id": "abcdefgh12"}'
+    assert call(app, "GET", "/leaderboard/tas/abcdefgh12.tas").body == b"tas"
+    assert call(app, "GET", "/leaderboard/api/round/hidden0001.json").status == 404  # not in the index (opted out)
+    assert call(app, "GET", "/leaderboard/api/round/..%2Fx.json").status == 404
+    assert call(app, "POST", "/leaderboard/api/index.json").status == 405

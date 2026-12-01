@@ -41,11 +41,12 @@
 </head>
 <body>
 <main>
-<h1>Ballrain 试玩工具</h1>
-<p class="sub">第 1 关交接试玩 · 这份说明在服务端，随时更新</p>
+<h1>Ballrain 接力</h1>
+<p class="sub">第 1 关 · 这份说明在服务端，随时更新</p>
 
-<p>我们在训练一个玩 Ballance 第 1 关的 AI（Ballrain）。这个工具把你送到 AI 开到的某个位置（比如 U 形弯入口），
-从那一帧起交给你，按正常速度玩完这一段。你玩的每一局都会逐帧记下来，自动上传，作为 AI 学新路线的示范。</p>
+<p>和 AI 接力跑 Ballance：AI（Ballrain）先开到关卡里的某个位置（比如 U 形弯入口），从那一帧起交给你，
+你按正常速度玩到飞船。每一局都会自动上传，核对后按官方结算成绩上
+<a href="https://ballrain.swung0x48.com/leaderboard">接力榜</a>。</p>
 
 <h2>需要准备</h2>
 <ul>
@@ -85,7 +86,7 @@
           别丢命；在这个前提下越快越好。结算画面的分数就是成绩。</li>
       <li><b>【SR】竞速</b>：只比到达飞船的时间，收集物可以不管。</li>
     </ul>
-    交接点是 AI 按这个目标开出来的，你走另一种目标的线，记录对我们的用处就小了。</li>
+    榜单按这个目标排名：HS 任务按结算 HS 排，SR 任务按 SR 排。</li>
   <li>游戏窗口会自动打开，快速回放到交接点（10–40 秒，这时不用动）。然后命令行窗口显示
       <code>准备 ... 2</code>、<code>准备 ... 1</code>、<code>开始！</code>。</li>
   <li>“开始！”之后就由你操作，游戏按正常速度运行。</li>
@@ -105,10 +106,14 @@
 <div class="note">同一个任务每次的交接点不完全一样：AI 每次开得不一样，服务端也会随着 AI 的更新不断换新的交接点。这是故意的，
 你看到的就是 AI 真实会走到的状态。</div>
 
-<h2>记录和隐私</h2>
+<h2>接力榜和记录</h2>
 <ul>
-  <li>每局结束后自动上传到 <code>ballrain.swung0x48.com</code>。上传的内容是：每一帧的球位置、速度、按键、视角、接触数、计时，
+  <li>每局结束后自动上传到 <code>ballrain.swung0x48.com</code>：每一帧的球位置、速度、按键、视角、接触数、计时，
       加一个可以直接回放的 <code>.tas</code>，以及游戏文件的校验值。</li>
+  <li>服务端会重放每一局核对，成绩取官方结算（HS、分数、命、终点小球、SR）。过关、核对通过、正常速度的局进
+      <a href="https://ballrain.swung0x48.com/leaderboard">接力榜</a>（每个任务每人显示最好的一局）；所有局都能在你的记录页看到。</li>
+  <li><b>接力榜是公开的</b>：会显示你的论坛昵称和用户名、每一局的轨迹、按键和 <code>.tas</code>。
+      不想上榜：在任务列表里输入 <code>s</code> 回车切换成“不上榜”，你的局和名字约 1 分钟内从榜上消失（需要 0.1.5 或更新的版本）。</li>
   <li>不包含你电脑上的路径或 Windows 用户名。服务端只保存你的论坛 ID、用户名和昵称，不保存邮箱。</li>
   <li>本机也留一份：<code>%USERPROFILE%\.ballrain\play\runs</code>。没传上去的（比如断网）在 <code>outbox</code>，下次启动自动补传。</li>
 </ul>
@@ -137,6 +142,7 @@
 <p>删掉这个文件夹和 <code>%USERPROFILE%\.ballrain\play</code> 即可。工具没有改过你原来的游戏，也没有写注册表。</p>
 
 <footer>
+  上传的记录也会用于改进 Ballrain 的 AI。<br>
   第三方软件见 <code>licenses</code> 文件夹：Python（PSF 许可证）、NumPy（BSD）、BML+（MIT）、BallancePlayer（MIT）。
 </footer>
 </main>

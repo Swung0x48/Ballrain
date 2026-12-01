@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -628,6 +628,12 @@ def main() -> int:
         guide = m.get("guide_url")
         if guide:
             say(f"使用说明：{guide}（输入 h 在浏览器里打开）")
+        try:
+            me = api._req("GET", "/me")
+            lb = bool(me.get("leaderboard"))
+            say(f"接力榜：{'上榜' if lb else '不上榜'}（输入 s 切换；榜单在 {DEFAULT_SERVER}/leaderboard）")
+        except ServerError:
+            me, lb = None, None
         say("任务列表（第 1 关）：选一个来玩")
         if not items:
             say("  （服务端暂时没有可玩的任务）")
@@ -638,6 +644,14 @@ def main() -> int:
         if v == "0" or (not v and not sys.stdin.isatty()):
             return 0
         if not v:
+            continue
+        if v.lower() == "s" and me is not None:
+            try:
+                r = api.post_json("/me", {"type": "me_update", "leaderboard": not lb})
+                say("已设为上榜：你的局会出现在接力榜上（显示论坛昵称和用户名）。" if r.get("leaderboard")
+                    else "已设为不上榜：你的局和名字不会出现在接力榜上（约 1 分钟内生效）。")
+            except ServerError as e:
+                say(f"没改成：{e}")
             continue
         if v.lower() == "h" and guide and guide.startswith(("https://", "http://127.0.0.1")):
             try:

@@ -1,0 +1,355 @@
+"""Leaderboard scorer for the play service: verifies uploaded rounds by replaying them in our own retail copy and builds
+the public board data (runtime/play/board/) that ballrain.play.server serves under /leaderboard.
+
+Every round in runtime/play/records.jsonl is scored once (board/scored.json keeps the outcome):
+1. Trust checks on what the client uploaded: the first prefix_frames frames of round.tas must hash to the prefix the
+   server handed out for that completion (completions.prefix_sha); every frame's delta must be the 264 fps delta.
+2. Replay round.tas in the retail copy runtime/play-score-00 (hidden, muted, below normal; made once from a source copy,
+   default human-agent-01; never human-agent-00) with ballrain.dataset.replay_record, which reads the official
+   end-screen HS (points, lives, followers). Verified = no replay error, every frame executed, and the ball position
+   equal (<= 1e-9) at every row the client recorded with a ball (all of them compared). A difference: a new process
+   (retail ball-ball contact order is per process), up to 3 tries.
+3. Scores (HS, points, lives, followers, SR) come only from that replay, never from the client's round.json.
+4. Ranked = verified, finished and played at speed 1 (client-reported, not tamper-proof); others stay in the history.
+
+Outputs (whitelisted fields only, no paths, no IPs): board/rounds/<id>.json (trajectory of the whole run, the hand-over
+index, speed, the player's keys, segment times with the TAS's own), board/tas/<id>.tas, board/index.json (tasks,
+per-player best ranked round, history, reference rows from runtime/play/board_refs.json, players who did not opt out),
+board/geom_l1.json (level outlines from the dashboard cache). The index is rebuilt every pass (opt-outs take effect
+within a pass).
+
+    .venv/Scripts/python.exe tools/play/scorer.py [--every 60] [--once]
+Log: runtime/play/scorer.log.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import re
+import shutil
+import sqlite3
+import sys
+import time
+import traceback
+import zipfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+import numpy as np  # noqa: E402
+
+DATA = REPO / "runtime/play"
+BOARD = DATA / "board"
+COPY = "play-score-00"
+DELTA = np.float32(3.7878787517547607)
+MARKS = (440, 530, 740, 805, 1040, 1300, 1460, 1525, 1640, 1662, 1723, 1830, 1960, 2040, 2300, 2387)
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+STEP = 4  # trajectory points every 4 frames (66 per second of game time)
+OFFLINE_DIST = 15.0  # a projection this far from the reference line (or a reacquire jump) marks a shortcut segment
+TZ = "UTC-4"
+
+
+def log(msg: str) -> None:
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    with (DATA / "scorer.log").open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def ensure_copy(source: Path) -> None:
+    from ballrain import instances
+    dst = instances.runtime_dir() / COPY
+    if (dst / "Bin" / "Player.exe").is_file():
+        return
+    if "human-agent-00" in str(source):
+        raise SystemExit("never copy from human-agent-00")
+    log(f"making the scorer's game copy {COPY} from {source.name}")
+    shutil.copytree(source, dst, ignore=shutil.ignore_patterns("*.log", "TASRecords", "probe"))
+
+
+def db_rows(sql: str, args=()) -> list:
+    con = sqlite3.connect(f"file:{(DATA / 'state.sqlite3').as_posix()}?mode=ro", uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        return con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+
+
+def replay(tas_path: Path, work: Path, tries: int = 3):
+    """(meta, trajectory, try index) of the first replay whose positions match, or of the last try."""
+    from ballrain import instances
+    from ballrain.client import GameLauncher
+    from ballrain.dataset import record_trajectory, replay_record
+    instances.LAUNCH_RECIPE = instances.launch_direct
+    out = None
+    for j in range(tries):
+        meta = replay_record(tas_path, work, copy=COPY, level=1, name=f"try{j}", trace=False,
+                             launcher=GameLauncher(COPY, recipe=instances.launch_direct))
+        tr = record_trajectory(work / f"try{j}", 1) if meta.get("error") is None else None
+        out = (meta, tr, j)
+        yield out
+
+
+def check_positions(tr, npz) -> tuple[int, int, float]:
+    """(rows compared, rows the client recorded with a ball, max |difference|)."""
+    idx = {int(f): i for i, f in enumerate(tr["frames_done"])}
+    n = want = 0
+    dev = 0.0
+    for k in range(len(npz["frames_done"])):
+        if not npz["ball_found"][k] or not np.isfinite(npz["ball_pos"][k]).all():
+            continue
+        want += 1
+        i = idx.get(int(npz["frames_done"][k]))
+        if i is None or not np.isfinite(tr["pos"][i]).all():
+            continue
+        n += 1
+        dev = max(dev, float(np.max(np.abs(tr["pos"][i] - npz["ball_pos"][k]))))
+    return n, want, dev
+
+
+def segments(tr, k0: int, path) -> list:
+    """Player-part segment times on the reference line (frames, then seconds at 264 fps), with the TAS's own time;
+    offline = some projection in the segment lay farther than OFFLINE_DIST from the line or jumped (a shortcut)."""
+    from ballrain.path import PathFollower
+    fol = PathFollower(path)
+    fd, P, sec = tr["frames_done"], tr["pos"], tr["sector"]
+    s_max, cross, far = -1.0, {}, []
+    s0 = None
+    for i in range(len(fd)):
+        if fd[i] < k0 or not np.isfinite(P[i]).all():
+            continue
+        r = fol.update(P[i], int(sec[i]) if sec[i] > 0 else None)
+        s = float(r["s"])
+        if s0 is None:
+            s0 = s
+        if r["dist"] > OFFLINE_DIST or r["mode"] in ("reacquire", "window_empty"):
+            far.append(s)
+        if s > s_max:
+            for m in MARKS:
+                if s_max < m <= s and m not in cross and m > s0:
+                    cross[m] = int(fd[i])
+            s_max = s
+    tas = {m: float(np.interp(m, path.cum, path.t_ms)) / 1000.0 for m in MARKS} if path.t_ms is not None else {}
+    out = []
+    for m0, m1 in zip(MARKS, MARKS[1:]):
+        if m0 in cross and m1 in cross:
+            out.append({"s0": m0, "s1": m1, "t": round((cross[m1] - cross[m0]) * float(DELTA) / 1000.0, 3),
+                        "tas": round(tas[m1] - tas[m0], 3) if tas else None,
+                        "offline": any(m0 <= s <= m1 for s in far)})
+    return out
+
+
+def keys_rle(keys) -> list:
+    """[[frame offset from the hand-over, key bits], ...] at each change (the player's part)."""
+    out, last = [], None
+    for i, k in enumerate(keys):
+        k = int(k)
+        if k != last:
+            out.append([i, k])
+            last = k
+    return out
+
+
+def score_one(r: dict, path, tasks: dict) -> dict:
+    """Score one record; returns the scored.json entry (status + public round fields)."""
+    from ballrain import tas
+    rid = r["record_id"]
+    z = zipfile.ZipFile(DATA / r["file"])
+    j = json.loads(z.read("round.json"))
+    npz = np.load(io.BytesIO(z.read("round.npz")))
+    work = DATA / "board-work" / rid
+    work.mkdir(parents=True, exist_ok=True)
+    tasf = work / "round.tas"
+    tasf.write_bytes(z.read("round.tas"))
+    frames = tas.load(tasf)
+    comp = db_rows("SELECT prefix_sha, stretch FROM completions WHERE completion_id = ?", (r["completion_id"],))
+    k = int(j.get("handover_frame") or npz["frames_done"][0])
+    base = {"id": rid, "status": "rejected"}
+    if not comp:
+        return {**base, "why": "unknown completion"}
+    pref = tas.frames_to_bytes(frames[:k])
+    if hashlib.sha256(pref).hexdigest() != comp[0]["prefix_sha"] or len(frames) < k:
+        return {**base, "why": "prefix differs from the hand-over the server gave"}
+    if not np.all(frames["delta"] == DELTA):
+        return {**base, "why": "frame deltas are not 264 fps"}
+    best = None
+    for meta, tr, t_i in replay(tasf, work):
+        if tr is None:
+            best = (meta, tr, t_i, (0, 1, float("inf")))
+            continue
+        chk = check_positions(tr, npz)
+        best = (meta, tr, t_i, chk)
+        if chk[0] == chk[1] and chk[2] <= 1e-9 and meta.get("executed_frames") == len(frames):
+            break
+    meta, tr, t_i, (n, want, dev) = best
+    verified = (tr is not None and meta.get("error") is None and meta.get("executed_frames") == len(frames)
+                and n == want and dev <= 1e-9)
+    task = tasks.get(r.get("task"), {})
+    goal = r.get("goal") or task.get("goal")
+    finished = meta.get("levelfinish_frame") is not None
+    speed = float(j.get("speed", 1.0))
+    entry = {"id": rid, "status": "verified" if verified else "unverified", "time": r["time"], "forum_id": int(r["forum_id"]),
+             "task": r.get("task"), "goal": goal, "end": "过关" if finished else end_name(j.get("end")),
+             "finished": finished, "speed": speed, "ranked": bool(verified and finished and speed == 1.0),
+             "hs": meta.get("hs") if finished else None, "points": meta.get("hs_points_end") if finished else None,
+             "lives": meta.get("hs_lives_end") if finished else None,
+             "followers": meta.get("hs_followers") if finished else None,
+             "sr": round(meta["sr_ms"] / 1000.0, 3) if finished and meta.get("sr_ms") else None,
+             "handover_frame": k, "handover_sr": round(float(npz["sr_ms"][0]) / 1000.0, 3),
+             "player_frames": int(len(frames) - k), "replay": {"compared": n, "of": want, "max_dev": dev, "try": t_i}}
+    if entry["sr"] is not None:
+        entry["player_s"] = round(entry["sr"] - entry["handover_sr"], 3)
+    else:
+        entry["player_s"] = round(entry["player_frames"] * float(DELTA) / 1000.0, 3)
+    if tr is not None:
+        fd, P = tr["frames_done"], tr["pos"]
+        ok = np.isfinite(P).all(1)
+        sel = np.flatnonzero(ok)
+        sel = sel[(fd[sel] % STEP == 0) | (fd[sel] == k)]
+        pts = P[sel]
+        t = fd[sel] * float(DELTA) / 1000.0
+        dxz = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 2]))
+        sp = np.concatenate([[0.0], dxz / np.maximum(np.diff(t), 1e-6)])
+        ki = int(np.searchsorted(fd[sel], k))
+        entry["traj"] = {"step_frames": STEP, "frame0": int(fd[sel][0]) if len(sel) else 0,
+                         "f": [int(x) for x in fd[sel]], "x": [round(float(v), 2) for v in pts[:, 0]],
+                         "y": [round(float(v), 2) for v in pts[:, 1]], "z": [round(float(v), 2) for v in pts[:, 2]],
+                         "speed": [round(float(v), 2) for v in sp], "handover_index": ki}
+        entry["segments"] = segments(tr, k, path)
+    keys = frames["keys"][k:]
+    entry["keys"] = keys_rle(keys)
+    shutil.copyfile(tasf, BOARD / "tas" / f"{rid}.tas")
+    shutil.rmtree(work, ignore_errors=True)  # the replay dirs (raw observations) are not kept
+    return entry
+
+
+END_NAMES = {"BallOff": "掉落", "LevelFinish": "过关", "GameOver": "游戏结束", "restart": "重来", "quit": "退出"}
+
+
+def end_name(e) -> str:
+    e = str(e or "")
+    if e.startswith("game_lost") or e.startswith("ended"):
+        return "游戏关闭"
+    return END_NAMES.get(e, e or "?")
+
+
+def build_index(scored: dict, tasks_t: dict) -> dict:
+    players = {}
+    for a in db_rows("SELECT forum_id, username, nickname, leaderboard FROM accounts"):
+        if a["leaderboard"]:
+            players[int(a["forum_id"])] = {"forum_id": int(a["forum_id"]), "username": a["username"],
+                                           "nickname": a["nickname"]}
+    refs_f = DATA / "board_refs.json"
+    refs = json.loads(refs_f.read_text(encoding="utf-8")) if refs_f.is_file() else {}
+    rounds = [e for e in scored.values() if e.get("status") in ("verified", "unverified") and e["forum_id"] in players]
+    tasks = []
+    for t in tasks_t["tasks"]:
+        g = t.get("goal")
+        mine = [e for e in rounds if e["task"] == t["id"] and e["ranked"]]
+        best = {}
+        for e in mine:
+            key = (-(e["hs"] or 0), e["sr"] or 1e9) if g == "HS" else (e["sr"] or 1e9, -(e["hs"] or 0))
+            if e["forum_id"] not in best or key < best[e["forum_id"]][0]:
+                best[e["forum_id"]] = (key, e)
+        board = [summary(e) for _, e in sorted(best.values(), key=lambda x: x[0])]
+        if not board and not any(e["task"] == t["id"] for e in rounds) and not t.get("enabled", True):
+            continue
+        tasks.append({"id": t["id"], "name": t["name"], "goal": g, "where": t.get("where", ""),
+                      "board": board, "refs": refs.get(g, [])})
+    history = [summary(e) for e in sorted(rounds, key=lambda e: e["time"], reverse=True)]
+    return {"version": 1, "updated": time.strftime("%Y-%m-%d %H:%M"), "tz": TZ, "tasks": tasks,
+            "players": list(players.values()), "history": history}
+
+
+def summary(e: dict) -> dict:
+    keys = ("id", "time", "forum_id", "task", "goal", "end", "finished", "ranked", "status", "speed", "hs", "sr",
+            "player_s", "points", "lives", "followers")
+    return {k: e.get(k) for k in keys}
+
+
+PUBLIC_ROUND = ("id", "time", "forum_id", "task", "goal", "end", "finished", "ranked", "status", "speed", "hs", "points",
+                "lives", "followers", "sr", "handover_frame", "handover_sr", "player_frames", "player_s", "traj",
+                "segments", "keys")
+
+
+def leak_scan(obj) -> None:
+    s = json.dumps(obj, ensure_ascii=False)
+    for needle in (str(Path.home()), str(REPO), Path.home().name, "\\\\", "192.168."):
+        if needle and needle.lower() in s.lower():
+            raise RuntimeError(f"board data would publish {needle!r}")
+
+
+def write_json(p: Path, obj) -> None:
+    leak_scan(obj)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(p)
+
+
+def one_pass(path) -> int:
+    for d in ("rounds", "tas"):
+        (BOARD / d).mkdir(parents=True, exist_ok=True)
+    geom = REPO / "runtime/dashboard/cache/geom_HS01_4740_1_30_344_v2.json"
+    if geom.is_file() and not (BOARD / "geom_l1.json").is_file():
+        shutil.copyfile(geom, BOARD / "geom_l1.json")
+    sf = BOARD / "scored.json"
+    scored = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+    tasks_t = json.loads((DATA / "tasks.json").read_text(encoding="utf-8"))
+    tasks = {t["id"]: t for t in tasks_t["tasks"]}
+    n = 0
+    recs = [json.loads(x) for x in (DATA / "records.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    for r in recs:
+        rid = r["record_id"]
+        if rid in scored or not ID_RE.match(rid):
+            continue
+        try:
+            e = score_one(r, path, tasks)
+        except Exception as ex:  # noqa: BLE001  (logged; retried next pass)
+            log(f"{rid}: {type(ex).__name__}: {ex}\n{traceback.format_exc(limit=4)}")
+            continue
+        if e["status"] in ("verified", "unverified"):
+            write_json(BOARD / "rounds" / f"{rid}.json", {k: e.get(k) for k in PUBLIC_ROUND})
+        scored[rid] = {k: v for k, v in e.items() if k not in ("traj", "keys", "segments")}
+        sf.write_text(json.dumps(scored, ensure_ascii=False, indent=0), encoding="utf-8")
+        log(f"{rid}: {e['status']}{' (' + e['why'] + ')' if e.get('why') else ''} {r.get('task')} "
+            f"hs {e.get('hs')} sr {e.get('sr')} replay {e.get('replay')}")
+        n += 1
+    write_json(BOARD / "index.json", build_index(scored, tasks_t))
+    return n
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--every", type=float, default=60.0)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--source-copy", type=Path, default=REPO / "runtime/human-agent-01")
+    ap.add_argument("--path", type=Path, default=REPO / "benchmarks/refpaths-hs4741/L01.npz")
+    a = ap.parse_args()
+    if sys.platform == "win32":
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)  # below normal; the game copies it starts inherit it
+    import os
+    os.environ.pop("BALLRAIN_VISIBLE", None)  # hidden, muted games (nofocus launcher: never takes the foreground)
+    os.environ.pop("BALLRAIN_AUDIO", None)
+    ensure_copy(a.source_copy)
+    from ballrain.path import ReferencePath
+    path = ReferencePath.load(a.path)
+    log(f"scorer start (copy {COPY}, every {a.every:g} s)")
+    while True:
+        try:
+            one_pass(path)
+        except Exception as e:  # noqa: BLE001
+            log(f"pass failed: {type(e).__name__}: {e}\n{traceback.format_exc(limit=4)}")
+        if a.once:
+            break
+        time.sleep(a.every)
+
+
+if __name__ == "__main__":
+    main()

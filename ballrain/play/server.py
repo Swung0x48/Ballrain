@@ -15,6 +15,10 @@ Public paths (behind the tunnel, under PATH = /v1/game, and the login under OAUT
   request: the prefix is one of the task's prepared lives (the least served one; ballrain.play.keeper keeps a stock of
   fresh lives of the current checkpoint and retires used and outdated ones), or a TAS prefix. 0.1.0 clients send
   "stretch" for "task".
+- GET  /leaderboard (public): the relay leaderboard page (tools/play/board_web) and its data (/leaderboard/api/index.json,
+  /leaderboard/api/round/<id>.json, /leaderboard/api/geom_l1.json, /leaderboard/tas/<id>.tas), written by
+  tools/play/scorer.py into runtime/play/board; a round is served only while the index lists it.
+- GET/POST /v1/game/me (token): the account's leaderboard switch ({"type": "me_update", "leaderboard": bool}).
 - GET  /v1/game/guide: the usage guide (public, HTML), linked from the task list (guide_url); runtime/play/guide.html
   overrides tools/play/guide_zh.html, so the guide changes without a client release. tasks.json "notice": lines the
   client prints above the task list.
@@ -64,6 +68,13 @@ from ballrain.pool.server_store import Store
 
 PATH = "/v1/game"
 OAUTH = "/v1/oauth"
+LB = "/leaderboard"
+STATIC = {"": ("index.html", "text/html; charset=utf-8"), "/": ("index.html", "text/html; charset=utf-8"),
+          "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
+BOARD_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; "
+             "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+LB_ROUND = re.compile(r"^/leaderboard/api/round/([A-Za-z0-9_-]{8,64})\.json$")
+LB_TAS = re.compile(r"^/leaderboard/tas/([A-Za-z0-9_-]{8,64})\.tas$")
 CLIENT_MIN = "0.1.0"
 MAX_RECORD = 16 * 1024 * 1024  # one round: npz ~0.2-1 MB, .tas, json
 MAX_UNZIPPED = 96 * 1024 * 1024
@@ -171,6 +182,7 @@ class PlayApp:
             self.store.db.executescript(PLAY_SCHEMA)
         self.login = LoginApp(self.pcfg, self.store, None, forum or ForumClient(fcfg), clock=clock, log=self.log)
         self.tasks = _Cached(cfg.data_dir / "tasks.json")
+        self._board_index = _Cached(cfg.data_dir / "board" / "index.json")
         self._lives: dict = {}
         self.records_dir = cfg.data_dir / "records"
         self.rng = random.Random()
@@ -188,10 +200,10 @@ class PlayApp:
         inner = self._inner(path)
         if inner is not None:
             return PoolApp.body_limit(method, inner)
-        return {f"{PATH}/completions": JSON_LIMIT, f"{PATH}/records": MAX_RECORD}.get(path, 0)
+        return {f"{PATH}/completions": JSON_LIMIT, f"{PATH}/records": MAX_RECORD, f"{PATH}/me": JSON_LIMIT}.get(path, 0)
 
     def preauth(self, method, path, headers, client=""):
-        if path not in (f"{PATH}/completions", f"{PATH}/records") or self.body_limit(method, path) == 0:
+        if path not in (f"{PATH}/completions", f"{PATH}/records", f"{PATH}/me") or self.body_limit(method, path) == 0:
             return None
         try:
             self._auth(headers, client)
@@ -219,6 +231,14 @@ class PlayApp:
             if u.path == f"{PATH}/records" and method == "POST":
                 _, acct = self._auth(hl, client)
                 return self.record(acct, hl, body)
+            if u.path == f"{PATH}/me" and method in ("GET", "POST"):
+                _, acct = self._auth(hl, client)
+                return self.me(acct, body if method == "POST" else None)
+            if u.path == LB or u.path.startswith(LB + "/"):
+                if method != "GET":
+                    return _error(payload(Reason.BAD_MESSAGE, detail="method not allowed"), 405)
+                self.login._limit("public", client or "?")
+                return self.board(u.path)
             if u.path == f"{PATH}/guide" and method == "GET":
                 self.login._limit("public", client or "?")
                 return self.guide()
@@ -262,6 +282,47 @@ class PlayApp:
         return _json("tasks", tasks=items, stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN,
                      guide_url=f"{self.cfg.public_base_url}{PATH}/guide",
                      notice=[str(x)[:200] for x in (t.get("notice") or [])][:10])
+
+    def me(self, acct, body: bytes | None) -> Response:
+        """GET: the account and its leaderboard switch; POST {"type": "me_update", "leaderboard": bool}."""
+        if body is not None:
+            o = P.loads_strict(body, JSON_LIMIT)
+            if not isinstance(o, dict) or o.get("type") != "me_update" or not isinstance(o.get("leaderboard"), bool):
+                raise P.ProtocolError(Reason.BAD_MESSAGE, detail="type me_update with leaderboard true / false")
+            self.store.set_leaderboard(int(acct["forum_id"]), o["leaderboard"])
+        a = self.store.account(int(acct["forum_id"]))
+        return _json("me", forum_id=int(a["forum_id"]), username=a["username"], nickname=a["nickname"],
+                     leaderboard=bool(a["leaderboard"]))
+
+    def board(self, path: str) -> Response:
+        """The public leaderboard: static page files (tools/play/board_web), the board data the scorer writes
+        (runtime/play/board), a round or its .tas only when the current index lists it (opted-out players vanish)."""
+        bdir = self.cfg.data_dir / "board"
+        rest = path[len(LB):]
+        if rest in STATIC:
+            name, ctype = STATIC[rest]
+            f = REPO / "tools/play/board_web" / name
+            if f.is_file():
+                return Response(200, f.read_bytes(), ctype, [("Cache-Control", "no-cache"), ("Content-Security-Policy", BOARD_CSP),
+                                                             ("X-Content-Type-Options", "nosniff")])
+        if rest in ("/api/index.json", "/api/geom_l1.json"):
+            f = bdir / rest[len("/api/"):]
+            if f.is_file():
+                return Response(200, f.read_bytes(), "application/json; charset=utf-8", [("Cache-Control", "no-cache")])
+        m = LB_ROUND.match(path) or LB_TAS.match(path)
+        if m and m.group(1) in self._board_ids():
+            if path.endswith(".json"):
+                f, ctype, extra = bdir / "rounds" / f"{m.group(1)}.json", "application/json; charset=utf-8", []
+            else:
+                f, ctype = bdir / "tas" / f"{m.group(1)}.tas", "application/octet-stream"
+                extra = [("Content-Disposition", f'attachment; filename="ballrain_{m.group(1)}.tas"')]
+            if f.is_file():
+                return Response(200, f.read_bytes(), ctype, [("Cache-Control", "public, max-age=300")] + extra)
+        return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
+
+    def _board_ids(self) -> set:
+        idx = self._board_index.get() or {}
+        return {h["id"] for h in idx.get("history", [])}
 
     def guide(self) -> Response:
         """The usage guide: runtime/play/guide.html when present (edited live), else the repo's tools/play/guide_zh.html."""

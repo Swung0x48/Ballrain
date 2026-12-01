@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ballrain 接力榜</title>
+<link rel="icon" href="/assets/ball.png">
+<link rel="stylesheet" href="/leaderboard/style.css">
+<script src="/leaderboard/app.js" defer></script>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      <a class="title" href="#">BALLRAIN 接力榜</a>
+      <div class="sub">AI 先开到关卡里的一个位置，你从那一帧接手，玩到飞船。第 1 关。</div>
+    </div>
+    <nav class="menu">
+      <a class="mbtn" href="#"><span>榜单</span></a>
+      <a class="mbtn" href="#recent"><span>最近</span></a>
+      <a class="mbtn" href="/v1/game/guide"><span>怎么玩</span></a>
+    </nav>
+  </header>
+  <main id="view"><p class="meta">加载中……</p></main>
+  <footer class="foot">
+    <p id="updated" class="meta"></p>
+    <p class="meta">成绩由服务端重放每一局核对后得出（官方结算 HS）。没核对通过、没过关或不是正常速度的局只出现在记录里，不进榜。
+      不想上榜：在试玩工具里关掉“上榜”。</p>
+    <p class="meta small">上传的记录也会用于改进 Ballrain 的 AI。</p>
+  </footer>
+</div>
+</body>
+</html>

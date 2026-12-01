@@ -1,0 +1,267 @@
+"use strict";
+// Ballrain relay leaderboard: #            -> the boards (one per task)
+//                             #recent      -> every recorded round, newest first
+//                             #p=<id>      -> one player's rounds
+//                             #r=<id>      -> one round: top view with 2D playback, speed, keys, segments
+// Every name or text from the data goes in with textContent (never innerHTML).
+const API = "/leaderboard/api";
+const DELTA_S = 3.7878787517547607 / 1000;
+const KEYS = [["↑", 1], ["↓", 2], ["←", 4], ["→", 8], ["Shift", 16], ["空格", 32], ["Q", 64]];
+let IDX = null, GEOM = null, PLAYERS = {};
+const $view = () => document.getElementById("view");
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined) continue;
+    if (k === "text") e.textContent = v;
+    else if (k === "cls") e.className = v;
+    else e.setAttribute(k, v);
+  }
+  for (const c of kids) if (c !== null && c !== undefined) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+}
+const fmt = (v, d = 3) => (v === null || v === undefined ? "—" : Number(v).toFixed(d));
+const day = (t) => (t ? `${t.slice(4, 6)}-${t.slice(6, 8)} ${t.slice(9, 11)}:${t.slice(11, 13)}` : "");
+
+function playerCell(fid) {
+  const p = PLAYERS[fid];
+  if (!p) return el("span", { text: `#${fid}` });
+  const a = el("a", { href: `#p=${fid}`, text: p.nickname || p.username });
+  const u = el("a", { cls: "user", href: `https://forum.ballance.top/u/${encodeURIComponent(p.username)}`, target: "_blank",
+                      rel: "noopener noreferrer", text: `@${p.username}` });
+  return el("span", {}, a, u);
+}
+
+async function load() {
+  const r = await fetch(`${API}/index.json`, { cache: "no-cache" });
+  IDX = await r.json();
+  PLAYERS = Object.fromEntries((IDX.players || []).map((p) => [p.forum_id, p]));
+  document.getElementById("updated").textContent = `数据更新于 ${IDX.updated}（${IDX.tz}）`;
+}
+
+function taskName(id) { const t = (IDX.tasks || []).find((x) => x.id === id); return t ? `【${t.goal}】${t.name}` : id; }
+
+// ------------------------------------------------------------------ views
+function viewBoards() {
+  const v = $view(); v.replaceChildren();
+  for (const t of IDX.tasks || []) {
+    const sec = el("section", { cls: "sec" });
+    sec.append(el("h2", { cls: "plank" }, el("span", { text: `【${t.goal}】${t.name}` }), el("span", { cls: "where", text: t.where })));
+    const box = el("div", { cls: "stone" });
+    const hs = t.goal === "HS";
+    const tb = el("table");
+    tb.append(el("tr", {}, el("th", { text: "#" }), el("th", { text: "玩家" }), el("th", { cls: "num", text: hs ? "HS" : "SR" }),
+      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
+    t.board.forEach((e, i) => {
+      tb.append(el("tr", {}, el("td", {}, el("span", { cls: "rank", text: String(i + 1) })), el("td", {}, playerCell(e.forum_id)),
+        el("td", { cls: "num", text: hs ? String(e.hs) : fmt(e.sr) }), el("td", { cls: "num", text: hs ? fmt(e.sr) : String(e.hs ?? "—") }),
+        el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", { text: day(e.time) }),
+        el("td", {}, el("a", { href: `#r=${e.id}`, text: "看这局" }))));
+    });
+    if (!t.board.length) tb.append(el("tr", {}, el("td", { colspan: "7", cls: "empty", text: "还没有人上榜。" })));
+    for (const r of t.refs || []) {
+      tb.append(el("tr", { cls: "ref" }, el("td", { text: "" }), el("td", { text: r.label }),
+        el("td", { cls: "num", text: hs ? String(r.hs) : fmt(r.sr) }), el("td", { cls: "num", text: hs ? fmt(r.sr) : String(r.hs ?? "—") }),
+        el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" })));
+    }
+    box.append(tb); sec.append(box); v.append(sec);
+  }
+}
+
+function historyTable(rows) {
+  const tb = el("table");
+  tb.append(el("tr", {}, el("th", { text: "时间" }), el("th", { text: "玩家" }), el("th", { text: "任务" }), el("th", { text: "结局" }),
+    el("th", { cls: "num", text: "HS" }), el("th", { cls: "num", text: "SR" }), el("th", { cls: "num", text: "接手后" }), el("th", { text: "" })));
+  for (const e of rows) {
+    const tag = e.status !== "verified" ? el("span", { cls: "badge no", text: "未核对" })
+      : !e.ranked ? el("span", { cls: "badge dim", text: e.speed !== 1 ? `速度 ×${e.speed}` : "不计榜" }) : el("span", { cls: "badge ok", text: "计榜" });
+    tb.append(el("tr", {}, el("td", { text: day(e.time) }), el("td", {}, playerCell(e.forum_id)), el("td", { text: taskName(e.task) }),
+      el("td", {}, e.end, tag), el("td", { cls: "num", text: e.hs ?? "—" }), el("td", { cls: "num", text: fmt(e.sr) }),
+      el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", {}, el("a", { href: `#r=${e.id}`, text: "看这局" }))));
+  }
+  if (!rows.length) tb.append(el("tr", {}, el("td", { colspan: "8", cls: "empty", text: "还没有记录。" })));
+  return tb;
+}
+
+function viewRecent() {
+  const v = $view(); v.replaceChildren();
+  const sec = el("section", { cls: "sec" }, el("h2", { cls: "plank" }, el("span", { text: "最近的记录" })));
+  sec.append(el("div", { cls: "stone" }, historyTable(IDX.history || [])));
+  v.append(sec);
+}
+
+function viewPlayer(fid) {
+  const v = $view(); v.replaceChildren();
+  const p = PLAYERS[fid];
+  const sec = el("section", { cls: "sec" }, el("h2", { cls: "plank" }, el("span", { text: p ? (p.nickname || p.username) : `#${fid}` }),
+    el("span", { cls: "where", text: p ? `@${p.username}` : "" })));
+  sec.append(el("div", { cls: "stone" }, historyTable((IDX.history || []).filter((e) => String(e.forum_id) === String(fid)))));
+  v.append(sec);
+}
+
+// ------------------------------------------------------------------ one round
+async function viewRound(id) {
+  const v = $view(); v.replaceChildren(el("p", { cls: "meta", text: "加载中……" }));
+  const r = await fetch(`${API}/round/${encodeURIComponent(id)}.json`);
+  if (!r.ok) { v.replaceChildren(el("p", { cls: "meta", text: "没有这局（可能玩家关掉了上榜）。" })); return; }
+  const R = await r.json();
+  if (!GEOM) { try { GEOM = await (await fetch(`${API}/geom_l1.json`)).json(); } catch (e) { GEOM = {}; } }
+  v.replaceChildren();
+  const head = el("h2", { cls: "plank" }, el("span", { text: taskName(R.task) }), el("span", { cls: "where" }, playerCell(R.forum_id), ` · ${day(R.time)}`));
+  v.append(el("section", { cls: "sec" }, head));
+  const cards = el("div", { cls: "cards" });
+  const card = (k, val) => cards.append(el("div", { cls: "card" }, el("div", { cls: "k", text: k }), el("div", { cls: "v", text: val })));
+  card("结局", R.end);
+  card("HS", R.hs ?? "—"); card("SR", R.sr !== null ? `${fmt(R.sr)} s` : "—");
+  card("接手后用时", `${fmt(R.player_s, 2)} s`); card("接手时 SR", `${fmt(R.handover_sr, 2)} s`);
+  card("分数", R.points ?? "—"); card("命", R.lives ?? "—"); card("终点小球", R.followers ?? "—");
+  card("核对", R.status === "verified" ? "✓ 逐帧一致" : "未通过");
+  v.append(el("div", { cls: "panel mt" }, cards,
+    el("p", { cls: "meta" }, el("a", { href: `/leaderboard/tas/${encodeURIComponent(R.id)}.tas`, download: "", text: "下载这局的 .tas" }),
+      "（从关卡开始的整局按键，含 AI 开的那段，可用 TASSupport 回放）")));
+  if (!R.traj || !R.traj.x.length) return;
+  const T = R.traj;
+  const grid = el("div", { cls: "grid2" });
+  const left = el("div", { cls: "panel" });
+  const cv = el("canvas", { width: "900", height: "640" });
+  const play = el("button", { type: "button", text: "▶ 播放" });
+  const rate = el("button", { type: "button", text: "×1" });
+  const fit = el("button", { type: "button", text: "交接后" });
+  const slider = el("input", { type: "range", min: "0", max: String(T.x.length - 1), value: String(T.handover_index), step: "1" });
+  const clock = el("span", { cls: "clock" });
+  left.append(el("div", { cls: "legend" }, el("span", {}, el("span", { cls: "sw ai" }), "AI 开的那段"),
+    el("span", {}, el("span", { cls: "sw you" }), "玩家那段"), el("span", { text: "★ 交接点 · x 向右、z 向上（和游戏一致）" })),
+  cv, el("div", { cls: "ctl" }, play, rate, fit, slider, clock));
+  const right = el("div", { cls: "panel" });
+  const sp = el("canvas", { width: "600", height: "180" });
+  const kb = el("canvas", { width: "600", height: "150" });
+  right.append(el("h3", { text: "速度（水平，单位/秒）" }), sp, el("h3", { text: "玩家的按键" }), kb);
+  grid.append(left, right); v.append(grid);
+  if (R.segments && R.segments.length) {
+    const tb = el("table");
+    tb.append(el("tr", {}, el("th", { text: "路段（路线进度 s）" }), el("th", { cls: "num", text: "这局" }), el("th", { cls: "num", text: "TAS" }), el("th", { cls: "num", text: "差" }), el("th", { text: "" })));
+    for (const g of R.segments) {
+      const d = g.tas !== null ? g.t - g.tas : null;
+      tb.append(el("tr", {}, el("td", { text: `${g.s0} → ${g.s1}` }), el("td", { cls: "num", text: `${fmt(g.t, 2)} s` }),
+        el("td", { cls: "num", text: g.tas !== null ? `${fmt(g.tas, 2)} s` : "—" }),
+        el("td", { cls: `num ${d === null ? "" : d < 0 ? "faster" : "slower"}`, text: d === null ? "—" : `${d > 0 ? "+" : ""}${fmt(d, 2)}` }),
+        el("td", { text: g.offline ? "离开参考线（走了别的线）" : "" })));
+    }
+    v.append(el("div", { cls: "panel mt" }, el("h3", { text: "分段用时（接手后，按 TAS 参考线的路线进度切）" }), tb,
+      el("p", { cls: "meta", text: "走了别的线的路段按参考线投影，用时只作参考。" })));
+  }
+  // ---- the map
+  const ctx = cv.getContext("2d");
+  let view = "after", idx = T.handover_index, playing = false, speed = 1, last = 0;
+  const pts = T.x.map((x, i) => [x, T.z[i]]);
+  function bounds(all) {
+    let xs = [], zs = [];
+    const from = all ? 0 : T.handover_index;
+    for (let i = from; i < pts.length; i++) { xs.push(pts[i][0]); zs.push(pts[i][1]); }
+    const pad = all ? 15 : 25;
+    return [Math.min(...xs) - pad, Math.max(...xs) + pad, Math.min(...zs) - pad, Math.max(...zs) + pad];
+  }
+  function draw() {
+    const W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    const [x0, x1, z0, z1] = bounds(view === "all");
+    const s = Math.min(W / (x1 - x0), H / (z1 - z0));
+    const ox = (W - s * (x1 - x0)) / 2, oz = (H - s * (z1 - z0)) / 2;
+    const P = (x, z) => [ox + (x - x0) * s, H - oz - (z - z0) * s]; // z up
+    for (const [k, col] of [["walk", "rgba(205,191,155,.30)"], ["steep", "rgba(160,140,110,.25)"], ["rail", "rgba(190,200,215,.55)"]]) {
+      ctx.fillStyle = col;
+      for (const r of (GEOM && GEOM[k]) || []) {
+        ctx.beginPath();
+        for (let i = 0; i < r.length; i += 2) { const [a, b] = P(r[i], r[i + 1]); i ? ctx.lineTo(a, b) : ctx.moveTo(a, b); }
+        ctx.closePath(); ctx.fill();
+      }
+    }
+    const line = (from, to, col, w) => {
+      ctx.strokeStyle = col; ctx.lineWidth = w; ctx.beginPath();
+      for (let i = from; i <= to; i++) { const [a, b] = P(pts[i][0], pts[i][1]); i === from ? ctx.moveTo(a, b) : ctx.lineTo(a, b); }
+      ctx.stroke();
+    };
+    line(0, T.handover_index, "#6ea8ff", 1.6);
+    line(T.handover_index, pts.length - 1, "rgba(255,123,74,.75)", 1.8);
+    if (idx > T.handover_index) line(T.handover_index, idx, "#ffcf5a", 2.4);
+    const [hx, hz] = P(pts[T.handover_index][0], pts[T.handover_index][1]);
+    ctx.fillStyle = "#ffcf5a"; ctx.font = "18px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText("★", hx, hz);
+    const [bx, bz] = P(pts[idx][0], pts[idx][1]);
+    ctx.fillStyle = "#fff"; ctx.strokeStyle = "#000"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(bx, bz, 6, 0, 7); ctx.fill(); ctx.stroke();
+    const t = T.f[idx] * DELTA_S, th = T.f[T.handover_index] * DELTA_S;
+    clock.textContent = idx < T.handover_index ? `AI · ${t.toFixed(2)} s` : `接手后 ${(t - th).toFixed(2)} s`;
+    drawSpeed(); drawKeys();
+  }
+  // ---- speed and keys
+  const sctx = sp.getContext("2d"), kctx = kb.getContext("2d");
+  const tmax = T.f[T.f.length - 1] * DELTA_S, tmin = T.f[0] * DELTA_S;
+  const vmax = Math.max(10, ...T.speed);
+  function drawSpeed() {
+    const W = sp.width, H = sp.height, X = (t) => ((t - tmin) / (tmax - tmin)) * W;
+    sctx.clearRect(0, 0, W, H);
+    sctx.strokeStyle = "rgba(255,255,255,.12)"; sctx.lineWidth = 1;
+    for (let v = 10; v < vmax; v += 10) { const y = H - (v / vmax) * (H - 8); sctx.beginPath(); sctx.moveTo(0, y); sctx.lineTo(W, y); sctx.stroke(); }
+    for (const [from, to, col] of [[0, T.handover_index, "#6ea8ff"], [T.handover_index, T.f.length - 1, "#ff7b4a"]]) {
+      sctx.strokeStyle = col; sctx.lineWidth = 1.4; sctx.beginPath();
+      for (let i = from; i <= to; i++) { const x = X(T.f[i] * DELTA_S), y = H - (Math.min(T.speed[i], vmax) / vmax) * (H - 8); i === from ? sctx.moveTo(x, y) : sctx.lineTo(x, y); }
+      sctx.stroke();
+    }
+    const cx = X(T.f[idx] * DELTA_S);
+    sctx.strokeStyle = "#ffcf5a"; sctx.beginPath(); sctx.moveTo(cx, 0); sctx.lineTo(cx, H); sctx.stroke();
+    sctx.fillStyle = "#a9a089"; sctx.font = "11px sans-serif"; sctx.fillText(`${vmax.toFixed(0)}`, 2, 10);
+  }
+  const k0 = T.f[T.handover_index], kend = k0 + (R.player_frames || 1);
+  function drawKeys() {
+    const W = kb.width, H = kb.height, lane = H / KEYS.length, X = (f) => ((f - k0) / (kend - k0)) * W;
+    kctx.clearRect(0, 0, W, H);
+    kctx.font = "11px sans-serif"; kctx.textBaseline = "middle";
+    KEYS.forEach(([name, bit], li) => {
+      kctx.fillStyle = "rgba(255,255,255,.05)"; kctx.fillRect(0, li * lane + 1, W, lane - 2);
+      kctx.fillStyle = "#ff7b4a";
+      const K = R.keys || [];
+      for (let i = 0; i < K.length; i++) {
+        if (!(K[i][1] & bit)) continue;
+        const a = k0 + K[i][0], b = i + 1 < K.length ? k0 + K[i + 1][0] : kend;
+        kctx.fillRect(X(a), li * lane + 3, Math.max(1, X(b) - X(a)), lane - 6);
+      }
+      kctx.fillStyle = "#a9a089"; kctx.fillText(name, 3, li * lane + lane / 2);
+    });
+    if (idx >= T.handover_index) { const cx = X(T.f[idx]); kctx.strokeStyle = "#ffcf5a"; kctx.beginPath(); kctx.moveTo(cx, 0); kctx.lineTo(cx, H); kctx.stroke(); }
+  }
+  // ---- playback
+  function tick(now) {
+    if (!playing) return;
+    const dt = last ? (now - last) / 1000 : 0; last = now;
+    const target = T.f[idx] + (dt * speed) / DELTA_S;
+    while (idx < T.f.length - 1 && T.f[idx + 1] <= target) idx++;
+    if (idx >= T.f.length - 1) { playing = false; play.textContent = "▶ 播放"; }
+    slider.value = String(idx); draw();
+    if (playing) requestAnimationFrame(tick);
+  }
+  play.onclick = () => {
+    playing = !playing; play.textContent = playing ? "❚❚ 暂停" : "▶ 播放";
+    if (playing) { if (idx >= T.f.length - 1) idx = T.handover_index; last = 0; requestAnimationFrame(tick); }
+  };
+  rate.onclick = () => { speed = speed === 1 ? 2 : speed === 2 ? 4 : speed === 4 ? 0.25 : 1; rate.textContent = `×${speed}`; };
+  fit.onclick = () => { view = view === "after" ? "all" : "after"; fit.textContent = view === "after" ? "交接后" : "全图"; draw(); };
+  slider.oninput = () => { idx = Number(slider.value); draw(); };
+  draw();
+}
+
+// ------------------------------------------------------------------ routing
+async function route() {
+  try {
+    if (!IDX) await load();
+    const h = location.hash.replace(/^#/, "");
+    if (h.startsWith("r=")) await viewRound(h.slice(2));
+    else if (h.startsWith("p=")) viewPlayer(h.slice(2));
+    else if (h === "recent") viewRecent();
+    else viewBoards();
+    window.scrollTo(0, 0);
+  } catch (e) {
+    $view().replaceChildren(el("p", { cls: "meta", text: "加载失败，请稍后刷新。" }));
+  }
+}
+window.addEventListener("hashchange", route);
+document.addEventListener("DOMContentLoaded", route);
