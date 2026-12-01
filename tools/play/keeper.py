@@ -1,7 +1,7 @@
 """Rolling stock of hand-over prefixes for the play service (ballrain.play.server): requests never wait for a model run.
 
 Every --every seconds, for each enabled task of runtime/play/tasks.json that has a "generate" block:
-  "generate": {"ckpt": "runtime/frozen-ckpts/mt50-ckpt_*.pt",  # a file or a glob: the newest match (mtime) is current
+  "generate": {"ckpt": "@runtime/play/main_ckpt.txt",  # a file, a glob (newest match), or @<pointer file>
                "handover_s": 440, "policy_from": 968, "temperature": 1.0, "label": "hlw-64",
                "fresh": 10,        # keep this many never-served lives of the current checkpoint ready
                "max_served": 3,    # retire a life after it was handed out this many times
@@ -43,6 +43,15 @@ def log(msg: str) -> None:
 
 
 def current_ckpt(spec: str) -> Path | None:
+    """spec: a checkpoint file, a glob (the newest match by mtime), or "@<file>": a pointer file whose first non-empty
+    line is such a path or glob (runtime/play/main_ckpt.txt, rewritten by the main session at each main restart)."""
+    if spec.startswith("@"):
+        f = Path(spec[1:])
+        f = f if f.is_absolute() else REPO / f
+        try:
+            spec = next(x.strip() for x in f.read_text(encoding="utf-8").splitlines() if x.strip())
+        except (FileNotFoundError, StopIteration):
+            return None
     p = Path(spec)
     p = p if p.is_absolute() else REPO / p
     if any(c in spec for c in "*?["):
@@ -151,8 +160,12 @@ def main():
     a = ap.parse_args()
     if sys.platform == "win32":  # below normal; the engines it starts inherit it (CreateProcess without a class flag)
         import ctypes
-        k32 = ctypes.windll.kernel32
-        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p  # a pseudo handle (-1): pointer-sized, not a 32-bit int
+        k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetPriorityClass.restype = ctypes.c_int
+        if not k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000):  # BELOW_NORMAL_PRIORITY_CLASS
+            log(f"warning: SetPriorityClass failed (error {ctypes.get_last_error()})")
     log(f"keeper start (every {a.every:g} s, batch {a.batch}, one engine at a time, below-normal priority)")
     while True:
         made = 0
