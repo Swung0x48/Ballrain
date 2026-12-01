@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--stretch", default="spiral")
     ap.add_argument("--seconds", type=float, default=4.0)
     ap.add_argument("--launcher", action="store_true", help="run the client through 试玩.cmd")
+    ap.add_argument("--tdb", type=Path, default=None, help="the plain install gets this Database.tdb (key settings test)")
     ap.add_argument("--browser", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
@@ -95,6 +96,8 @@ def main():
         q = src / rel
         q.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, q)
+    if a.tdb:
+        shutil.copy2(a.tdb, src / "Database.tdb")
     # mock forum + play service (in this process)
     from mock_forum import MockForum
     from ballrain.play.server import PlayApp, load_play_config
@@ -165,6 +168,7 @@ def main():
     res["executable"] = next((m for m in mods if m.startswith("executable")), None)
     res["records_jsonl"] = (data / "d" / "records.jsonl").read_text(encoding="utf-8").splitlines() if (data / "d" / "records.jsonl").is_file() else []
     res["server_log"] = logs[-5:]
+    res["game_keys"] = sorted({k.read_text(encoding="ascii").strip() for k in (play / "runs").rglob("game_keys.txt")})
     print(json.dumps(res, indent=1, ensure_ascii=False))
     ok = (r.returncode == 0 and res["overlay"] and res["no_tassupport"] and res["records"] == 2 and not leaks
           and not outside and res["modules"] > 0)

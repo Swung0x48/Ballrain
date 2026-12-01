@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.15"
+VERSION = "0.1.16"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -302,6 +302,56 @@ def key_down(name: str) -> bool:
     return False if KEYBOARD_OFF else bool(_user32.GetAsyncKeyState(VK[name]) & 0x8000)
 
 
+# The game's own key settings (Ballance options): BallrainIO 0.3.6 writes the bound keys to BALLRAIN_KEYS_OUT as
+# CKKEYBOARD codes, which are DirectInput scan codes (Virtools CKEnums.h: CKKEY_UP = 0xC8, CKKEY_LSHIFT = 0x2A).
+# A key left at the game's default keeps the client's old reading (Shift = either Shift).
+GAME_KEYS = ("up", "down", "left", "right", "shift", "space")
+GAME_KEY_DEFAULT = (0xC8, 0xD0, 0xCB, 0xCD, 0x2A, 0x39)
+_user32.MapVirtualKeyW.restype = ctypes.c_uint
+_user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+_user32.GetKeyNameTextW.argtypes = [ctypes.c_long, ctypes.c_wchar_p, ctypes.c_int]
+
+
+def scan_to_vk(code: int) -> int:
+    """VK of a DirectInput scan code (bit 7 = the E0 prefix), 0 when Windows has none."""
+    sc = (code & 0x7F) | (0xE000 if code & 0x80 else 0)
+    return int(_user32.MapVirtualKeyW(sc, 3))  # MAPVK_VSC_TO_VK_EX
+
+
+def scan_name(code: int) -> str:
+    buf = ctypes.create_unicode_buffer(32)
+    n = _user32.GetKeyNameTextW(((code & 0x7F) << 16) | ((1 << 24) if code & 0x80 else 0), buf, 32)
+    return buf.value[:n] if n > 0 else f"0x{code:02X}"
+
+
+def use_game_keys(path: Path) -> None:
+    """Read the game's bindings (BallrainIO's BALLRAIN_KEYS_OUT file) into VK; say once which keys differ."""
+    global _keys_said
+    try:
+        codes = [int(x) for x in path.read_text(encoding="ascii").split()]
+    except (OSError, ValueError):
+        return  # an older mod: the default keys
+    if len(codes) != len(GAME_KEYS):
+        return
+    changed = []
+    for name, code, dflt in zip(GAME_KEYS, codes, GAME_KEY_DEFAULT):
+        vk = scan_to_vk(code) if code != dflt else DEFAULT_VK[name]
+        if not vk:
+            say(f"  提示：游戏里给“{GAME_KEY_TEXT[name]}”设的键（{scan_name(code)}）这里认不出来，还是用默认键")
+            vk = DEFAULT_VK[name]
+        elif code != dflt:
+            changed.append(f"{GAME_KEY_TEXT[name]} = {scan_name(code)}")
+        VK[name] = vk
+    if changed and changed != _keys_said:
+        say("  按游戏里的按键设置：" + "，".join(changed))
+        _keys_said = changed
+
+
+DEFAULT_VK = dict(VK)
+GAME_KEY_TEXT = {"up": "前", "down": "后", "left": "左", "right": "右", "shift": "转视角", "space": "抬视角"}
+_keys_said: list = []
+
+
 def read_game_keys(tas) -> int:
     k = 0
     for name, bit in (("up", tas.KEY_UP), ("down", tas.KEY_DOWN), ("left", tas.KEY_LEFT), ("right", tas.KEY_RIGHT),
@@ -427,6 +477,9 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frame
         os.environ["BALLRAIN_AUDIO"] = "1"
         os.environ["BALLRAIN_FOCUS"] = "1"
     os.environ["BALLRAIN_NOFOCUS"] = "0"
+    keys_out = run_dir / "game_keys.txt"
+    keys_out.unlink(missing_ok=True)
+    os.environ["BALLRAIN_KEYS_OUT"] = str(keys_out)  # BallrainIO 0.3.6 writes the game's key settings there
     instances.LAUNCH_RECIPE = instances.launch_direct
     gc = instances.get_copy("game", PLAY)
     if instances.running_in_copy(gc):
@@ -460,6 +513,7 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frame
     finally:
         stop.set()
         th.join(2.0)
+    use_game_keys(keys_out)
     return s, frames[int(s.frames_done):k]
 
 
@@ -762,7 +816,7 @@ def main() -> int:
                 say("令牌失效了，下次启动会重新登录。")
             return 4
         ref = m.get("game_files") or {}
-        bad = [f for f, h in ref.items() if hashes.get(f) not in (None, h) and f in hashes]
+        bad = [f for f, h in ref.items() if hashes.get(f) not in (None, h) and f in hashes and f != "Database.tdb"]
         if bad:
             say(f"提醒：你的游戏文件和我们的参照不完全一样（{', '.join(bad)}），回放可能对不上；照样可以玩。")
         items = m.get("tasks") or []

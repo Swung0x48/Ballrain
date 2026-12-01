@@ -1074,6 +1074,18 @@ void BallrainIO::AcquireKeyBindings() {   // reference :694-703
     } else {
         GetLogger()->Error("Keyboard array not found: default key bindings");
     }
+    // 0.3.6, the play tool only: BALLRAIN_KEYS_OUT = a file that gets the game's own bindings (CKKEYBOARD codes,
+    // "up down left right shift space"), so the client reads the keys the player chose. Unset: nothing written.
+    const wchar_t *out = _wgetenv(L"BALLRAIN_KEYS_OUT");
+    if (out && *out) {
+        const std::wstring tmp = std::wstring(out) + L".tmp";
+        if (FILE *f = _wfopen(tmp.c_str(), L"wb")) {
+            std::fprintf(f, "%d %d %d %d %d %d\n", (int) m_KeyUp, (int) m_KeyDown, (int) m_KeyLeft, (int) m_KeyRight,
+                         (int) m_KeyShift, (int) m_KeySpace);
+            std::fclose(f);
+            MoveFileExW(tmp.c_str(), out, MOVEFILE_REPLACE_EXISTING);
+        }
+    }
 }
 
 void BallrainIO::ResetPhysicsTime() {
