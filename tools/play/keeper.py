@@ -121,6 +121,7 @@ def upd(name) -> int:
     return int(m.group(1)) if m else 0
 
 
+RATE_WINDOW_S = 1800
 STATUS: dict = {}  # task id -> buffer status, written to runtime/play/board/buffer.json after every task
 
 
@@ -134,8 +135,25 @@ def write_buffer(tasks_t: dict) -> None:
         c = cats.setdefault(f"{t.get('goal')}{int(t.get('level', 1)):02d}", {"fresh": 0, "target": 0})
         c["fresh"] += min(st["fresh"], st["target"])
         c["target"] += st["target"]
-    out = {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "categories": [
-        {"id": k, "percent": round(100.0 * v["fresh"] / v["target"]) if v["target"] else 0, **v} for k, v in cats.items()]}
+    # generation rate: lives made in the last RATE_WINDOW_S (their .bin files' mtimes, retired ones included, so a
+    # keeper restart does not reset it)
+    now = time.time()
+    made = 0
+    for t in tasks_t["tasks"]:
+        if t.get("generate"):
+            d = DATA / t["lives"]
+            for f in list(d.glob("*.bin")) + list((d / "retired").glob("*.bin")):
+                try:
+                    made += f.stat().st_mtime >= now - RATE_WINDOW_S
+                except OSError:
+                    pass
+    rate = made / (RATE_WINDOW_S / 60.0)
+    out = {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "rate_per_min": round(rate, 2),
+           "rate_window_min": RATE_WINDOW_S // 60, "categories": []}
+    for k, v in cats.items():
+        missing = v["target"] - v["fresh"]
+        out["categories"].append({"id": k, "percent": round(100.0 * v["fresh"] / v["target"]) if v["target"] else 0,
+                                  "eta_min": round(missing / rate, 1) if missing > 0 and rate > 0 else None, **v})
     bd = DATA / "board"
     bd.mkdir(parents=True, exist_ok=True)
     tmp = bd / "buffer.tmp"

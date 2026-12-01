@@ -262,8 +262,16 @@ async function showBuffer() {
       const fill = el("i");
       fill.style.width = `${Math.max(0, Math.min(100, c.percent))}%`; // CSSOM: allowed by the page's CSP
       if (c.percent < 30) fill.className = "low";
-      box.append(el("div", { cls: "buf", title: `${c.fresh} / ${c.target} 个新残局可发（${B.updated}）` },
-        el("span", { cls: "k", text: `残局缓冲 · ${c.id}` }), el("span", { cls: "bar" }, fill), el("span", { cls: "pct", text: `${c.percent}%` })));
+      const full = c.fresh >= c.target;
+      const rate = B.rate_per_min || 0;
+      const state = full ? "已满"
+        : rate > 0 ? `补充中：每分钟约 ${rate.toFixed(1)} 个` + (c.eta_min !== null && c.eta_min !== undefined ? `，约 ${Math.ceil(c.eta_min)} 分钟补满` : "")
+        : "补充中";
+      box.append(el("div", { cls: "buf", title: `更新于 ${B.updated}；速度按最近 ${B.rate_window_min || 30} 分钟计` },
+        el("div", { cls: "row" }, el("span", { cls: "k", text: `残局缓冲 · ${c.id}` }),
+          el("span", { cls: "num", text: `${c.fresh} / ${c.target}` }), el("span", { cls: "pct", text: `${c.percent}%` }),
+          el("span", { cls: `state${full ? " full" : ""}`, text: state })),
+        el("div", { cls: "bar" }, fill)));
     }
   } catch (e) { /* the bar is optional */ }
 }
