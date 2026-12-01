@@ -276,7 +276,7 @@ def build_index(scored: dict, tasks_t: dict) -> dict:
 
 def summary(e: dict) -> dict:
     keys = ("id", "time", "forum_id", "task", "goal", "end", "finished", "ranked", "status", "speed", "hs", "sr",
-            "player_s", "points", "lives", "followers")
+            "handover_sr", "player_s", "points", "lives", "followers")
     return {k: e.get(k) for k in keys}
 
 

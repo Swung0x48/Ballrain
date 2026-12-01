@@ -53,11 +53,11 @@ function viewBoards() {
     const hs = t.goal === "HS";
     const tb = el("table");
     tb.append(el("tr", {}, el("th", { text: "#" }), el("th", { text: "玩家" }), el("th", { cls: "num", text: hs ? "HS" : "SR" }),
-      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { text: "放下的地方" }), el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
+      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { cls: "num", text: "前缀用时" }), el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
     t.board.forEach((e, i) => {
       tb.append(el("tr", {}, el("td", {}, el("span", { cls: "rank", text: String(i + 1) })), el("td", {}, playerCell(e.forum_id)),
         el("td", { cls: "num", text: hs ? String(e.hs) : fmt(e.sr) }), el("td", { cls: "num", text: hs ? fmt(e.sr) : String(e.hs ?? "—") }),
-        el("td", { text: spotName(e.task) }), el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", { text: day(e.time) }),
+        el("td", { cls: "num", text: e.handover_sr !== null && e.handover_sr !== undefined ? `${fmt(e.handover_sr, 2)} s` : "—" }), el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", { text: day(e.time) }),
         el("td", {}, el("a", { href: `#r=${e.id}`, text: "看这局" }))));
     });
     if (!t.board.length) tb.append(el("tr", {}, el("td", { colspan: "8", cls: "empty", text: "还没有人上榜。" })));
