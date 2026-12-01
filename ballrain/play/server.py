@@ -6,8 +6,9 @@ Public paths (behind the tunnel, under PATH = /v1/game, and the login under OAUT
   GET /v1/oauth (the OAuth redirect URI registered at the forum): the forum login of the pool gateway
   (ballrain.pool.server_app, same pages, rules and token format), with its own account / token store
   (runtime/play/state.sqlite3): a play token is not a pool token and logging in here does not end a pool login.
-- GET  /v1/game/tasks (token): the task list the client shows for the player to choose from (id, Chinese name, where
-  on the map, speed, countdown, how many hand-overs are ready) and the reference hashes of the game files.
+- GET  /v1/game/tasks (token): what the player chooses from: one entry per category, goal + level (HS01, SR01, HS02 ...;
+  id = name), with the number of ready hand-overs, and the reference hashes of the game files. The hand-over spots
+  (tasks.json tasks) are never listed: each completion of a category draws one (weighted by "weight").
   /v1/game/stretches is the same list under its 0.1.0 name.
 - POST /v1/game/completions (token): {"type": "completion_request", "task": id, "client_version": v} -> one hand-over of
   that task: the prefix frames (zlib + base64 of the headerless 8-byte frames, ballrain.tas.save_raw), its sha256, the
@@ -113,6 +114,15 @@ def goal(task: dict) -> str:
     if g not in GOALS:
         raise RuntimeError(f"task {task.get('id')!r} has no goal (HS or SR) in tasks.json")
     return g
+
+
+def category(task: dict) -> str:
+    """The player-facing category of a task: goal + two-digit level (HS01, SR01, HS02, ...)."""
+    return f"{goal(task)}{int(task.get('level', 1)):02d}"
+
+
+CATEGORY_TEXT = {"HS": "第 {level} 关 · 冲高分：AI 开到关卡里随机一个位置，你接手玩到飞船",
+                 "SR": "第 {level} 关 · 竞速：AI 开到关卡里随机一个位置，你接手玩到飞船"}
 
 
 class LoginApp(PoolApp):
@@ -268,16 +278,27 @@ class PlayApp:
             raise P.ProtocolError(Reason.BAD_MESSAGE, detail="没有可玩的任务（服务端还没有准备）")
         return t
 
-    def menu(self) -> Response:
-        t = self._table()
-        items = []
+    def _ready_tasks(self, t: dict) -> list:
+        """(category, task, number of lives) of every enabled task that has lives, in tasks.json order."""
+        out = []
         for s in t["tasks"]:
             n = len(self._life_list(s)) if s.get("enabled", True) else 0
             if n:
-                g = goal(s)
-                # the goal leads the shown name (0.1.x clients print name and where only)
-                items.append({**{k: s.get(k) for k in ("id", "where", "level", "speed", "countdown")},
-                              "name": f"【{g}】{s['name']}", "title": s["name"], "goal": g, "ready": n})
+                out.append((category(s), s, n))
+        return out
+
+    def menu(self) -> Response:
+        """What players choose from: one entry per category (goal + level, e.g. HS01); the hand-over spot inside it is
+        drawn by the server for each completion (completions with a category id)."""
+        t = self._table()
+        cats = {}
+        for c, s, n in self._ready_tasks(t):
+            e = cats.setdefault(c, {"id": c, "name": c, "goal": goal(s), "level": int(s.get("level", 1)),
+                                    "where": CATEGORY_TEXT.get(goal(s), "").format(level=int(s.get("level", 1))),
+                                    "speed": s.get("speed"), "countdown": s.get("countdown"), "ready": 0, "spots": 0})
+            e["ready"] += n
+            e["spots"] += 1
+        items = list(cats.values())
         # "stretches": the same list for 0.1.0 clients; notice: lines the client prints above the list (tasks.json)
         return _json("tasks", tasks=items, stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN,
                      guide_url=f"{self.cfg.public_base_url}{PATH}/guide",
@@ -303,7 +324,12 @@ class PlayApp:
             name, ctype = STATIC[rest]
             f = REPO / "tools/play/board_web" / name
             if f.is_file():
-                return Response(200, f.read_bytes(), ctype, [("Cache-Control", "no-cache"), ("Content-Security-Policy", BOARD_CSP),
+                body = f.read_bytes()
+                if name == "index.html":  # the CDN keeps scripts a day: their URLs carry a content hash
+                    h = hashlib.sha256(b"".join((REPO / "tools/play/board_web" / n).read_bytes()
+                                                for n in ("app.js", "style.css"))).hexdigest()[:12]
+                    body = body.replace(b"__V__", h.encode())
+                return Response(200, body, ctype, [("Cache-Control", "no-cache"), ("Content-Security-Policy", BOARD_CSP),
                                                              ("X-Content-Type-Options", "nosniff")])
         if rest in ("/api/index.json", "/api/geom_l1.json"):
             f = bdir / rest[len("/api/"):]
@@ -363,7 +389,12 @@ class PlayApp:
         if not isinstance(o, dict) or o.get("type") != "completion_request" or not isinstance(tid, str):
             raise P.ProtocolError(Reason.BAD_MESSAGE, detail="type completion_request with a task id")
         t = self._table()
-        s = next((x for x in t["tasks"] if x["id"] == tid and x.get("enabled", True)), None)
+        ready = self._ready_tasks(t)
+        pool = [(s, n) for c, s, n in ready if c == tid.upper()]
+        if pool:  # a category: draw the hand-over spot (weight: tasks.json "weight", default 1)
+            s = self.rng.choices([x[0] for x in pool], weights=[float(x[0].get("weight", 1.0)) for x in pool])[0]
+        else:  # a task id (0.1.x clients that chose a task, tests)
+            s = next((x for _, x, _n in ready if x["id"] == tid), None)
         lives = self._life_list(s) if s else []
         if not lives:
             raise P.ProtocolError(Reason.BAD_MESSAGE, detail=f"没有这个任务，或者它暂时没有可用的交接：{tid[:40]}")
@@ -377,7 +408,8 @@ class PlayApp:
         cv = str(o.get("client_version", ""))[:32]
         self.store.q("INSERT INTO completions (completion_id, forum_id, stretch, prefix_sha, created, client_version) "
                      "VALUES (?, ?, ?, ?, ?, ?)", (cid, int(acct["forum_id"]), s["id"], sha, self.store.now(), cv))
-        return _json("completion", completion_id=cid, task=s["id"], stretch=s["id"], goal=goal(s), level=int(s.get("level", 1)),
+        return _json("completion", completion_id=cid, task=category(s), stretch=s["id"], spot=s["id"], spot_name=s["name"],
+                     goal=goal(s), level=int(s.get("level", 1)),
                      prefix_frames=int(life["frames"]), prefix_sha256=sha,
                      prefix_zb64=base64.b64encode(zlib.compress(raw, 9)).decode("ascii"),
                      expect_pos=[float(x) for x in life["expect_pos"]], tol=float(s.get("tol", 1e-6)),

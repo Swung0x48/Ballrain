@@ -40,30 +40,31 @@ async function load() {
   document.getElementById("updated").textContent = `数据更新于 ${IDX.updated}（${IDX.tz}）`;
 }
 
-function taskName(id) { const t = (IDX.tasks || []).find((x) => x.id === id); return t ? `【${t.goal}】${t.name}` : id; }
+function taskName(id) { const p = (IDX.spots || {})[id]; return p ? `${p.category} · ${p.name}` : id; }
+function spotName(id) { const p = (IDX.spots || {})[id]; return p ? p.name : id; }
 
 // ------------------------------------------------------------------ views
 function viewBoards() {
   const v = $view(); v.replaceChildren();
   for (const t of IDX.tasks || []) {
     const sec = el("section", { cls: "sec" });
-    sec.append(el("h2", { cls: "plank" }, el("span", { text: `【${t.goal}】${t.name}` }), el("span", { cls: "where", text: t.where })));
+    sec.append(el("h2", { cls: "plank" }, el("span", { text: t.name }), el("span", { cls: "where", text: t.where })));
     const box = el("div", { cls: "stone" });
     const hs = t.goal === "HS";
     const tb = el("table");
     tb.append(el("tr", {}, el("th", { text: "#" }), el("th", { text: "玩家" }), el("th", { cls: "num", text: hs ? "HS" : "SR" }),
-      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
+      el("th", { cls: "num", text: hs ? "SR" : "HS" }), el("th", { text: "交接点" }), el("th", { cls: "num", text: "接手后用时" }), el("th", { text: "日期" }), el("th", { text: "" })));
     t.board.forEach((e, i) => {
       tb.append(el("tr", {}, el("td", {}, el("span", { cls: "rank", text: String(i + 1) })), el("td", {}, playerCell(e.forum_id)),
         el("td", { cls: "num", text: hs ? String(e.hs) : fmt(e.sr) }), el("td", { cls: "num", text: hs ? fmt(e.sr) : String(e.hs ?? "—") }),
-        el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", { text: day(e.time) }),
+        el("td", { text: spotName(e.task) }), el("td", { cls: "num", text: `${fmt(e.player_s, 2)} s` }), el("td", { text: day(e.time) }),
         el("td", {}, el("a", { href: `#r=${e.id}`, text: "看这局" }))));
     });
-    if (!t.board.length) tb.append(el("tr", {}, el("td", { colspan: "7", cls: "empty", text: "还没有人上榜。" })));
+    if (!t.board.length) tb.append(el("tr", {}, el("td", { colspan: "8", cls: "empty", text: "还没有人上榜。" })));
     for (const r of t.refs || []) {
       tb.append(el("tr", { cls: "ref" }, el("td", { text: "" }), el("td", { text: r.label }),
         el("td", { cls: "num", text: hs ? String(r.hs) : fmt(r.sr) }), el("td", { cls: "num", text: hs ? fmt(r.sr) : String(r.hs ?? "—") }),
-        el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" })));
+        el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" }), el("td", { text: "" })));
     }
     box.append(tb); sec.append(box); v.append(sec);
   }

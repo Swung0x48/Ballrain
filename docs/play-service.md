@@ -21,8 +21,7 @@
   但账号和令牌存在 `runtime/play/state.sqlite3`，和算力池令牌互不影响。
   论坛应用只需登记一个回调地址：`https://ballrain.swung0x48.com/v1/oauth`（用户 2026-11-30 定的统一地址）。
   算力池网关以后重开时，它的登录也要改到这个地址（现在它还用 `/pool/oauth/callback`，网关没在运行）。
-- `GET /v1/game/tasks`（令牌）：任务列表（id、名称、地图位置、速度、倒数、现成的交接数 `ready`）和参照游戏文件哈希；客户端显示它，由玩家选。
-  `/v1/game/stretches` 是 0.1.0 客户端用的同一个列表。
+- `GET /v1/game/tasks`（令牌）：玩家看到的只有类别：目标 + 关卡，HS01、SR01、HS02……（id 就是名字），附现成交接数；具体从哪个交接点开始（`tasks.json` 的任务）不列出，每次 completions 由服务端按 `weight`（默认 1）随机抽一个。旧客户端发任务 id 也仍然有效。
 - `POST /v1/game/completions`（令牌）：`{"protocol": 1, "type": "completion_request", "task": id}`（0.1.0 发 `stretch`）→ 这个任务的一个交接：
   前缀帧（zlib + base64）、sha256、交接点球位置 `expect_pos`、容差、回放次数、速度、倒数。前缀是哪一种（模型的命 / TAS）由服务端决定，
   请求进来时不生成任何东西：从这个任务现成的命里取被发出次数最少的一条（`life_served` 表计数）。

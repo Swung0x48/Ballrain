@@ -245,22 +245,33 @@ def build_index(scored: dict, tasks_t: dict) -> dict:
     refs_f = DATA / "board_refs.json"
     refs = json.loads(refs_f.read_text(encoding="utf-8")) if refs_f.is_file() else {}
     rounds = [e for e in scored.values() if e.get("status") in ("verified", "unverified") and e["forum_id"] in players]
-    tasks = []
+    # boards per category (goal + level: HS01, SR01, ...), as players choose; each round names its hand-over spot
+    spots = {t["id"]: {"name": t["name"], "category": f"{t.get('goal')}{int(t.get('level', 1)):02d}",
+                       "where": t.get("where", "")} for t in tasks_t["tasks"]}
+    cats = {}
     for t in tasks_t["tasks"]:
-        g = t.get("goal")
-        mine = [e for e in rounds if e["task"] == t["id"] and e["ranked"]]
-        best = {}
-        for e in mine:
+        c = spots[t["id"]]["category"]
+        if c not in cats and (t.get("enabled", True) or any(e["task"] == t["id"] for e in rounds)):
+            cats[c] = {"id": c, "name": c, "goal": t.get("goal"), "level": int(t.get("level", 1)), "rounds": []}
+    for e in rounds:
+        c = spots.get(e["task"], {}).get("category")
+        if c in cats and e["ranked"]:
+            cats[c]["rounds"].append(e)
+    tasks = []
+    for c in cats.values():
+        g, best = c["goal"], {}
+        for e in c.pop("rounds"):
             key = (-(e["hs"] or 0), e["sr"] or 1e9) if g == "HS" else (e["sr"] or 1e9, -(e["hs"] or 0))
             if e["forum_id"] not in best or key < best[e["forum_id"]][0]:
                 best[e["forum_id"]] = (key, e)
-        board = [summary(e) for _, e in sorted(best.values(), key=lambda x: x[0])]
-        if not board and not any(e["task"] == t["id"] for e in rounds) and not t.get("enabled", True):
-            continue
-        tasks.append({"id": t["id"], "name": t["name"], "goal": g, "where": t.get("where", ""),
-                      "board": board, "refs": refs.get(g, [])})
+        c["where"] = (f"第 {c['level']} 关 · " + ("冲高分" if g == "HS" else "竞速")
+                      + "：AI 开到关卡里随机一个位置，你接手玩到飞船")
+        c["board"] = [summary(e) for _, e in sorted(best.values(), key=lambda x: x[0])]
+        c["refs"] = refs.get(g, [])
+        tasks.append(c)
     history = [summary(e) for e in sorted(rounds, key=lambda e: e["time"], reverse=True)]
-    return {"version": 1, "updated": time.strftime("%Y-%m-%d %H:%M"), "tz": TZ, "tasks": tasks,
+    return {"version": 2, "updated": time.strftime("%Y-%m-%d %H:%M"), "tz": TZ, "tasks": tasks,
+            "spots": {k: {"name": v["name"], "category": v["category"]} for k, v in spots.items()},
             "players": list(players.values()), "history": history}
 
 

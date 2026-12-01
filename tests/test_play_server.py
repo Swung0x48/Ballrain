@@ -103,8 +103,8 @@ def test_flow(play):
     r = call(app, "GET", "/v1/game/tasks", token=tok)
     assert r.status == 200, r.body.decode()
     m = json.loads(r.body)
-    assert [s["id"] for s in m["tasks"]] == ["a"] and m["tasks"][0]["ready"] == 3 and m["game_files"]
-    assert m["tasks"][0]["name"] == "【HS】测试任务" and m["tasks"][0]["goal"] == "HS" and m["tasks"][0]["title"] == "测试任务"
+    assert [s["id"] for s in m["tasks"]] == ["HS01"] and m["tasks"][0]["ready"] == 3 and m["game_files"]
+    assert m["tasks"][0]["name"] == "HS01" and m["tasks"][0]["goal"] == "HS" and m["tasks"][0]["spots"] == 1
     assert m["guide_url"] == f"{PUBLIC}/v1/game/guide" and m["notice"] == []
     g = call(app, "GET", "/v1/game/guide")  # public, the repo's guide unless runtime/play/guide.html exists
     assert g.status == 200 and "text/html" in g.ctype and "【SR】" in g.body.decode()
@@ -113,13 +113,13 @@ def test_flow(play):
     assert json.loads(call(app, "GET", "/v1/game/stretches", token=tok).body)["stretches"] == m["tasks"]  # 0.1.0 name
     seen = []
     for i in range(6):  # least served first: each life once, then each twice
-        body = {"type": "completion_request", ("task" if i % 2 else "stretch"): "a"}  # "stretch": 0.1.0 clients
+        body = {"type": "completion_request", ("task" if i % 2 else "stretch"): ("HS01" if i < 4 else "a")}  # a category or a task id
         r = call(app, "POST", "/v1/game/completions", body, token=tok)
         assert r.status == 200, r.body.decode()
         c = json.loads(r.body)
         raw = zlib.decompress(base64.b64decode(c["prefix_zb64"]))
         assert hashlib.sha256(raw).hexdigest() == c["prefix_sha256"] and c["prefix_frames"] == 100
-        assert c["task"] == c["stretch"] == "a" and c["goal"] == "HS" and c["speed"] == 1.0
+        assert c["task"] == "HS01" and c["stretch"] == c["spot"] == "a" and c["goal"] == "HS" and c["speed"] == 1.0
         seen.append(c["expect_pos"][2])
     assert sorted(seen[:3]) == [0, 1, 2] and sorted(seen[3:]) == [0, 1, 2]
     assert sorted(r["served"] for r in app.store.q("SELECT served FROM life_served")) == [2, 2, 2]
