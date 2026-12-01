@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.14"
+VERSION = "0.1.15"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -96,7 +96,9 @@ def save_cfg(c: dict) -> None:
 
 # ================================================================================================ server
 class ServerError(Exception):
-    pass
+    def __init__(self, msg: str, status: int | None = None):  # status: the HTTP status; None = no answer (network)
+        super().__init__(msg)
+        self.status = status
 
 
 class Api:
@@ -121,9 +123,10 @@ class Api:
             try:
                 o = json.loads(data)
                 rs = o.get("reason") or {}
-                raise ServerError(f"{rs.get('message') or rs.get('code') or e.code}（{rs.get('code', e.code)}）") from None
+                msg = rs.get("message") or (rs.get("params") or {}).get("detail") or rs.get("code") or e.code
+                raise ServerError(f"{msg}（{rs.get('code', e.code)}）", e.code) from None
             except ValueError:
-                raise ServerError(f"服务端返回 HTTP {e.code}") from None
+                raise ServerError(f"服务端返回 HTTP {e.code}", e.code) from None
         except (urllib.error.URLError, OSError, TimeoutError) as e:
             raise ServerError(f"连不上服务端：{getattr(e, 'reason', e)}") from None
         return json.loads(data)
@@ -591,19 +594,44 @@ def pack(run_dir: Path, comp_id: str) -> Path:
     return z
 
 
-def flush_outbox(api: Api) -> None:
+def outbox_zips() -> list[Path]:
     d = PLAY / "outbox"
-    if not d.is_dir():
-        return
-    for z in sorted(d.glob("*.zip")):
+    return sorted(d.glob("*.zip")) if d.is_dir() else []
+
+
+def flush_outbox(api: Api) -> None:
+    """Upload the waiting records. A record the server refuses for good (HTTP 4xx other than 401 / 408 / 429: unknown
+    hand-over, too many records, broken or too large) leaves the outbox (the round stays in runs/); on no answer, a
+    5xx, 401, 408 or 429 the rest wait for the next try (after the next round or at the next start)."""
+    zips = outbox_zips()
+    for i, z in enumerate(zips):
         cid = z.stem.split("__")[-1]
         try:
             r = api._req("POST", "/records", z.read_bytes(), ctype="application/zip", headers={"X-Completion-Id": cid})
         except ServerError as e:
-            say(f"  记录 {z.name} 没传上去（{e}），下次启动时再传")
+            if e.status is not None and 400 <= e.status < 500 and e.status not in (401, 408, 429):
+                z.unlink(missing_ok=True)
+                say(f"  服务端不收记录 {z.stem.split('__')[0]}（{e}），已从待上传里删掉（这一局在 runs 里还留着）")
+                continue
+            left = len(zips) - i
+            say(f"  有 {left} 条记录暂时没传上去（{e}），下一局结束或下次启动时再传；不想再传可以在任务列表里输入 c 清空")
             return
-        z.unlink()
+        z.unlink(missing_ok=True)
         say(f"  记录已上传（{r.get('size', 0) // 1024} KB）")
+
+
+def clear_outbox() -> None:
+    zips = outbox_zips()
+    if not zips:
+        say("没有未上传的记录。")
+        return
+    v = ask(f"要删掉 {len(zips)} 条未上传的记录吗？删掉后不会再上传（本地 runs 里的记录还留着）。输入 y 确认：")
+    if v.strip().lower() != "y":
+        say("没删。")
+        return
+    for z in zips:
+        z.unlink(missing_ok=True)
+    say(f"已清空 {len(zips)} 条未上传的记录。")
 
 
 # ================================================================================================ main menu
@@ -763,6 +791,9 @@ def main() -> int:
         for i, x in enumerate(items, 1):
             say(f"  {i}. {x['name']}  —— {x.get('where', '')}" + (f"（{x['ready']} 个交接点）" if x.get("ready") else ""))
         say("  g. 只打开游戏调设置（按键、声音、画面）")
+        waiting = len(outbox_zips())
+        if waiting:
+            say(f"  c. 清空未上传的记录（现在有 {waiting} 条）")
         say("  0. 退出")
         v = ask("输入编号后按回车：")
         if v == "0" or (not v and not sys.stdin.isatty()):
@@ -771,6 +802,9 @@ def main() -> int:
             continue
         if v.lower() == "g":
             open_game_for_settings(game)
+            continue
+        if v.lower() == "c":
+            clear_outbox()
             continue
         if v.lower() == "s" and me is not None:
             try:

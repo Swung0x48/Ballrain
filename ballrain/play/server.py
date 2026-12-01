@@ -295,6 +295,8 @@ class PlayApp:
                 return _redirect(RS_PAGE)
             return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
         except P.ProtocolError as e:
+            if u.path.endswith("/records"):  # why a player's upload was refused (players report "没传上去")
+                self.log(f"record refused on {u.path[:40]}: {str(e)[:160]}")
             return _safe_error(e.payload)
         except Exception as e:  # noqa: BLE001
             self.log(f"internal error on {method} {u.path[:80]}: {type(e).__name__}: {str(e)[:200]}")
