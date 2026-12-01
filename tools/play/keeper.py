@@ -3,13 +3,15 @@
 Every --every seconds, for each enabled task of runtime/play/tasks.json that has a "generate" block:
   "generate": {"ckpt": "@runtime/play/main_ckpt.txt",  # a file, a glob (newest match), or @<pointer file>
                "handover_s": 440, "policy_from": 968, "temperature": 1.0, "label": "hlw-64",
-               "fresh": 10,        # keep this many never-served lives of the current checkpoint ready
+               "fresh": 10,        # keep this many never-served lives of recent checkpoints ready
+               "fresh_window": 4000,  # "recent" = at most this many learner updates behind the current checkpoint
                "max_served": 3,    # retire a life after it was handed out this many times
-               "max_lives": 60}    # at most this many lives in the index (most served retired first)
+               "max_lives": 30}    # at most this many lives in the index (oldest checkpoint retired first)
 - generate up to --batch new lives (make_lives.policy_lives: the headless contact-pressure engine, ball order retail)
-  while the current checkpoint has fewer than "fresh" unserved lives; one engine at a time, tasks in turn;
-- retire lives served max_served times, and lives of an older checkpoint once the current one has "fresh" lives;
-  never the last life of a task. Retired entries leave index.json at once; their files move to <lives>/retired/
+  while the task has fewer than "fresh" fresh lives (unserved, from a checkpoint within fresh_window updates of the
+  current one); one engine at a time, tasks in turn;
+- retire lives served max_served times, lives outside the window once "fresh" fresh ones exist, and beyond max_lives
+  the oldest; never the last life of a task. After every task, board/buffer.json gets the ready stock per category. Retired entries leave index.json at once; their files move to <lives>/retired/
   after --grace seconds (a request that read the old index can still read the file).
 Served counts come from the service's state.sqlite3 (table life_served), read only.
 
@@ -21,6 +23,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -109,8 +112,44 @@ def retire(d: Path, lives: list, gone: list, why: str) -> list:
     return rest
 
 
+UPD_RE = re.compile(r"_(\d+)\.pt$")
+
+
+def upd(name) -> int:
+    """The learner update of a checkpoint file name (mt53-ckpt_197500.pt -> 197500); 0 when none (a TAS prefix)."""
+    m = UPD_RE.search(str(name or ""))
+    return int(m.group(1)) if m else 0
+
+
+STATUS: dict = {}  # task id -> buffer status, written to runtime/play/board/buffer.json after every task
+
+
+def write_buffer(tasks_t: dict) -> None:
+    """The ready stock per category (HS01, ...): sum of min(fresh, target) over its generating tasks / sum of targets."""
+    cats = {}
+    for t in tasks_t["tasks"]:
+        st = STATUS.get(t["id"])
+        if not t.get("enabled", True) or not t.get("generate") or st is None:
+            continue
+        c = cats.setdefault(f"{t.get('goal')}{int(t.get('level', 1)):02d}", {"fresh": 0, "target": 0})
+        c["fresh"] += min(st["fresh"], st["target"])
+        c["target"] += st["target"]
+    out = {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "categories": [
+        {"id": k, "percent": round(100.0 * v["fresh"] / v["target"]) if v["target"] else 0, **v} for k, v in cats.items()]}
+    bd = DATA / "board"
+    bd.mkdir(parents=True, exist_ok=True)
+    tmp = bd / "buffer.tmp"
+    tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(bd / "buffer.json")
+
+
 def tend(task: dict, batch: int, grace: float) -> int:
-    """One pass over one task; returns the number of new lives generated."""
+    """One pass over one task; returns the number of new lives generated.
+
+    Fresh = never served and made from a checkpoint at most "fresh_window" learner updates behind the current one (the
+    main session moves the pointer at every frozen checkpoint, minutes apart, so "only the current checkpoint" would
+    never fill). Retire: served max_served times; once the task has "fresh" fresh lives, every life older than the
+    window; always, beyond max_lives, the oldest first. Never the last life."""
     g = task["generate"]
     d = (DATA / task["lives"]).resolve()
     d.mkdir(parents=True, exist_ok=True)
@@ -125,18 +164,22 @@ def tend(task: dict, batch: int, grace: float) -> int:
     n = lambda x: served.get(x["sha256"], 0)  # noqa: E731
     lives = retire(d, lives, [x for x in lives if n(x) >= int(g.get("max_served", 3))][: max(0, len(lives) - 1)],
                    "served out")
-    cur = [x for x in lives if x.get("ckpt") == ck.name]
-    fresh = [x for x in cur if n(x) == 0]
+    cur_u, window = upd(ck.name), int(g.get("fresh_window", 4000))
+    recent = lambda x: upd(x.get("ckpt")) >= cur_u - window  # noqa: E731
+    fresh = [x for x in lives if recent(x) and n(x) == 0]
     want = int(g.get("fresh", 10))
     if len(fresh) >= want:
-        old = [x for x in lives if x.get("ckpt") != ck.name and x.get("kind") == "policy"]
-        lives = retire(d, lives, old, f"checkpoint {ck.name} has {len(fresh)} fresh")
-        cap = int(g.get("max_lives", 60))
-        if len(lives) > cap:
-            lives = retire(d, lives, sorted(lives, key=n, reverse=True)[: len(lives) - cap], f"over {cap}")
+        old = [x for x in lives if not recent(x) and x.get("kind") == "policy"][: max(0, len(lives) - 1)]
+        lives = retire(d, lives, old, f"older than {window} updates behind {ck.name}")
+    cap = int(g.get("max_lives", 30))
+    if len(lives) > cap:  # oldest checkpoint first, then the most served
+        lives = retire(d, lives, sorted(lives, key=lambda x: (upd(x.get("ckpt")), -n(x)))[: len(lives) - cap], f"over {cap}")
+    fresh = [x for x in lives if recent(x) and n(x) == 0]
+    STATUS[task["id"]] = {"fresh": len(fresh), "target": want, "lives": len(lives), "ckpt": ck.name}
+    if len(fresh) >= want:
         return 0
     k = min(batch, want - len(fresh))
-    log(f"{task['id']}: {len(fresh)}/{want} fresh lives of {ck.name}; generating {k}")
+    log(f"{task['id']}: {len(fresh)}/{want} fresh lives (window {window} updates behind {ck.name}); generating {k}")
     a = Namespace(ckpt=ck, handover_s=float(g["handover_s"]), policy_from=int(g.get("policy_from", 968)),
                   lives=len(lives) + k, max_tries=4 * k + 4, temperature=float(g.get("temperature", 1.0)), seed=None,
                   hl_label=str(g.get("label", "hlw-64")))
@@ -175,6 +218,7 @@ def main():
                 if task.get("enabled", True) and task.get("generate"):
                     try:
                         made += tend(task, a.batch, a.grace)
+                        write_buffer(t)
                     except Exception as e:  # noqa: BLE001  (one task's failure does not stop the others)
                         log(f"{task['id']}: {type(e).__name__}: {e}\n{traceback.format_exc(limit=4)}")
         except Exception as e:  # noqa: BLE001

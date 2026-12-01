@@ -144,14 +144,14 @@ def test_keeper_retires(tmp_path, monkeypatch):
     monkeypatch.setattr(keeper, "DATA", tmp_path)
     ck = tmp_path / "ck"
     ck.mkdir()
-    (ck / "m-ckpt_1.pt").write_bytes(b"old")
-    new = ck / "m-ckpt_2.pt"
+    (ck / "m-ckpt_1000.pt").write_bytes(b"old")
+    new = ck / "m-ckpt_9000.pt"
     new.write_bytes(b"new")
     os.utime(new, (2e9, 2e9))  # the newest match is the current checkpoint
     d = tmp_path / "lives" / "t"
     d.mkdir(parents=True)
     lives = []
-    for i, name in enumerate(["m-ckpt_1.pt"] * 2 + ["m-ckpt_2.pt"] * 3):
+    for i, name in enumerate(["m-ckpt_1000.pt"] * 2 + ["m-ckpt_9000.pt"] * 3):
         (d / f"{i}.bin").write_bytes(b"x")
         lives.append({"file": f"{i}.bin", "sha256": f"{i:064x}", "kind": "policy", "ckpt": name})
     (d / "index.json").write_text(json.dumps(lives))
@@ -162,9 +162,10 @@ def test_keeper_retires(tmp_path, monkeypatch):
     con.close()
     task = {"id": "t", "lives": "lives/t", "generate": {"ckpt": str(ck / "m-ckpt_*.pt"), "handover_s": 1, "fresh": 2,
                                                         "max_served": 3}}
-    assert keeper.tend(task, batch=1, grace=0.0) == 0  # 2 fresh lives of ckpt_2 (2, 3): nothing to generate
+    assert keeper.tend(task, batch=1, grace=0.0) == 0  # 2 fresh lives of ckpt 9000 (2, 3): nothing to generate
     left = [x["file"] for x in json.loads((d / "index.json").read_text())]
-    assert left == ["2.bin", "3.bin"]  # the served-out life 4 and the old checkpoint's 0, 1 retired
+    assert left == ["2.bin", "3.bin"]  # the served-out life 4 and ckpt 1000's 0, 1 (8000 updates behind) retired
+    assert keeper.STATUS["t"] == {"fresh": 2, "target": 2, "lives": 2, "ckpt": "m-ckpt_9000.pt"}
     keeper.sweep(d, 0.0)
     assert sorted(p.name for p in (d / "retired").iterdir()) == ["0.bin", "1.bin", "4.bin"]
 
@@ -182,6 +183,8 @@ def test_board_routes(play):
     assert page.status == 200 and "script-src 'self'" in dict(page.headers)["Content-Security-Policy"]
     assert call(app, "GET", "/leaderboard/app.js").status == 200
     assert call(app, "GET", "/leaderboard/api/index.json").status == 200
+    (b / "buffer.json").write_text('{"categories": []}', encoding="utf-8")
+    assert call(app, "GET", "/leaderboard/api/buffer.json").body == b'{"categories": []}'
     assert call(app, "GET", "/leaderboard/api/round/abcdefgh12.json").body == b'{"id": "abcdefgh12"}'
     assert call(app, "GET", "/leaderboard/tas/abcdefgh12.tas").body == b"tas"
     assert call(app, "GET", "/leaderboard/api/round/hidden0001.json").status == 404  # not in the index (opted out)

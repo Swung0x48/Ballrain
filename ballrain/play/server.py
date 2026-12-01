@@ -116,6 +116,15 @@ def goal(task: dict) -> str:
     return g
 
 
+CKPT_UPD = re.compile(r"_(\d+)\.pt$")
+
+
+def ckpt_update(name) -> int:
+    """The learner update in a checkpoint file name (mt53-ckpt_197500.pt -> 197500); 0 when none (a TAS prefix)."""
+    m = CKPT_UPD.search(str(name or ""))
+    return int(m.group(1)) if m else 0
+
+
 def category(task: dict) -> str:
     """The player-facing category of a task: goal + two-digit level (HS01, SR01, HS02, ...)."""
     return f"{goal(task)}{int(task.get('level', 1)):02d}"
@@ -328,7 +337,7 @@ class PlayApp:
                     body = body.replace(b"__V__", self._web_hash().encode())
                 return Response(200, body, ctype, [("Cache-Control", "no-cache"), ("Content-Security-Policy", BOARD_CSP),
                                                              ("X-Content-Type-Options", "nosniff")])
-        if rest in ("/api/index.json", "/api/geom_l1.json"):
+        if rest in ("/api/index.json", "/api/geom_l1.json", "/api/buffer.json"):
             f = bdir / rest[len("/api/"):]
             if f.is_file():
                 return Response(200, f.read_bytes(), "application/json; charset=utf-8", [("Cache-Control", "no-cache")])
@@ -375,12 +384,14 @@ class PlayApp:
         return c.get() or []
 
     def _pick(self, lives_dir: str, lives: list) -> dict:
-        """The least served life (random among equals); its served count goes up (the keeper retires lives by it)."""
+        """The least served life, the newest checkpoint among those (random among equals); its served count goes up
+        (the keeper retires lives by it)."""
         with self.store.lock:
             served = {r["sha256"]: r["served"] for r in self.store.q(
                 "SELECT sha256, served FROM life_served WHERE lives = ?", (lives_dir,))}
-            low = min(served.get(x["sha256"], 0) for x in lives)
-            life = self.rng.choice([x for x in lives if served.get(x["sha256"], 0) == low])
+            key = lambda x: (served.get(x["sha256"], 0), -ckpt_update(x.get("ckpt")))  # noqa: E731
+            low = min(key(x) for x in lives)
+            life = self.rng.choice([x for x in lives if key(x) == low])
             self.store.q("INSERT INTO life_served (lives, sha256, served, last) VALUES (?, ?, 1, ?) ON CONFLICT(lives, sha256) "
                          "DO UPDATE SET served = served + 1, last = excluded.last", (lives_dir, life["sha256"], self.store.now()))
         return life

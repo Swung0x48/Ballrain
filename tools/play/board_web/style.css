@@ -90,3 +90,13 @@ h3 { margin: 18px 0 6px; color: var(--amber); font: 900 16px/1.3 "Ballrain Serif
              font: 13px/1.6 Consolas, "Cascadia Mono", "Microsoft YaHei", monospace; white-space: pre-wrap; overflow-x: auto; }
 .doc .callout { margin: 8px 0; padding: 8px 12px; border-left: 4px solid #2f6f4f; background: rgba(47, 111, 79, .12); border-radius: 4px; }
 .doc .callout.warn { border-left-color: #8a2c1a; background: rgba(138, 44, 26, .10); }
+
+/* the ready stock of hand-overs (keeper's buffer.json) */
+.buffer { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 12px 0 0; }
+.buf { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.buf .k { color: var(--ink); }
+.buf .bar { position: relative; width: 180px; height: 12px; border: 1px solid var(--brass); border-radius: 7px;
+            background: rgba(0, 0, 0, .45); overflow: hidden; }
+.buf .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg, #b8893a, #ffcf5a); }
+.buf .bar i.low { background: linear-gradient(90deg, #8a2c1a, #ff7a66); }
+.buf .pct { color: var(--amber); font-variant-numeric: tabular-nums; min-width: 3em; }

@@ -250,6 +250,24 @@ async function viewRound(id) {
   draw();
 }
 
+// ------------------------------------------------------------------ the ready stock of hand-overs per category
+async function showBuffer() {
+  const box = document.getElementById("buffer");
+  try {
+    const r = await fetch(`${API}/buffer.json`, { cache: "no-cache" });
+    if (!r.ok) return;
+    const B = await r.json();
+    box.replaceChildren();
+    for (const c of B.categories || []) {
+      const fill = el("i");
+      fill.style.width = `${Math.max(0, Math.min(100, c.percent))}%`; // CSSOM: allowed by the page's CSP
+      if (c.percent < 30) fill.className = "low";
+      box.append(el("div", { cls: "buf", title: `${c.fresh} / ${c.target} 个新残局可发（${B.updated}）` },
+        el("span", { cls: "k", text: `残局缓冲 · ${c.id}` }), el("span", { cls: "bar" }, fill), el("span", { cls: "pct", text: `${c.percent}%` })));
+    }
+  } catch (e) { /* the bar is optional */ }
+}
+
 // ------------------------------------------------------------------ routing
 async function route() {
   try {
@@ -265,4 +283,4 @@ async function route() {
   }
 }
 window.addEventListener("hashchange", route);
-document.addEventListener("DOMContentLoaded", route);
+document.addEventListener("DOMContentLoaded", () => { route(); showBuffer(); setInterval(showBuffer, 60000); });
