@@ -45,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.20"
+VERSION = "0.1.21"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -858,6 +858,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Ballrain 试玩工具")
     ap.add_argument("--server", default=None, help="服务端地址（默认 config.json 里的，或 https://ballrain.swung0x48.com）")
     ap.add_argument("--proxy", default=None, help="HTTP 代理地址（如 http://127.0.0.1:7890；不填则跟随系统代理并自动回退直连）")
+    ap.add_argument("--token", default=None, help="直接填入在网页领到的令牌（跳过自动浏览器轮询登录）")
     ap.add_argument("--ballance", type=Path, default=None, help="你的 Ballance 安装目录（只在第一次需要）")
     ap.add_argument("--task", "--stretch", dest="stretch", default=None, help="直接玩这个任务（任务列表里的编号或 id）")
     ap.add_argument("--speed", type=float, default=None, help="调试用：游戏速度倍数（默认 1 = 正常速度，0.25 = 1/4 慢动作）")
@@ -902,9 +903,20 @@ def main() -> int:
     _, net_desc = _system_proxy_info()
     say(f"网络：{f'指定代理 {proxy_arg}' if proxy_arg else net_desc}")
     api = Api(server, None, proxy=proxy_arg)
-    tok = sys.stdin.readline().strip() if args.token_stdin else None
+    tok = args.token.strip() if args.token else (sys.stdin.readline().strip() if args.token_stdin else None)
+    if tok:
+        (PLAY / "token").write_text(tok, encoding="ascii")
     if not tok and (PLAY / "token").is_file():
         tok = (PLAY / "token").read_text(encoding="ascii").strip()
+    if not tok:
+        if sys.stdin.isatty():
+            say("")
+            say(f"尚未登录：直接按回车自动打开浏览器登录，或先在浏览器打开 {server}/v1/oauth/login 领取令牌并粘贴到这里：")
+            pasted = ask("令牌（留空直接回车 = 自动登录）：")
+            if pasted:
+                tok = pasted.strip()
+                (PLAY / "token").write_text(tok, encoding="ascii")
+                say("已保存粘贴的令牌。")
     if not tok:
         try:
             tok = login(api)
