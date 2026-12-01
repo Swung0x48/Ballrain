@@ -26,6 +26,7 @@
 - `POST /v1/game/completions`（令牌）：`{"protocol": 1, "type": "completion_request", "task": id}`（0.1.0 发 `stretch`）→ 这个任务的一个交接：
   前缀帧（zlib + base64）、sha256、交接点球位置 `expect_pos`、容差、回放次数、速度、倒数。前缀是哪一种（模型的命 / TAS）由服务端决定，
   请求进来时不生成任何东西：从这个任务现成的命里取被发出次数最少的一条（`life_served` 表计数）。
+- `GET /v1/game/guide`（公开）：完整使用说明。默认是 `tools/play/guide_zh.html`，有 `runtime/play/guide.html` 时用后者（改了立即生效）；任务列表带 `guide_url`，客户端 0.1.4 起在列表上方显示链接，输入 h 打开。`tasks.json` 的 `notice`（字符串列表）会显示在列表上方，用来发通知。包里的 `说明.html` 只剩上手步骤，其余都在线上。
 - `POST /v1/game/records`（令牌，`X-Completion-Id`）：一局的 zip（`round.npz`、`round.json`、`round.tas`），存到
   `runtime/play/records/<论坛 ID>/`，`runtime/play/records.jsonl` 记一行。服务端不解压。
 

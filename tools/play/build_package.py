@@ -5,7 +5,8 @@
 Layout:
   BallrainPlay-<v>/
     试玩.cmd              launcher (runtime\\python.exe app\\ballrain_play.py)
-    说明.html             Chinese usage guide (from tools/play/readme_zh.html)
+    说明.html             short Chinese start guide (tools/play/readme_local_zh.html); the full guide is served
+                          online at /v1/game/guide (tools/play/guide_zh.html)
     runtime/              CPython (copied from this interpreter's base install; python314._pth pins sys.path to
                           Lib, DLLs and ..\\app, so no installed Python, PYTHON* variable or user site is used)
     app/                  ballrain_play.py, the ballrain modules it needs (client, tas, protocol, transport, instances,
@@ -172,7 +173,7 @@ def build(source_copy: Path, out: Path) -> Path:
     (lic / "BallancePlayer-LICENSE.txt").write_text(BALLANCEPLAYER_LICENSE.replace("\n", "\r\n"), encoding="utf-8",
                                                    newline="")
     (root / "试玩.cmd").write_bytes(LAUNCHER.encode("utf-8"))
-    html = (REPO / "tools/play/readme_zh.html").read_text(encoding="utf-8").replace("__VERSION__", v)
+    html = (REPO / "tools/play/readme_local_zh.html").read_text(encoding="utf-8").replace("__VERSION__", v)
     (root / "说明.html").write_text(html, encoding="utf-8")
     check(root)
     z = out / f"BallrainPlay-{v}-windows-x64.zip"

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ballrain 试玩工具 使用说明</title>
+<style>
+  :root { --bg: #fbfaf7; --fg: #22221f; --muted: #6b6a63; --line: #e3e0d6; --accent: #2f6f4f; --accent-bg: #e8f2ec; --code: #f1efe8; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1b1b19; --fg: #e8e6df; --muted: #a09e95; --line: #34332f; --accent: #7cc59d; --accent-bg: #1f3329; --code: #2c2b27; }
+  }
+  body { margin: 0; background: var(--bg); color: var(--fg); line-height: 1.75; font-size: 16px;
+         font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif; }
+  main { max-width: 42rem; margin: 0 auto; padding: 2rem 16px 3rem; }
+  h1 { font-size: 1.7rem; margin: 0 0 .25rem; }
+  .sub { color: var(--muted); margin: 0 0 1.5rem; }
+  h2 { font-size: 1.15rem; margin: 2rem 0 .6rem; padding-bottom: .3rem; border-bottom: 1px solid var(--line); }
+  li { margin: .4rem 0; }
+  code { font-family: Consolas, monospace; background: var(--code); padding: .1em .35em; border-radius: 4px; word-break: break-all; }
+  a { color: var(--accent); }
+  .note { background: var(--accent-bg); border-left: 4px solid var(--accent); padding: .7rem 1rem; border-radius: 6px; margin: 1rem 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Ballrain 试玩工具</h1>
+<p class="sub">版本 __VERSION__</p>
+
+<p>从 AI 开到的位置接手，玩完第 1 关的一段；每局自动记录上传，作为 AI 学新路线的示范。</p>
+
+<div class="note"><b>完整说明在线上，随时更新：</b><br>
+<a href="https://ballrain.swung0x48.com/v1/game/guide">https://ballrain.swung0x48.com/v1/game/guide</a><br>
+（工具里任务列表出来后，输入 <code>h</code> 回车也能打开。）</div>
+
+<h2>需要</h2>
+<ul>
+  <li>Windows 10 / 11（64 位）；不用装 Python，工具自带。</li>
+  <li>你自己的 Ballance（<code>BuildingBlocks\physics_RT.dll</code> 要是 2002 原版）。</li>
+  <li>Visual C++ 2015–2022 运行库（x86），装过 BML+ 的一般已经有了。</li>
+  <li>Ballance 中文社区论坛账号（注册满 30 天、至少 5 条回复）。</li>
+</ul>
+
+<h2>开始</h2>
+<ol>
+  <li>把压缩包整个解压，双击 <code>试玩.cmd</code>。</li>
+  <li>输入你的 Ballance 安装目录（有 <code>base.cmo</code> 的文件夹，可以直接拖进窗口）。工具会复制一份到
+      <code>%USERPROFILE%\.ballrain\play\game</code>，你原来的游戏不会被改。</li>
+  <li>浏览器打开论坛登录页：核对页面上的登录代码和窗口里的一样，再继续登录。</li>
+  <li>在任务列表里选一个任务。任务名前的 <b>【HS】</b>/<b>【SR】</b> 是这一段的目标（高分 / 竞速），按目标玩。</li>
+  <li><code>F5</code> 换一个交接点重来，<code>F10</code> 回任务列表。按键全局读取：玩的时候别在别的程序里打字。</li>
+</ol>
+
+<h2>卸载</h2>
+<p>删掉这个文件夹和 <code>%USERPROFILE%\.ballrain\play</code>。</p>
+</main>
+</body>
+</html>

@@ -105,6 +105,11 @@ def test_flow(play):
     m = json.loads(r.body)
     assert [s["id"] for s in m["tasks"]] == ["a"] and m["tasks"][0]["ready"] == 3 and m["game_files"]
     assert m["tasks"][0]["name"] == "【HS】测试任务" and m["tasks"][0]["goal"] == "HS" and m["tasks"][0]["title"] == "测试任务"
+    assert m["guide_url"] == f"{PUBLIC}/v1/game/guide" and m["notice"] == []
+    g = call(app, "GET", "/v1/game/guide")  # public, the repo's guide unless runtime/play/guide.html exists
+    assert g.status == 200 and "text/html" in g.ctype and "【SR】" in g.body.decode()
+    (app.cfg.data_dir / "guide.html").write_text("<p>live guide</p>", encoding="utf-8")
+    assert call(app, "GET", "/v1/game/guide").body == b"<p>live guide</p>"
     assert json.loads(call(app, "GET", "/v1/game/stretches", token=tok).body)["stretches"] == m["tasks"]  # 0.1.0 name
     seen = []
     for i in range(6):  # least served first: each life once, then each twice

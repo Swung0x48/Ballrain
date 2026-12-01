@@ -15,6 +15,9 @@ Public paths (behind the tunnel, under PATH = /v1/game, and the login under OAUT
   request: the prefix is one of the task's prepared lives (the least served one; ballrain.play.keeper keeps a stock of
   fresh lives of the current checkpoint and retires used and outdated ones), or a TAS prefix. 0.1.0 clients send
   "stretch" for "task".
+- GET  /v1/game/guide: the usage guide (public, HTML), linked from the task list (guide_url); runtime/play/guide.html
+  overrides tools/play/guide_zh.html, so the guide changes without a client release. tasks.json "notice": lines the
+  client prints above the task list.
 - POST /v1/game/records (token, X-Completion-Id): one finished round as a zip (npz + json + .tas), stored under
   runtime/play/records/<forum id>/ and listed in records.jsonl. Never extracted here.
 
@@ -216,9 +219,13 @@ class PlayApp:
             if u.path == f"{PATH}/records" and method == "POST":
                 _, acct = self._auth(hl, client)
                 return self.record(acct, hl, body)
+            if u.path == f"{PATH}/guide" and method == "GET":
+                self.login._limit("public", client or "?")
+                return self.guide()
             if u.path in (PATH, f"{PATH}/") and method == "GET":
                 return self.login._page("Ballrain 试玩", "<p>这是 Ballrain 试玩工具的服务端。请用试玩工具登录。</p>"
-                                        f"<p><a href=\"{OAUTH}/login\">用论坛账号登录</a></p>")
+                                        f"<p><a href=\"{PATH}/guide\">使用说明</a> · "
+                                        f"<a href=\"{OAUTH}/login\">用论坛账号登录</a></p>")
             return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
         except P.ProtocolError as e:
             return _safe_error(e.payload)
@@ -251,8 +258,19 @@ class PlayApp:
                 # the goal leads the shown name (0.1.x clients print name and where only)
                 items.append({**{k: s.get(k) for k in ("id", "where", "level", "speed", "countdown")},
                               "name": f"【{g}】{s['name']}", "title": s["name"], "goal": g, "ready": n})
-        # "stretches": the same list for 0.1.0 clients
-        return _json("tasks", tasks=items, stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN)
+        # "stretches": the same list for 0.1.0 clients; notice: lines the client prints above the list (tasks.json)
+        return _json("tasks", tasks=items, stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN,
+                     guide_url=f"{self.cfg.public_base_url}{PATH}/guide",
+                     notice=[str(x)[:200] for x in (t.get("notice") or [])][:10])
+
+    def guide(self) -> Response:
+        """The usage guide: runtime/play/guide.html when present (edited live), else the repo's tools/play/guide_zh.html."""
+        for f in (self.cfg.data_dir / "guide.html", REPO / "tools/play/guide_zh.html"):
+            if f.is_file():
+                return Response(200, f.read_bytes(), "text/html; charset=utf-8",
+                                [("Cache-Control", "no-cache"),
+                                 ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")])
+        return _error(payload(Reason.BAD_MESSAGE, detail="not found"), 404)
 
     def _goal_of(self, task_id: str) -> str | None:
         t = self.tasks.get() or {}

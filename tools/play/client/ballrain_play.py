@@ -42,7 +42,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/game"
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -623,6 +623,11 @@ def main() -> int:
             run_stretch(api, st, args, hashes)
             return 0
         say("")
+        for line in m.get("notice") or []:  # the server's messages (tasks.json "notice")
+            say(f"【通知】{line}")
+        guide = m.get("guide_url")
+        if guide:
+            say(f"使用说明：{guide}（输入 h 在浏览器里打开）")
         say("任务列表（第 1 关）：选一个来玩")
         if not items:
             say("  （服务端暂时没有可玩的任务）")
@@ -633,6 +638,12 @@ def main() -> int:
         if v == "0" or (not v and not sys.stdin.isatty()):
             return 0
         if not v:
+            continue
+        if v.lower() == "h" and guide and guide.startswith(("https://", "http://127.0.0.1")):
+            try:
+                webbrowser.open(guide)
+            except Exception:  # noqa: BLE001
+                say(f"打不开浏览器，请手动打开：{guide}")
             continue
         if v.isdigit() and 1 <= int(v) <= len(items):
             say("提示：游戏窗口出来后不用点它，按键是全局读取的；玩的时候别在其它程序里打字。")
