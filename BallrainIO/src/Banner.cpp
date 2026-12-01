@@ -20,6 +20,8 @@ void BallrainIO::BannerInit() {
     m_BannerFrame = (k && *k) ? std::atoll(k) : -1;
     const char *l = std::getenv("BALLRAIN_BANNER_LEAD");
     m_BannerLead = (l && *l) ? std::atoll(l) : 792;
+    const char *h = std::getenv("BALLRAIN_BANNER_HOLD");   // 1: the client holds the hand-over frame until Enter
+    m_BannerHold = h && *h == '1';
 }
 
 void BallrainIO::BannerDraw() {
@@ -32,8 +34,10 @@ void BallrainIO::BannerDraw() {
     }
     if (f < k - m_BannerLead || f > k + 132)
         return;
-    char text[64];
-    if (f < k) {
+    char text[96];
+    if (f >= k - 2 && f <= k && m_BannerHold) {
+        std::snprintf(text, sizeof(text), "按 回车 开始");   // the frame the game stays on until the player submits
+    } else if (f < k) {
         const long long secs = (k - f + 263) / 264;   // whole seconds left, rounded up
         std::snprintf(text, sizeof(text), "准备接手  %lld", secs);
     } else {

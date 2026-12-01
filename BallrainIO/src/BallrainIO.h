@@ -30,7 +30,7 @@ public:
     explicit BallrainIO(IBML *bml) : IMod(bml) {}
 
     const char *GetID() override { return "BallrainIO"; }
-    const char *GetVersion() override { return "0.3.4"; }
+    const char *GetVersion() override { return "0.3.5"; }
     const char *GetName() override { return "BallrainIO"; }
     const char *GetAuthor() override { return "Swung0x48"; }
     const char *GetDescription() override { return "Ballrain episode I/O (legacy TAS replay, agent mode)."; }
@@ -183,6 +183,7 @@ private:
     void BannerProgress(long long f, long long k);
     unsigned long long m_BannerT0 = 0;   // the replay rate for the progress bar
     long long m_BannerF0 = 0;
+    bool m_BannerHold = false;
     void CaptureClose();
     static void CaptureRenderCallback(CKRenderContext *rc, void *self);
     void CaptureFrame(CKRenderContext *rc);

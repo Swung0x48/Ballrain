@@ -602,7 +602,24 @@ bool BallrainIO::AgentWaitAction() {
         AgentSetState(ST_WAITING);
         HANDLE handles[2] = {m_EvAct, m_ParentProc};
         const DWORD n = m_ParentProc ? 2 : 1;
-        const DWORD r = ::WaitForMultipleObjects(n, handles, FALSE, m_TimeoutMs ? m_TimeoutMs : INFINITE);
+        DWORD r;
+        if (m_BannerFrame < 0) {
+            r = ::WaitForMultipleObjects(n, handles, FALSE, m_TimeoutMs ? m_TimeoutMs : INFINITE);
+        } else {
+            // 0.3.5, the play tool only (BALLRAIN_BANNER_FRAME): the game may wait here for the player (the hand-over
+            // freeze until Enter), so the message queue is checked every 100 ms and Windows does not mark the window
+            // as not responding. Messages are only peeked, never dispatched (no reentry into the game).
+            const unsigned long long t0 = ::GetTickCount64();
+            for (;;) {
+                r = ::WaitForMultipleObjects(n, handles, FALSE, 100);
+                if (r != WAIT_TIMEOUT)
+                    break;
+                MSG msg;
+                ::PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+                if (m_TimeoutMs && ::GetTickCount64() - t0 >= m_TimeoutMs)
+                    break;
+            }
+        }
         AgentSetState(resume);
         if (r != WAIT_OBJECT_0) {
             GetLogger()->Error("agent: %s while waiting for the action of frame %u",
