@@ -105,6 +105,7 @@ class EnvConfig:
     # pauses (scripts/train_m2.py --collect-at tas-pauses: a player / the TAS pauses once before each checkpoint)
     collect_points: list | None = None
     collect_chunk: int = 8  # frames per idle block while the collect macro waits
+    collect_margin_frames: int = 16  # extra paused frames after followers==0 (0 SR cost; prevents 1-2f retail homing cutoff)
     mask_keys_while_paused: bool = True
     pause_keys: int = 0  # keys injected instead of the action's keys while paused
     esc_requires_control: bool = True  # Esc is a no-op unless the player has control or the game is paused
@@ -1194,6 +1195,12 @@ class BallanceEnv(gym.Env):
                 out["waited"] += s.frames_done - n0
                 if s.frames_done == n0:
                     break
+            if not s.ended and t.flags.paused and self.cfg.collect_margin_frames > 0:
+                rem = min(self.cfg.collect_margin_frames, max(0, self.cfg.collect_max_frames - out["waited"]))
+                if rem > 0:
+                    n0 = s.frames_done
+                    s.act(tas.make_frames([self.delta], [self.cfg.pause_keys]), repeat=rem, stop=EPISODE_STOP)
+                    out["waited"] += s.frames_done - n0
             if not s.ended and t.flags.paused:
                 out["unpause"] = self._esc(hold)
         out["followers_after"] = t.followers()
