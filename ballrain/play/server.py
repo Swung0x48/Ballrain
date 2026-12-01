@@ -245,7 +245,7 @@ class PlayApp:
         try:
             if u.path in (f"{PATH}/tasks", f"{PATH}/stretches") and method == "GET":
                 self._auth(hl, client)
-                return self.menu()
+                return self.menu(hl.get("user-agent", ""))
             if u.path == f"{PATH}/completions" and method == "POST":
                 _, acct = self._auth(hl, client)
                 return self.complete(acct, body)
@@ -301,7 +301,7 @@ class PlayApp:
                 out.append((category(s), s, n))
         return out
 
-    def menu(self) -> Response:
+    def menu(self, user_agent: str = "") -> Response:
         """What players choose from: one entry per category (goal + level, e.g. HS01); the hand-over spot inside it is
         drawn by the server for each completion (completions with a category id)."""
         t = self._table()
@@ -313,10 +313,19 @@ class PlayApp:
             e["ready"] += n
             e["spots"] += 1
         items = list(cats.values())
-        # "stretches": the same list for 0.1.0 clients; notice: lines the client prints above the list (tasks.json)
+        # notice: lines the client prints above the list (tasks.json "notice"), led by an update notice when the client
+        # (its User-Agent, BallrainPlay/x.y.z) is older than the newest package on the download page
+        notice = [str(x)[:200] for x in (t.get("notice") or [])][:10]
+        latest = max((tuple(int(x) for x in v.split(".")) for _, _, v, _, _ in self.downloads()), default=None)
+        m = re.match(r"BallrainPlay/(\d+)\.(\d+)\.(\d+)", user_agent or "")
+        if latest and m and tuple(int(x) for x in m.groups()) < latest:
+            lv = ".".join(map(str, latest))
+            notice.insert(0, f"有新版本 {lv}（你在用 {'.'.join(m.groups())}），请到 {self.cfg.public_base_url}{PATH}/guide 下载更新"
+                             "（输入 h 打开）。解压到新文件夹即可，登录和游戏副本不用重来。")
+        # "stretches": the same list for 0.1.0 clients
         return _json("tasks", tasks=items, stretches=items, game_files=t.get("game_files", {}), client_min=CLIENT_MIN,
-                     guide_url=f"{self.cfg.public_base_url}{PATH}/guide",
-                     notice=[str(x)[:200] for x in (t.get("notice") or [])][:10])
+                     guide_url=f"{self.cfg.public_base_url}{PATH}/guide", notice=notice,
+                     latest_version=".".join(map(str, latest)) if latest else None)
 
     def me(self, acct, body: bytes | None) -> Response:
         """GET: the account and its leaderboard switch; POST {"type": "me_update", "leaderboard": bool}."""

@@ -209,3 +209,17 @@ def test_downloads(play):
     assert call(app, "GET", "/v1/game/download/notes.txt").status == 404
     assert call(app, "GET", "/v1/game/download/..%2Fstate.sqlite3").status == 404
     assert call(app, "GET", "/v1/game/download/BallrainPlay-9.9.9-windows-x64.zip").status == 404
+
+
+def test_update_notice(play):
+    app, forum = play
+    tok = login(app, forum)
+    d = app.cfg.data_dir / "downloads"
+    d.mkdir()
+    (d / "BallrainPlay-0.1.10-windows-x64.zip").write_bytes(b"z")
+    old = json.loads(call(app, "GET", "/v1/game/tasks", token=tok, headers={"User-Agent": "BallrainPlay/0.1.6"}).body)
+    assert old["latest_version"] == "0.1.10" and "有新版本 0.1.10（你在用 0.1.6）" in old["notice"][0]
+    new = json.loads(call(app, "GET", "/v1/game/tasks", token=tok, headers={"User-Agent": "BallrainPlay/0.1.10"}).body)
+    assert new["notice"] == []
+    other = json.loads(call(app, "GET", "/v1/game/tasks", token=tok, headers={"User-Agent": "curl/8"}).body)
+    assert other["notice"] == []
