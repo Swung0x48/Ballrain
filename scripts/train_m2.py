@@ -1119,12 +1119,23 @@ def main(argv=None) -> int:
         torch.save(state, f)
         tmp = run_dir / "latest.pt.tmp"
         torch.save(state, tmp)
-        os.replace(tmp, ckpt_path)
+        for attempt in range(12):
+            try:
+                os.replace(tmp, ckpt_path)
+                break
+            except PermissionError as e:
+                if attempt == 11:
+                    log.msg(f"WARNING: latest.pt replace skipped after 12 retries (file busy: {e}); {f.name} saved")
+                else:
+                    time.sleep(min(0.5, 0.05 * (attempt + 1)))
         old = sorted(run_dir.glob("ckpt_*.pt"))
         for o in old[:-5]:
             u = int(o.stem.split("_")[1])
             if u % a.ckpt_keep_every != 0:
-                o.unlink(missing_ok=True)
+                try:
+                    o.unlink(missing_ok=True)
+                except PermissionError:
+                    pass
 
     guard = None
     if a.auto_rollback:
