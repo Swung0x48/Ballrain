@@ -364,11 +364,11 @@ class LivePanelRenderer:
         d.line([(pad + 14, 824), (R - 14, 824)], fill=BORDER, width=1)
         d.text((pad + 14, 833), f"AI 历史最高 PB:  HS {all_pb_hs} ({all_pb_sr:.3f}s)", font=self.fb[15], fill=AMBER)
 
-        # 6. Recent 4 Runs Ticker + Public Dashboard Footer
-        self._card(d, pad, 872, R, 1014)
-        d.text((pad + 14, 882), "最近实跑战绩", font=self.fb[14], fill=INK)
+        # 6. Recent 4 Runs Ticker + RollingStart CTA Footer
+        self._card(d, pad, 870, R, 998)
+        d.text((pad + 14, 879), "最近实跑战绩", font=self.fb[14], fill=INK)
         recent = list(stats.get("recent") or [])[-4:][::-1]
-        yy = 908
+        yy = 903
         if not recent:
             d.text((pad + 14, yy), "首局进行中，完成后自动更新战绩…", font=self.f[13], fill=MUTED)
         for rec in recent:
@@ -377,11 +377,12 @@ class LivePanelRenderer:
             tag = f"HS {rec.get('hs')} ({rec.get('sr_s', 0):.2f}s)" if fin else f"S{rec.get('sector', '?')} {rec.get('end', '翻车')}"
             d.text((pad + 14, yy), f"#{rec.get('seq', 0)}  u{rec.get('update', 0)}", font=self.f[13], fill=MUTED)
             d.text((R - 14, yy), tag, font=self.fb[14], fill=col, anchor="ra")
-            yy += 24
+            yy += 22
 
-        # Footer banner
-        self._card(d, pad, 1024, R, 1068)
-        d.text((PANEL_W // 2, 1046), "在线实时看板 & 挑战 AI: ballrain.swung0x48.com", font=self.fb[14], fill=CYAN, anchor="mm")
+        # Footer CTA banner (RollingStart invite)
+        self._card(d, pad, 1006, R, 1068)
+        d.text((PANEL_W // 2, 1024), "欢迎来这里刷榜和提供新数据！", font=self.fb[15], fill=AMBER, anchor="mm")
+        d.text((PANEL_W // 2, 1050), "https://ballrain.swung0x48.com/rollingstart", font=self.fb[14], fill=CYAN, anchor="mm")
 
         return pygame.image.frombuffer(im.tobytes(), (PANEL_W, H), "RGB")
 
@@ -505,7 +506,7 @@ def main() -> int:
 
     def show_intermission(title: str, subtitle: str, lines: list, duration_s: float, meta: dict | None, status_txt: str) -> bool:
         pb_info = _load_json(pb_path, {"hs": 4723, "sr_ms": 98632})
-        card = panel_r.render_card(title, subtitle, lines, "实时训练看板 & 试玩挑战: https://ballrain.swung0x48.com")
+        card = panel_r.render_card(title, subtitle, lines, "欢迎来刷榜和提供新数据: https://ballrain.swung0x48.com/rollingstart")
         pan = panel_r.render(meta=meta, step=None, obs_vec=None, gframe=0, stats=stats, pb_info=pb_info, status_text=status_txt)
         t_end = time.monotonic() + duration_s
         while time.monotonic() < t_end:
@@ -551,7 +552,7 @@ def main() -> int:
             f"第 #{meta.get('seq', 0)} 局加载中…",
             f"模型版本: 主线最新 u{meta.get('update', 0):,}",
             [("原版 Ballance 1× 原速实机启动中", INK)],
-            "实时看板: https://ballrain.swung0x48.com",
+            "欢迎来刷榜和提供新数据: https://ballrain.swung0x48.com/rollingstart",
         )
         last_seq = -1
         last_step_idx = -2
