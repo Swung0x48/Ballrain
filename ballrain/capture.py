@@ -276,7 +276,7 @@ def encode_final(src: Path, dst: Path, *, fps: float = 60.0, crf: int = 26, maxr
     cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-maxrate", maxrate, "-bufsize", bufsize,
             "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", f"{fps:g}"]
     if audio_wav is not None:
-        cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
+        cmd += ["-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
     cmd += ["-movflags", "+faststart", "-threads", str(threads)]
     if vf:
         cmd += ["-vf", vf]
@@ -290,7 +290,7 @@ def mux_audio(video_mp4: Path, audio_wav: Path, dst_mp4: Path, *, audio_bitrate:
               timeout: float = 600.0) -> Path:
     """Stream-copy H.264 video and mux synced 48 kHz stereo AAC audio into a faststart MP4."""
     cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video_mp4), "-i", str(audio_wav),
-           "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", audio_bitrate,
+           "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate,
            "-ac", "2", "-ar", "48000", "-shortest", "-movflags", "+faststart", str(dst_mp4)]
     r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
                        creationflags=low_priority_flags(idle=True))

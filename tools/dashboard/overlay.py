@@ -1334,7 +1334,7 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
     enc_cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-maxrate", maxrate,
                 "-bufsize", bufsize, "-profile:v", "high", "-pix_fmt", "yuv420p"]
     if audio_wav is not None:
-        enc_cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
+        enc_cmd += ["-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
     enc_cmd += ["-movflags", "+faststart", "-threads", "4", str(dst)]
     fsize = GAME_W * H * 3
     canvas = Image.new("RGB", (W, H))
@@ -1344,6 +1344,7 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
     err_chunks: list[bytes] = []
     err_thread = None
     enc_broken_pipe = False
+    render_ok = False
     frames_written = 0
     t0 = time.time()
     try:
@@ -1386,10 +1387,10 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
                 raise
         if not enc_broken_pipe and not cut and dec.stdout.read(1):
             raise RuntimeError(f"the capture has more than the {nvid} frames its sidecar lists")
+        render_ok = not enc_broken_pipe
     finally:
-        exc_active = sys.exc_info()[0] is not None
         if dec is not None:
-            need_kill = cut or enc_broken_pipe or exc_active
+            need_kill = cut or enc_broken_pipe or not render_ok
             try:
                 if need_kill and dec.poll() is None:
                     dec.kill()
@@ -1415,7 +1416,7 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
             except OSError:
                 pass
             try:
-                if exc_active and enc.poll() is None:
+                if not render_ok and not enc_broken_pipe and enc.poll() is None:
                     enc.kill()
                     enc.wait(timeout=5)
                 else:

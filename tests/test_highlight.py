@@ -644,18 +644,20 @@ def test_capture_audio_pass_cleans_player_on_popen_failure(tmp_path, monkeypatch
     assert Path(seen["env"]["BALLRAIN_AUDIO_SYNC"]).is_absolute()
     assert Path(seen["env"]["BALLRAIN_FRAMES"]).is_absolute()
 
-    # Also test fallback cleanup if ProcessHandle construction itself fails after launch
-    term_pids = []
-    monkeypatch.setattr(instances, "ProcessHandle", lambda pid, exe: (_ for _ in ()).throw(instances.InstanceError("bad")))
-    monkeypatch.setattr(instances, "process_path", lambda pid: str(instances.GameCopy(tmp_path).exe))
-    monkeypatch.setattr(capture._k32, "OpenProcess", lambda *a: 12345)
-    monkeypatch.setattr(capture._k32, "TerminateProcess", lambda h, code: (term_pids.append(h), 1)[1])
-    monkeypatch.setattr(capture._k32, "WaitForSingleObject", lambda h, ms: 0)
-    monkeypatch.setattr(capture._k32, "CloseHandle", lambda h: 1)
-    instances._LAUNCHED[42424] = object()
-    with pytest.raises(instances.InstanceError, match="bad"):
-        capture.capture_audio_pass(fr, Path("rel_out2"), audiocap_exe=fake_exe, log=lambda *a: None)
-    assert term_pids == [12345] and 42424 not in instances._LAUNCHED
+    # Also test fallback cleanup if ProcessHandle construction itself fails after launch (Windows-only ctypes handle)
+    if sys.platform == "win32":
+        term_pids = []
+        monkeypatch.setattr(instances, "ProcessHandle",
+                            lambda pid, exe: (_ for _ in ()).throw(instances.InstanceError("bad")))
+        monkeypatch.setattr(instances, "process_path", lambda pid: str(instances.GameCopy(tmp_path).exe))
+        monkeypatch.setattr(capture._k32, "OpenProcess", lambda *a: 12345)
+        monkeypatch.setattr(capture._k32, "TerminateProcess", lambda h, code: (term_pids.append(h), 1)[1])
+        monkeypatch.setattr(capture._k32, "WaitForSingleObject", lambda h, ms: 0)
+        monkeypatch.setattr(capture._k32, "CloseHandle", lambda h: 1)
+        instances._LAUNCHED[42424] = object()
+        with pytest.raises(instances.InstanceError, match="bad"):
+            capture.capture_audio_pass(fr, Path("rel_out2"), audiocap_exe=fake_exe, log=lambda *a: None)
+        assert term_pids == [12345] and 42424 not in instances._LAUNCHED
 
 
 @pytest.mark.skipif(not Path(r"C:\Windows\Fonts\msyh.ttc").is_file(), reason="needs the Microsoft YaHei font")
@@ -696,6 +698,22 @@ def test_overlay_render_with_audio_and_error_cleanup(tmp_path):
                            audio_wav=wav_p, log=lambda *a: None)
     pr = subprocess.run([ff, "-hide_banner", "-i", str(dst)], capture_output=True, text=True)
     assert "Video: h264" in pr.stderr and "1920x1080" in pr.stderr and "Audio: aac" in pr.stderr
+
+    # Calling render_overlay inside an active except block AND with a short WAV must pad audio (never truncate video)
+    short_wav = tmp_path / "short.wav"
+    with wave.open(str(short_wav), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(np.column_stack([tone[: sr // 10], tone[: sr // 10]]).tobytes())
+    dst_exc = tmp_path / "out_in_except.mp4"
+    try:
+        raise ValueError("caller exception")
+    except ValueError:
+        overlay.render_overlay(work, fr, panel, {"run": "r10", "update": 1}, dst_exc, fps=fps,
+                               audio_wav=short_wav, log=lambda *a: None)
+    dur_exc = capture.probe_duration(dst_exc)
+    assert dur_exc is not None and dur_exc >= (nvid - 0.5) / fps
 
     bad_wav = tmp_path / "corrupt.wav"
     bad_wav.write_bytes(b"not a wav")
