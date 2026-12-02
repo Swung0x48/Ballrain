@@ -234,12 +234,15 @@ def test_cuda_graph_ppo_update_matches_cpu_baseline(actor_heads, value_only):
     rng = np.random.default_rng(5)
     t_logp = np.log(np.full((n, n_act), 1.0 / n_act, dtype=np.float32))
     t_mask = (np.arange(n) % 3 == 0)
-    # Put non-finite garbage on an unmasked row of t_logp to prove branchless masking is NaN-safe!
+    # Put non-finite garbage on unmasked rows of t_logp, t_w, a_logp, and negative/NaN on unmasked a_w!
     t_logp[~t_mask] = -np.inf
     t_w = np.where(np.arange(n) % 2 == 0, 2.0, 1.0).astype(np.float32)
+    t_w[~t_mask] = np.nan
     a_logp = np.log(np.full((n, n_act), 1.0 / n_act, dtype=np.float32))
     a_w = np.zeros(n, dtype=np.float32)
     a_w[:64] = 1.0 / 64.0
+    a_w[64:96] = -1.5  # negative unmasked anchor weight must be ignored (like legacy wa[wa > 0])
+    a_w[96:112] = np.nan  # NaN unmasked anchor weight must not poison the sum
     a_logp[64:] = -np.inf
     d_obs = _make_batch(128, n_obs, n_act, seed=8)["obs"]
     d_act = rng.integers(0, n_act, size=128, dtype=np.int64)
@@ -272,9 +275,9 @@ def test_cuda_graph_ppo_update_matches_cpu_baseline(actor_heads, value_only):
         demo_obs=d_obs, demo_act=d_act, demo_coef=0.1, demo_batch=32,
         sil_obs=s_obs, sil_act=s_act, sil_ret=s_ret, sil_coef=0.1, sil_scale=1.0, sil_batch=32,
     )
-    # Run 2 updates: update 1 captures graph, update 2 replays cached graph!
+    # Run 2 updates: update 1 captures graph, update 2 replays cached graph (no extra capture!)
+    keys_after_u1 = None
     for upd in range(2):
-        # Replace -inf on unmasked rows? No: CPU masks with [m] so -inf never enters; GPU masks with torch.where!
         st_cpu = ppo_update(m_cpu, o_cpu, batch, device="cpu", gen=torch.Generator().manual_seed(10 + upd), **kw)
         st_gpu = ppo_update(m_gpu, o_gpu, batch, device="cuda:0", gen=torch.Generator().manual_seed(10 + upd), **kw)
         assert "nonfinite" not in st_cpu and "nonfinite" not in st_gpu
@@ -286,7 +289,24 @@ def test_cuda_graph_ppo_update_matches_cpu_baseline(actor_heads, value_only):
         for (name, p_cpu), (_, p_gpu) in zip(m_cpu.named_parameters(), m_gpu.named_parameters()):
             np.testing.assert_allclose(p_gpu.detach().cpu().numpy(), p_cpu.detach().numpy(), rtol=1e-4, atol=1e-5,
                                        err_msg=f"param {name} upd {upd}")
-    assert getattr(o_gpu, "_ppo_cuda_graphs", None), "Expected CUDAGraph cache to be populated on warm CUDA Adam"
+        if upd == 0:
+            keys_after_u1 = list(o_gpu._ppo_cuda_graphs.keys())
+            assert len(keys_after_u1) >= 1
+        else:
+            assert list(o_gpu._ppo_cuda_graphs.keys()) == keys_after_u1, "Expected CUDAGraph cache reuse on update 2"
+
+    # Changing LR must miss the cached graph key and capture a new graph matching CPU parity!
+    for g in o_cpu.param_groups:
+        g["lr"] = 1e-4
+    for g in o_gpu.param_groups:
+        g["lr"] = 1e-4
+    st_cpu = ppo_update(m_cpu, o_cpu, batch, device="cpu", gen=torch.Generator().manual_seed(99), **kw)
+    st_gpu = ppo_update(m_gpu, o_gpu, batch, device="cuda:0", gen=torch.Generator().manual_seed(99), **kw)
+    assert "nonfinite" not in st_cpu and "nonfinite" not in st_gpu
+    assert len(o_gpu._ppo_cuda_graphs) > len(keys_after_u1), "Expected new CUDAGraph capture after LR change"
+    for (name, p_cpu), (_, p_gpu) in zip(m_cpu.named_parameters(), m_gpu.named_parameters()):
+        np.testing.assert_allclose(p_gpu.detach().cpu().numpy(), p_cpu.detach().numpy(), rtol=1e-4, atol=1e-5,
+                                   err_msg=f"param {name} after LR change")
 
 
 @pytest.mark.skipif(not HAS_CUDA, reason="CUDA not available")
@@ -320,6 +340,7 @@ def test_cuda_ball_type_unused_head_and_nonfinite_restore():
     bad["adv"][0] = -50.0
     st_nf = ppo_update(m, o, bad, 2, 64, 0.2, 0.5, 0.01, 0.5, device="cuda:0", gen=torch.Generator().manual_seed(3))
     assert "nonfinite" in st_nf and st_nf["nonfinite"]["term"] in ("pg_loss", "grad_norm", "loss")
+    assert not getattr(o, "_ppo_cuda_graphs", None), "Stale CUDAGraphs must be cleared on nonfinite restore"
     for k, v in before_nf.items():
         assert torch.equal(v, m.state_dict()[k]), f"{k} was not restored on nonfinite!"
     for p, s_old in step_before_nf.items():

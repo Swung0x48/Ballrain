@@ -484,7 +484,8 @@ def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], 
         lt_safe = torch.where(b_tmask.unsqueeze(-1), b_tlp, torch.zeros_like(b_tlp))
         kl_r = (lt_safe.exp() * (lt_safe - logp_all)).sum(-1)
         if has_tw:
-            kl_r = kl_r * b_tw
+            tw_safe = torch.where(b_tmask, b_tw, torch.zeros_like(b_tw))
+            kl_r = kl_r * tw_safe
         mf = b_tmask.to(kl_r.dtype)
         kl_t = (kl_r * mf).sum() / mf.sum().clamp(min=1.0)
         loss = loss + c_tcoef * kl_t
@@ -509,8 +510,9 @@ def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], 
     kl_a = zero
     if use_anchor and not value_only:
         ma = b_aw > 0
+        aw_safe = torch.where(ma, b_aw, torch.zeros_like(b_aw))
         la_safe = torch.where(ma.unsqueeze(-1), b_alp, torch.zeros_like(b_alp))
-        kl_a = (b_aw * (la_safe.exp() * (la_safe - logp_all)).sum(-1)).sum() * c_ascale
+        kl_a = (aw_safe * (la_safe.exp() * (la_safe - logp_all)).sum(-1)).sum() * c_ascale
         loss = loss + c_acoef * kl_a
 
     opt.zero_grad(set_to_none=True)
@@ -1026,6 +1028,8 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
     if nonfinite is not None:
         model.load_state_dict(snap)
         opt.load_state_dict(opt_snap)
+        if hasattr(opt, "_ppo_cuda_graphs"):
+            opt._ppo_cuda_graphs.clear()
         opt.zero_grad(set_to_none=True)
     out = {k: float(np.mean(v)) if v else float("nan") for k, v in stats.items()}
     out["early_stop"] = float(stop)

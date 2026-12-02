@@ -1476,17 +1476,16 @@ def main(argv=None) -> int:
         ]
 
         def cam_view_tensor(raw_t: torch.Tensor) -> torch.Tensor:
-            """GPU-equivalent of own_camera.view(): writes TAS camera columns into a cloned device tensor."""
+            """GPU-equivalent of own_camera.view(): writes TAS camera columns into a cloned device tensor (sync-free)."""
             out = raw_t.clone()
             s = out[:, _cv_s_col].to(torch.float64) * _cv_len
             for s0, s1, (cv, sv) in _cv_segs:
                 m = (s >= s0) & (s < s1)
-                if bool(m.any()):
-                    out[m, _cv_yr] = cv
-                    out[m, _cv_yr + 1] = sv
-                    out[m, _cv_y] = cv
-                    out[m, _cv_y + 1] = sv
-                    out[m, _cv_rot] = 0.0
+                out[:, _cv_yr] = torch.where(m, cv, out[:, _cv_yr])
+                out[:, _cv_yr + 1] = torch.where(m, sv, out[:, _cv_yr + 1])
+                out[:, _cv_y] = torch.where(m, cv, out[:, _cv_y])
+                out[:, _cv_y + 1] = torch.where(m, sv, out[:, _cv_y + 1])
+                out[:, _cv_rot] = torch.where(m, 0.0, out[:, _cv_rot])
             return out
 
         def anchor_view(raw, groups):
@@ -1747,7 +1746,9 @@ def main(argv=None) -> int:
                 if bool(torch.isfinite(raw_t).all()):
                     skipped = False
                 else:
-                    skipped = nf_guard.check(u_next, chunks, {"raw": raw}, model, opt)
+                    # Pass float32-cast array so float64->float32 overflow is still logged/dumped by nf_guard.
+                    nf_guard.check(u_next, chunks, {"raw": np.asarray(raw, dtype=np.float32)}, model, opt)
+                    skipped = True
                 if not skipped:
                     rms.update_tensor(raw_t)
             else:
