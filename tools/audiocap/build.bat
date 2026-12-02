@@ -7,8 +7,8 @@ if not defined VS (echo Visual Studio C++ tools not found & exit /b 1)
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul || exit /b 1
 set "OUT=%~1"
 if not defined OUT set "OUT=%~dp0..\..\runtime\audiocap"
-if not exist "%OUT%" mkdir "%OUT%"
-cd /d "%OUT%"
+if not exist "%OUT%" mkdir "%OUT%" || exit /b 1
+cd /d "%OUT%" || exit /b 1
 cl /nologo /O2 /W3 /EHsc /MT /std:c++17 "%~dp0proc_audio_cap.cpp" /link mmdevapi.lib ole32.lib runtimeobject.lib /OUT:proc_audio_cap.exe || exit /b 1
-del /q *.obj 2>nul
+del /q proc_audio_cap.obj 2>nul
 echo AUDIOCAP-BUILD-OK

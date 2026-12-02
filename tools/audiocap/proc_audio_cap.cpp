@@ -3,14 +3,9 @@
 // PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE so ONLY the target process tree is captured
 // (zero desktop / browser / OS audio bleed).
 //
-// Optional helper mode:
-//   --route-pid <pid> --endpoint-match "Virtual Audio Cable"
-//   Routes the target PID's render output to the matching active WASAPI render endpoint (e.g. VAC Line 1)
-//   using Windows 10/11 IAudioPolicyConfigFactory::SetPersistedDefaultAudioEndpoint so user speakers stay silent.
-//
 // Capture usage:
 //   proc_audio_cap.exe --pid <pid> --out <wav> [--meta <json>] [--max-s <sec>] [--stop-event <name>]
-//                      [--route-match <substr>]
+//                      [--route-match <substr>] [--route-only]
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -56,7 +51,7 @@
 
 namespace {
 
-// Undocumented Win10/11 AudioPolicyConfig WinRT interface (identical to Windows Sound Mixer per-app routing).
+// Undocumented Win10/11 AudioPolicyConfig WinRT interface (Windows Sound Mixer per-app routing).
 // 21H2 / Win11 IID: {ab3d4648-e242-459f-b02f-541c70306324}
 static const GUID IID_IAudioPolicyConfigFactory21H2 = {
     0xab3d4648, 0xe242, 0x459f, {0xb0, 0x2f, 0x54, 0x1c, 0x70, 0x30, 0x63, 0x24}};
@@ -91,8 +86,10 @@ struct IAudioPolicyConfigFactory21H2 : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE ClearAllPersistedApplicationDefaultEndpoints() = 0;
 };
 
-// Device interface GUID for audio render endpoints (DEVINTERFACE_AUDIO_RENDER)
 static const wchar_t kDevInterfaceRender[] = L"{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+
+// Maximum RIFF WAV data payload bytes so chunkSize = 36 + dataSize fits cleanly in uint32_t.
+static constexpr uint64_t kMaxWavDataBytes = 0xFFFFFF00ull - 36ull;
 
 static std::wstring ToLowerW(const std::wstring &s) {
     std::wstring out = s;
@@ -147,31 +144,76 @@ static bool FindRenderEndpointBySubstr(const std::wstring &matchSubstr, std::wst
     return found;
 }
 
-static bool RouteProcessToEndpoint(DWORD pid, const std::wstring &endpointId, std::string &errOut) {
-    // Win11 AudioPolicyConfig expects the MMDEVAPI device interface path:
-    //   \\?\SWD#MMDEVAPI#<endpointId>#{e6327cad-dcec-4949-ae8a-991e976a79d2}
-    // Check first whether the system default render endpoint already IS this endpoint (already silent-routed!).
-    {
-        IMMDeviceEnumerator *en = nullptr;
-        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                       __uuidof(IMMDeviceEnumerator), (void **)&en)) && en) {
-            IMMDevice *defDev = nullptr;
-            if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
-                LPWSTR defId = nullptr;
-                bool same = false;
-                if (SUCCEEDED(defDev->GetId(&defId)) && defId) {
-                    same = (_wcsicmp(defId, endpointId.c_str()) == 0);
-                    CoTaskMemFree(defId);
-                }
-                defDev->Release();
-                if (same) {
-                    en->Release();
-                    return true;
-                }
+static bool IsDefaultRenderEndpoint(const std::wstring &endpointId) {
+    IMMDeviceEnumerator *en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator), (void **)&en)) || !en)
+        return false;
+    bool sameConsole = false, sameMulti = false;
+    for (ERole role : {eConsole, eMultimedia}) {
+        IMMDevice *defDev = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, role, &defDev)) && defDev) {
+            LPWSTR defId = nullptr;
+            if (SUCCEEDED(defDev->GetId(&defId)) && defId) {
+                const bool match = (_wcsicmp(defId, endpointId.c_str()) == 0);
+                if (role == eConsole)
+                    sameConsole = match;
+                else
+                    sameMulti = match;
+                CoTaskMemFree(defId);
             }
-            en->Release();
+            defDev->Release();
         }
     }
+    en->Release();
+    return sameConsole && sameMulti;
+}
+
+static std::wstring HStringToWString(HSTRING hs) {
+    if (!hs)
+        return {};
+    UINT32 len = 0;
+    const wchar_t *raw = WindowsGetStringRawBuffer(hs, &len);
+    return (raw && len > 0) ? std::wstring(raw, len) : std::wstring();
+}
+
+// RAII guard: restores any persisted per-app audio endpoint override we modified on exit/error.
+struct ScopedRouteGuard {
+    IAudioPolicyConfigFactory21H2 *factory = nullptr;
+    DWORD pid = 0;
+    bool modified = false;
+    bool prevConsoleValid = false;
+    bool prevMultiValid = false;
+    std::wstring prevConsole;
+    std::wstring prevMulti;
+
+    ~ScopedRouteGuard() { Restore(); }
+
+    void Restore() {
+        if (modified && factory && pid != 0) {
+            auto apply = [&](ERole role, bool valid, const std::wstring &val) {
+                if (!valid)
+                    return;
+                HSTRING hs = nullptr;
+                if (!val.empty())
+                    WindowsCreateString(val.c_str(), (UINT32)val.size(), &hs);
+                factory->SetPersistedDefaultAudioEndpoint(pid, eRender, role, hs);
+                if (hs)
+                    WindowsDeleteString(hs);
+            };
+            apply(eConsole, prevConsoleValid, prevConsole);
+            apply(eMultimedia, prevMultiValid, prevMulti);
+            modified = false;
+        }
+        if (factory) {
+            factory->Release();
+            factory = nullptr;
+        }
+    }
+};
+
+static bool RouteProcessToEndpoint(DWORD pid, const std::wstring &endpointId, bool persistOnly,
+                                   ScopedRouteGuard &guard, std::string &errOut) {
     const std::wstring ifacePath = L"\\\\?\\SWD#MMDEVAPI#" + endpointId + L"#" + kDevInterfaceRender;
     HSTRING hClass = nullptr;
     const wchar_t kClassName[] = L"Windows.Media.Internal.AudioPolicyConfig";
@@ -185,31 +227,81 @@ static bool RouteProcessToEndpoint(DWORD pid, const std::wstring &endpointId, st
     if (FAILED(hr) || !factory) {
         hr = RoGetActivationFactory(hClass, IID_IAudioPolicyConfigFactoryLegacy, (void **)&factory);
     }
-    bool ok = false;
-    if (SUCCEEDED(hr) && factory) {
-        for (const std::wstring &cand : {ifacePath, endpointId}) {
-            HSTRING hDev = nullptr;
-            if (FAILED(WindowsCreateString(cand.c_str(), (UINT32)cand.size(), &hDev)))
-                continue;
-            HRESULT hr1 = factory->SetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, hDev);
-            HRESULT hr2 = factory->SetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, hDev);
-            WindowsDeleteString(hDev);
-            if (SUCCEEDED(hr1) && SUCCEEDED(hr2)) {
-                ok = true;
-                break;
-            }
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "SetPersistedDefaultAudioEndpoint failed (0x%08lX, 0x%08lX)",
-                          (unsigned long)hr1, (unsigned long)hr2);
-            errOut = buf;
-        }
-        factory->Release();
-    } else {
+    WindowsDeleteString(hClass);
+
+    if (FAILED(hr) || !factory) {
+        if (IsDefaultRenderEndpoint(endpointId))
+            return true;
         char buf[128];
         std::snprintf(buf, sizeof(buf), "RoGetActivationFactory failed (0x%08lX)", (unsigned long)hr);
         errOut = buf;
+        return false;
     }
-    WindowsDeleteString(hClass);
+
+    // Inspect existing persisted per-app overrides BEFORE checking the system default shortcut
+    HSTRING hPrevC = nullptr, hPrevM = nullptr;
+    const HRESULT ghrC = factory->GetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, &hPrevC);
+    const HRESULT ghrM = factory->GetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, &hPrevM);
+    const std::wstring prevC = SUCCEEDED(ghrC) ? HStringToWString(hPrevC) : std::wstring();
+    const std::wstring prevM = SUCCEEDED(ghrM) ? HStringToWString(hPrevM) : std::wstring();
+    if (hPrevC)
+        WindowsDeleteString(hPrevC);
+    if (hPrevM)
+        WindowsDeleteString(hPrevM);
+
+    auto matchesTarget = [&](const std::wstring &s) {
+        return _wcsicmp(s.c_str(), ifacePath.c_str()) == 0 || _wcsicmp(s.c_str(), endpointId.c_str()) == 0;
+    };
+    const bool alreadyExplicit = matchesTarget(prevC) && matchesTarget(prevM);
+    const bool noOverrideAndDefault = prevC.empty() && prevM.empty() && IsDefaultRenderEndpoint(endpointId);
+    if (alreadyExplicit || noOverrideAndDefault) {
+        factory->Release();
+        return true;
+    }
+
+    bool ok = false;
+    for (const std::wstring &cand : {ifacePath, endpointId}) {
+        HSTRING hDev = nullptr;
+        if (FAILED(WindowsCreateString(cand.c_str(), (UINT32)cand.size(), &hDev)))
+            continue;
+        HRESULT hr1 = factory->SetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, hDev);
+        HRESULT hr2 = factory->SetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, hDev);
+        WindowsDeleteString(hDev);
+        if (SUCCEEDED(hr1) && SUCCEEDED(hr2)) {
+            ok = true;
+            break;
+        }
+        // Roll back partial single-role mutation if only one succeeded
+        if (SUCCEEDED(hr1) != SUCCEEDED(hr2)) {
+            HSTRING hRestore = nullptr;
+            if (SUCCEEDED(hr1) && SUCCEEDED(ghrC)) {
+                if (!prevC.empty())
+                    WindowsCreateString(prevC.c_str(), (UINT32)prevC.size(), &hRestore);
+                factory->SetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, hRestore);
+            } else if (SUCCEEDED(hr2) && SUCCEEDED(ghrM)) {
+                if (!prevM.empty())
+                    WindowsCreateString(prevM.c_str(), (UINT32)prevM.size(), &hRestore);
+                factory->SetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, hRestore);
+            }
+            if (hRestore)
+                WindowsDeleteString(hRestore);
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "SetPersistedDefaultAudioEndpoint failed (0x%08lX, 0x%08lX)",
+                      (unsigned long)hr1, (unsigned long)hr2);
+        errOut = buf;
+    }
+    if (ok && !persistOnly) {
+        guard.factory = factory;
+        guard.pid = pid;
+        guard.modified = true;
+        guard.prevConsoleValid = SUCCEEDED(ghrC);
+        guard.prevMultiValid = SUCCEEDED(ghrM);
+        guard.prevConsole = prevC;
+        guard.prevMulti = prevM;
+    } else {
+        factory->Release();
+    }
     return ok;
 }
 
@@ -258,7 +350,8 @@ public:
         } else {
             m_hr = FAILED(hr) ? hr : hrActivate;
         }
-        SetEvent(m_done);
+        if (m_done)
+            SetEvent(m_done);
         return S_OK;
     }
 
@@ -276,6 +369,48 @@ private:
     HRESULT m_hr = E_FAIL;
     IAudioClient *m_client = nullptr;
 };
+
+static bool ActivateLoopbackClient(DWORD targetPid, IAudioClient **outClient, HRESULT *outHr) {
+    *outClient = nullptr;
+    *outHr = E_FAIL;
+    AUDIOCLIENT_ACTIVATION_PARAMS actParams = {};
+    actParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    actParams.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    actParams.ProcessLoopbackParams.TargetProcessId = targetPid;
+
+    PROPVARIANT pv = {};
+    pv.vt = VT_BLOB;
+    pv.blob.cbSize = sizeof(actParams);
+    pv.blob.pBlobData = reinterpret_cast<BYTE *>(&actParams);
+
+    auto *handler = new ActivationHandler();
+    if (!handler->Event()) {
+        handler->Release();
+        *outHr = HRESULT_FROM_WIN32(GetLastError());
+        return false;
+    }
+    IActivateAudioInterfaceAsyncOperation *asyncOp = nullptr;
+    HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient),
+                                             &pv, handler, &asyncOp);
+    if (FAILED(hr)) {
+        handler->Release();
+        *outHr = hr;
+        return false;
+    }
+    const DWORD wr = WaitForSingleObject(handler->Event(), 10000);
+    if (asyncOp)
+        asyncOp->Release();
+    if (wr != WAIT_OBJECT_0) {
+        // Do not read handler->m_client or m_hr on timeout (callback may still race); just release our ref.
+        handler->Release();
+        *outHr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        return false;
+    }
+    *outHr = handler->Result();
+    *outClient = handler->DetachClient();
+    handler->Release();
+    return SUCCEEDED(*outHr) && (*outClient != nullptr);
+}
 
 #pragma pack(push, 1)
 struct WavHeader {
@@ -339,6 +474,32 @@ static bool WriteAll(HANDLE h, const void *buf, size_t n) {
     return true;
 }
 
+struct ComScope {
+    bool roOwned = false;
+    bool coOwned = false;
+    bool Init(HRESULT &hrOut) {
+        hrOut = RoInitialize(RO_INIT_MULTITHREADED);
+        if (SUCCEEDED(hrOut)) {
+            roOwned = true;
+            return true;
+        }
+        if (hrOut == RPC_E_CHANGED_MODE)
+            return true;
+        hrOut = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(hrOut)) {
+            coOwned = true;
+            return true;
+        }
+        return hrOut == RPC_E_CHANGED_MODE;
+    }
+    ~ComScope() {
+        if (roOwned)
+            RoUninitialize();
+        else if (coOwned)
+            CoUninitialize();
+    }
+};
+
 }  // namespace
 
 int wmain(int argc, wchar_t **argv) {
@@ -379,23 +540,21 @@ int wmain(int argc, wchar_t **argv) {
 
     SetConsoleCtrlHandler(CtrlHandler, TRUE);
 
-    HRESULT hrInit = RoInitialize(RO_INIT_MULTITHREADED);
-    bool roOwned = SUCCEEDED(hrInit);
-    if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE) {
-        hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE) {
-            std::fprintf(stderr, "COM/WinRT init failed: 0x%08lX\n", (unsigned long)hrInit);
-            return 1;
-        }
+    ComScope com;
+    HRESULT hrInit = E_FAIL;
+    if (!com.Init(hrInit)) {
+        std::fprintf(stderr, "COM/WinRT init failed: 0x%08lX\n", (unsigned long)hrInit);
+        return 1;
     }
 
+    ScopedRouteGuard routeGuard;
     std::wstring routedName;
     std::string routeErr;
     bool routedOk = false;
     if (!routeMatch.empty()) {
         std::wstring epId;
         if (FindRenderEndpointBySubstr(routeMatch, epId, routedName)) {
-            routedOk = RouteProcessToEndpoint(targetPid, epId, routeErr);
+            routedOk = RouteProcessToEndpoint(targetPid, epId, routeOnly, routeGuard, routeErr);
         } else {
             routeErr = "no active render endpoint matching substring";
         }
@@ -406,8 +565,6 @@ int wmain(int argc, wchar_t **argv) {
             } else {
                 std::fprintf(stderr, "route failed: %s\n", routeErr.c_str());
             }
-            if (roOwned)
-                RoUninitialize();
             return routedOk ? 0 : 1;
         }
     }
@@ -416,44 +573,6 @@ int wmain(int argc, wchar_t **argv) {
     HANDLE stopEv = nullptr;
     if (!stopEventName.empty())
         stopEv = CreateEventW(nullptr, TRUE, FALSE, stopEventName.c_str());
-
-    // Activate Win11 Per-PID Process Loopback
-    AUDIOCLIENT_ACTIVATION_PARAMS actParams = {};
-    actParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
-    actParams.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
-    actParams.ProcessLoopbackParams.TargetProcessId = targetPid;
-
-    PROPVARIANT pv = {};
-    pv.vt = VT_BLOB;
-    pv.blob.cbSize = sizeof(actParams);
-    pv.blob.pBlobData = reinterpret_cast<BYTE *>(&actParams);
-
-    auto *handler = new ActivationHandler();
-    IActivateAudioInterfaceAsyncOperation *asyncOp = nullptr;
-    HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient),
-                                             &pv, handler, &asyncOp);
-    if (FAILED(hr)) {
-        std::fprintf(stderr, "ActivateAudioInterfaceAsync failed: 0x%08lX\n", (unsigned long)hr);
-        handler->Release();
-        if (stopEv) CloseHandle(stopEv);
-        if (targetProc) CloseHandle(targetProc);
-        if (roOwned) RoUninitialize();
-        return 1;
-    }
-
-    WaitForSingleObject(handler->Event(), 10000);
-    if (asyncOp)
-        asyncOp->Release();
-    IAudioClient *client = handler->DetachClient();
-    HRESULT actHr = handler->Result();
-    handler->Release();
-    if (FAILED(actHr) || !client) {
-        std::fprintf(stderr, "Process loopback activation failed: 0x%08lX\n", (unsigned long)actHr);
-        if (stopEv) CloseHandle(stopEv);
-        if (targetProc) CloseHandle(targetProc);
-        if (roOwned) RoUninitialize();
-        return 1;
-    }
 
     // 48 kHz, 16-bit signed PCM stereo
     WAVEFORMATEX wfx = {};
@@ -464,35 +583,45 @@ int wmain(int argc, wchar_t **argv) {
     wfx.nBlockAlign = (WORD)(wfx.nChannels * (wfx.wBitsPerSample / 8));
     wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
 
+    // Activate & initialize; on AUTOCONVERTPCM retry, activate a fresh IAudioClient.
+    IAudioClient *client = nullptr;
+    HRESULT hr = E_FAIL;
     const DWORD flagsBase = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flagsBase, 0, 0, &wfx, nullptr);
-    if (FAILED(hr)) {
-        hr = client->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            flagsBase | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            0, 0, &wfx, nullptr);
-    }
-    if (FAILED(hr)) {
-        std::fprintf(stderr, "IAudioClient::Initialize failed: 0x%08lX\n", (unsigned long)hr);
+    const DWORD flagCandidates[2] = {
+        flagsBase,
+        flagsBase | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    };
+    for (DWORD flags : flagCandidates) {
+        if (!ActivateLoopbackClient(targetPid, &client, &hr))
+            break;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wfx, nullptr);
+        if (SUCCEEDED(hr))
+            break;
         client->Release();
+        client = nullptr;
+    }
+    if (FAILED(hr) || !client) {
+        std::fprintf(stderr, "Process loopback activate/init failed: 0x%08lX\n", (unsigned long)hr);
         if (stopEv) CloseHandle(stopEv);
         if (targetProc) CloseHandle(targetProc);
-        if (roOwned) RoUninitialize();
         return 1;
     }
 
     HANDLE sampleEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    hr = client->SetEventHandle(sampleEv);
     IAudioCaptureClient *capClient = nullptr;
-    if (SUCCEEDED(hr))
-        hr = client->GetService(__uuidof(IAudioCaptureClient), (void **)&capClient);
+    if (!sampleEv) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    } else {
+        hr = client->SetEventHandle(sampleEv);
+        if (SUCCEEDED(hr))
+            hr = client->GetService(__uuidof(IAudioCaptureClient), (void **)&capClient);
+    }
     if (FAILED(hr) || !capClient) {
-        std::fprintf(stderr, "GetService(IAudioCaptureClient) failed: 0x%08lX\n", (unsigned long)hr);
+        std::fprintf(stderr, "Audio capture setup failed: 0x%08lX\n", (unsigned long)hr);
         if (sampleEv) CloseHandle(sampleEv);
         client->Release();
         if (stopEv) CloseHandle(stopEv);
         if (targetProc) CloseHandle(targetProc);
-        if (roOwned) RoUninitialize();
         return 1;
     }
 
@@ -505,7 +634,6 @@ int wmain(int argc, wchar_t **argv) {
         client->Release();
         if (stopEv) CloseHandle(stopEv);
         if (targetProc) CloseHandle(targetProc);
-        if (roOwned) RoUninitialize();
         return 1;
     }
 
@@ -521,7 +649,16 @@ int wmain(int argc, wchar_t **argv) {
     hdr.blockAlign = wfx.nBlockAlign;
     hdr.bitsPerSample = wfx.wBitsPerSample;
     std::memcpy(hdr.data, "data", 4);
-    WriteAll(wavFile, &hdr, sizeof(hdr));
+    if (!WriteAll(wavFile, &hdr, sizeof(hdr))) {
+        std::fprintf(stderr, "WAV header write failed: %lu\n", GetLastError());
+        CloseHandle(wavFile);
+        capClient->Release();
+        CloseHandle(sampleEv);
+        client->Release();
+        if (stopEv) CloseHandle(stopEv);
+        if (targetProc) CloseHandle(targetProc);
+        return 1;
+    }
 
     LARGE_INTEGER qpcFreqLi = {}, qpcStartLi = {}, qpcEndLi = {};
     QueryPerformanceFrequency(&qpcFreqLi);
@@ -536,7 +673,6 @@ int wmain(int argc, wchar_t **argv) {
         client->Release();
         if (stopEv) CloseHandle(stopEv);
         if (targetProc) CloseHandle(targetProc);
-        if (roOwned) RoUninitialize();
         return 1;
     }
     QueryPerformanceCounter(&qpcStartLi);
@@ -546,51 +682,136 @@ int wmain(int argc, wchar_t **argv) {
     uint64_t totalFrames = 0;
     uint64_t silentFrames = 0;
     uint64_t discontCount = 0;
+    uint64_t discontInsertedFrames = 0;
+    bool hasLastDevPos = false;
+    uint64_t expectedDevPos = 0;
     double peak = 0.0;
     double sumSq = 0.0;
+    bool fatalErr = false;
+    bool riffCapHit = false;
+    std::string fatalMsg;
     std::vector<int16_t> zeros;
+
+    auto writeSilence = [&](uint64_t nFrames) -> bool {
+        while (nFrames > 0) {
+            const uint64_t curBytes = totalFrames * wfx.nBlockAlign;
+            if (curBytes >= kMaxWavDataBytes) {
+                riffCapHit = true;
+                return false;
+            }
+            const uint64_t maxFramesLeft = (kMaxWavDataBytes - curBytes) / wfx.nBlockAlign;
+            const uint64_t chunkF = std::min<uint64_t>({nFrames, maxFramesLeft, 48000ull});
+            if (chunkF == 0) {
+                riffCapHit = true;
+                return false;
+            }
+            const size_t nSamples = (size_t)chunkF * wfx.nChannels;
+            if (zeros.size() < nSamples)
+                zeros.assign(nSamples, 0);
+            if (!WriteAll(wavFile, zeros.data(), nSamples * sizeof(int16_t))) {
+                fatalErr = true;
+                fatalMsg = "WAV silence write failed";
+                return false;
+            }
+            totalFrames += chunkF;
+            silentFrames += chunkF;
+            nFrames -= chunkF;
+        }
+        return true;
+    };
 
     auto drain = [&]() {
         UINT32 pktLen = 0;
-        while (SUCCEEDED(capClient->GetNextPacketSize(&pktLen)) && pktLen > 0) {
+        while (!fatalErr && !riffCapHit) {
+            HRESULT nhr = capClient->GetNextPacketSize(&pktLen);
+            if (FAILED(nhr)) {
+                fatalErr = true;
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "GetNextPacketSize failed: 0x%08lX", (unsigned long)nhr);
+                fatalMsg = buf;
+                break;
+            }
+            if (pktLen == 0)
+                break;
             BYTE *data = nullptr;
             UINT32 nFrames = 0;
             DWORD flags = 0;
             UINT64 devPos = 0, qpcPos = 0;
             HRESULT ghr = capClient->GetBuffer(&data, &nFrames, &flags, &devPos, &qpcPos);
-            if (FAILED(ghr))
+            if (ghr == AUDCLNT_S_BUFFER_EMPTY)
                 break;
+            if (FAILED(ghr)) {
+                fatalErr = true;
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "GetBuffer failed: 0x%08lX", (unsigned long)ghr);
+                fatalMsg = buf;
+                break;
+            }
             if (nFrames > 0) {
                 if (qpcFirstSample == 0) {
-                    LARGE_INTEGER nowLi = {};
-                    QueryPerformanceCounter(&nowLi);
-                    // Estimate exact QPC of sample 0 of the first captured packet
-                    const int64_t pktTicks = (int64_t)std::llround((double)nFrames * (double)qpcFreq / (double)wfx.nSamplesPerSec);
-                    qpcFirstSample = nowLi.QuadPart - pktTicks;
-                    wasapiQpc0 = qpcPos;
+                    if (!(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && qpcPos > 0) {
+                        // WASAPI pu64QPCPosition is in 100-ns units; convert exactly to raw QPC ticks.
+                        if (qpcFreq == 10000000LL) {
+                            qpcFirstSample = (int64_t)qpcPos;
+                        } else {
+                            const uint64_t fq = (uint64_t)qpcFreq;
+                            qpcFirstSample = (int64_t)((qpcPos / 10000000ULL) * fq +
+                                                       ((qpcPos % 10000000ULL) * fq + 5000000ULL) / 10000000ULL);
+                        }
+                        wasapiQpc0 = qpcPos;
+                    } else {
+                        LARGE_INTEGER nowLi = {};
+                        QueryPerformanceCounter(&nowLi);
+                        const int64_t pktTicks =
+                            (int64_t)std::llround((double)nFrames * (double)qpcFreq / (double)wfx.nSamplesPerSec);
+                        qpcFirstSample = nowLi.QuadPart - pktTicks;
+                    }
                 }
                 if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
                     ++discontCount;
-                const size_t nSamples = (size_t)nFrames * wfx.nChannels;
-                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
-                    silentFrames += nFrames;
-                    if (zeros.size() < nSamples)
-                        zeros.assign(nSamples, 0);
-                    WriteAll(wavFile, zeros.data(), nSamples * sizeof(int16_t));
-                } else {
-                    const int16_t *pcm = reinterpret_cast<const int16_t *>(data);
-                    for (size_t k = 0; k < nSamples; ++k) {
-                        const double v = (double)pcm[k] / 32768.0;
-                        const double av = std::fabs(v);
-                        if (av > peak)
-                            peak = av;
-                        sumSq += v * v;
+                // Bridge dropped packets on discontinuity using device position delta (bounded to <= 10s).
+                if (hasLastDevPos && devPos > expectedDevPos) {
+                    const uint64_t gap = devPos - expectedDevPos;
+                    if (gap <= (uint64_t)wfx.nSamplesPerSec * 10ull) {
+                        if (writeSilence(gap))
+                            discontInsertedFrames += gap;
                     }
-                    WriteAll(wavFile, data, nSamples * sizeof(int16_t));
                 }
-                totalFrames += nFrames;
+                if (!fatalErr && !riffCapHit) {
+                    const uint64_t curBytes = totalFrames * wfx.nBlockAlign;
+                    const uint64_t pktBytes = (uint64_t)nFrames * wfx.nBlockAlign;
+                    if (curBytes + pktBytes > kMaxWavDataBytes) {
+                        riffCapHit = true;
+                    } else if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+                        writeSilence(nFrames);
+                    } else {
+                        const size_t nSamples = (size_t)nFrames * wfx.nChannels;
+                        if (!WriteAll(wavFile, data, nSamples * sizeof(int16_t))) {
+                            fatalErr = true;
+                            fatalMsg = "WAV data write failed";
+                        } else {
+                            const int16_t *pcm = reinterpret_cast<const int16_t *>(data);
+                            for (size_t k = 0; k < nSamples; ++k) {
+                                const double v = (double)pcm[k] / 32768.0;
+                                const double av = std::fabs(v);
+                                if (av > peak)
+                                    peak = av;
+                                sumSq += v * v;
+                            }
+                            totalFrames += nFrames;
+                        }
+                    }
+                }
+                hasLastDevPos = true;
+                expectedDevPos = devPos + nFrames;
             }
-            capClient->ReleaseBuffer(nFrames);
+            HRESULT rhr = capClient->ReleaseBuffer(nFrames);
+            if (FAILED(rhr) && !fatalErr) {
+                fatalErr = true;
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "ReleaseBuffer failed: 0x%08lX", (unsigned long)rhr);
+                fatalMsg = buf;
+            }
         }
     };
 
@@ -608,7 +829,7 @@ int wmain(int argc, wchar_t **argv) {
 
     const int64_t maxTicks = (int64_t)(maxSec * (double)qpcFreq);
     bool running = true;
-    while (running && !g_ctrlStop.load()) {
+    while (running && !fatalErr && !riffCapHit && !g_ctrlStop.load()) {
         DWORD wr = WaitForMultipleObjects(nWait, waitHandles, FALSE, 25);
         drain();
         if (wr == WAIT_OBJECT_0 + idxProc || wr == WAIT_OBJECT_0 + idxStop)
@@ -620,18 +841,25 @@ int wmain(int argc, wchar_t **argv) {
     }
 
     client->Stop();
-    drain();
+    if (!fatalErr && !riffCapHit)
+        drain();
     QueryPerformanceCounter(&qpcEndLi);
     const int64_t qpcEnd = qpcEndLi.QuadPart;
 
-    // Patch final WAV header sizes
+    // Patch final WAV header sizes and verify seek + write + flush
     const uint64_t dataBytes64 = totalFrames * wfx.nBlockAlign;
-    const uint32_t dataBytes = dataBytes64 > 0xFFFFFF00ull ? 0xFFFFFF00u : (uint32_t)dataBytes64;
+    const uint32_t dataBytes = (uint32_t)std::min<uint64_t>(dataBytes64, kMaxWavDataBytes);
     hdr.dataSize = dataBytes;
     hdr.chunkSize = 36u + dataBytes;
-    SetFilePointer(wavFile, 0, nullptr, FILE_BEGIN);
-    WriteAll(wavFile, &hdr, sizeof(hdr));
-    FlushFileBuffers(wavFile);
+    LARGE_INTEGER zeroPos = {};
+    if (!fatalErr) {
+        if (!SetFilePointerEx(wavFile, zeroPos, nullptr, FILE_BEGIN) ||
+            !WriteAll(wavFile, &hdr, sizeof(hdr)) ||
+            !FlushFileBuffers(wavFile)) {
+            fatalErr = true;
+            fatalMsg = "WAV header finalize/flush failed";
+        }
+    }
     CloseHandle(wavFile);
 
     capClient->Release();
@@ -640,57 +868,73 @@ int wmain(int argc, wchar_t **argv) {
     if (stopEv) CloseHandle(stopEv);
     if (targetProc) CloseHandle(targetProc);
 
+    // Explicitly restore any per-app routing override we changed
+    routeGuard.Restore();
+
+    if (fatalErr) {
+        std::fprintf(stderr, "proc_audio_cap error: %s\n", fatalMsg.c_str());
+        return 1;
+    }
+
     const double rms = totalFrames > 0 ? std::sqrt(sumSq / ((double)totalFrames * wfx.nChannels)) : 0.0;
     const double durS = (double)totalFrames / (double)wfx.nSamplesPerSec;
 
     if (!outMeta.empty()) {
         std::wstring tmpMeta = outMeta + L".tmp";
         FILE *fp = _wfopen(tmpMeta.c_str(), L"wb");
-        if (fp) {
-            std::fprintf(
-                fp,
-                "{\n"
-                "  \"pid\": %lu,\n"
-                "  \"sample_rate\": %lu,\n"
-                "  \"channels\": %u,\n"
-                "  \"bits\": %u,\n"
-                "  \"qpc_freq\": %lld,\n"
-                "  \"qpc_start\": %lld,\n"
-                "  \"qpc_first_sample\": %lld,\n"
-                "  \"qpc_end\": %lld,\n"
-                "  \"wasapi_qpc0_100ns\": %llu,\n"
-                "  \"frames\": %llu,\n"
-                "  \"silent_frames\": %llu,\n"
-                "  \"duration_s\": %.6f,\n"
-                "  \"peak\": %.6f,\n"
-                "  \"rms\": %.6f,\n"
-                "  \"discontinuity_count\": %llu,\n"
-                "  \"routed_ok\": %s,\n"
-                "  \"routed_endpoint\": \"%s\",\n"
-                "  \"route_error\": \"%s\"\n"
-                "}\n",
-                (unsigned long)targetPid,
-                (unsigned long)wfx.nSamplesPerSec,
-                (unsigned)wfx.nChannels,
-                (unsigned)wfx.wBitsPerSample,
-                (long long)qpcFreq,
-                (long long)qpcStart,
-                (long long)(qpcFirstSample ? qpcFirstSample : qpcStart),
-                (long long)qpcEnd,
-                (unsigned long long)wasapiQpc0,
-                (unsigned long long)totalFrames,
-                (unsigned long long)silentFrames,
-                durS, peak, rms,
-                (unsigned long long)discontCount,
-                routedOk ? "true" : "false",
-                JsonEscape(WideToUtf8(routedName)).c_str(),
-                JsonEscape(routeErr).c_str());
-            std::fclose(fp);
-            MoveFileExW(tmpMeta.c_str(), outMeta.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (!fp) {
+            std::fprintf(stderr, "failed to open meta file %ls\n", tmpMeta.c_str());
+            return 1;
+        }
+        const int nW = std::fprintf(
+            fp,
+            "{\n"
+            "  \"pid\": %lu,\n"
+            "  \"sample_rate\": %lu,\n"
+            "  \"channels\": %u,\n"
+            "  \"bits\": %u,\n"
+            "  \"qpc_freq\": %lld,\n"
+            "  \"qpc_start\": %lld,\n"
+            "  \"qpc_first_sample\": %lld,\n"
+            "  \"qpc_end\": %lld,\n"
+            "  \"wasapi_qpc0_100ns\": %llu,\n"
+            "  \"frames\": %llu,\n"
+            "  \"silent_frames\": %llu,\n"
+            "  \"duration_s\": %.6f,\n"
+            "  \"peak\": %.6f,\n"
+            "  \"rms\": %.6f,\n"
+            "  \"discontinuity_count\": %llu,\n"
+            "  \"discontinuity_inserted_frames\": %llu,\n"
+            "  \"riff_cap_hit\": %s,\n"
+            "  \"routed_ok\": %s,\n"
+            "  \"routed_endpoint\": \"%s\",\n"
+            "  \"route_error\": \"%s\"\n"
+            "}\n",
+            (unsigned long)targetPid,
+            (unsigned long)wfx.nSamplesPerSec,
+            (unsigned)wfx.nChannels,
+            (unsigned)wfx.wBitsPerSample,
+            (long long)qpcFreq,
+            (long long)qpcStart,
+            (long long)(qpcFirstSample ? qpcFirstSample : qpcStart),
+            (long long)qpcEnd,
+            (unsigned long long)wasapiQpc0,
+            (unsigned long long)totalFrames,
+            (unsigned long long)silentFrames,
+            durS, peak, rms,
+            (unsigned long long)discontCount,
+            (unsigned long long)discontInsertedFrames,
+            riffCapHit ? "true" : "false",
+            routedOk ? "true" : "false",
+            JsonEscape(WideToUtf8(routedName)).c_str(),
+            JsonEscape(routeErr).c_str());
+        const bool flushOk = (nW > 0) && (std::fflush(fp) == 0);
+        const bool closeOk = (std::fclose(fp) == 0);
+        if (!flushOk || !closeOk || !MoveFileExW(tmpMeta.c_str(), outMeta.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            std::fprintf(stderr, "failed to finalize meta file %ls\n", outMeta.c_str());
+            return 1;
         }
     }
 
-    if (roOwned)
-        RoUninitialize();
     return 0;
 }

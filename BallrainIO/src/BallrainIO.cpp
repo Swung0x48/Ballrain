@@ -1,5 +1,6 @@
 ﻿#include "BallrainIO.h"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
@@ -746,6 +747,8 @@ void BallrainIO::Start() {
     m_TraceLines = 0;
     m_GameOverPending = false;
     m_DeltaFrame = SIZE_MAX;
+    m_InjectedDelta = 0.0f;
+    m_LastDelta = 0.0f;
     m_FrameLog.clear();
     m_FrameLog.reserve(m_Frames.size());
     OpenOutputs();
@@ -788,8 +791,11 @@ void BallrainIO::Stop(StopReason reason) {
         return;
     }
     if (reason == StopReason::LevelFinish && m_PaceRealtime) {
-        if (m_LastDelta <= 0.0f)
-            m_LastDelta = m_InjectedDelta > 0.0f ? m_InjectedDelta : (1000.0f / 132.0f);
+        if (!(std::isfinite(m_LastDelta) && m_LastDelta > 0.0f && m_LastDelta <= 250.0f)) {
+            m_LastDelta = (std::isfinite(m_InjectedDelta) && m_InjectedDelta > 0.0f && m_InjectedDelta <= 250.0f)
+                              ? m_InjectedDelta
+                              : (1000.0f / 132.0f);
+        }
         if (CaptureTailStart())
             return;
     }

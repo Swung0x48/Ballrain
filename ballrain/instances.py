@@ -75,6 +75,8 @@ BALLRAIN_VARS = (
     "BALLRAIN_CAPTURE",  # video capture of the game's own picture to this pipe / file (BallrainIO >= 0.3.3)
     "BALLRAIN_CAPTURE_FPS",
     "BALLRAIN_CAPTURE_TAIL",  # idle frames after a finished run's final observation, captured (the video's ending)
+    "BALLRAIN_PACE_REALTIME",  # "1": pace replay at 1x real time for audio capture
+    "BALLRAIN_AUDIO_SYNC",  # path to QPC audio-sync JSON written by BallrainIO
 )
 BMMO_VARS = ("BMMO_TAS_TRACE", "BMMO_TAS_OFFSETS", "BMMO_TAS_CORE", "BMMO_TAS_PC")
 MANAGED_VARS = BALLRAIN_VARS + BMMO_VARS

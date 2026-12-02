@@ -81,6 +81,8 @@ bool BallrainIO::CaptureTailStart() {
     if ((m_CapturePath.empty() && !m_PaceRealtime) || m_CaptureDone || !m_CaptureTail ||
         (!m_CaptureFile && !m_PaceRealtime))
         return false;
+    if (!(std::isfinite(m_LastDelta) && m_LastDelta > 0.0f && m_LastDelta <= 250.0f))
+        m_LastDelta = (1000.0f / 132.0f);
     m_CaptureTailActive = true;
     m_CaptureTailLeft = m_CaptureTail;
     GetLogger()->Info("capture: %u tail frames after the final observation", m_CaptureTail);
@@ -88,20 +90,18 @@ bool BallrainIO::CaptureTailStart() {
 }
 
 bool BallrainIO::CaptureTailTime() {
-    if (!m_CaptureTailActive)
+    if (!m_CaptureTailActive || m_CaptureTailLeft == 0)
         return false;
     m_TimeManager->SetLastDeltaTime(m_LastDelta);
     return true;
 }
 
 bool BallrainIO::CaptureTailInput() {
-    if (!m_CaptureTailActive)
+    if (!m_CaptureTailActive || m_CaptureTailLeft == 0)
         return false;
     if (m_InputHook)
         SetKeyboardState(m_InputHook->GetKeyboardState(), 0);
     ++m_FrameIndex;
-    if (m_CaptureTailLeft)
-        --m_CaptureTailLeft;
     return true;
 }
 
@@ -126,7 +126,7 @@ void BallrainIO::CaptureClose() {
                           m_CaptureFrames, m_CaptureWritten, m_CaptureNext, m_CaptureTime, m_CaptureFailed);
     }
     if (m_PaceRealtime && m_PaceQpc0 != 0) {
-        if (m_PaceQpcEnd == 0) {
+        if (m_PaceQpcEnd <= m_PaceQpc0) {
             LARGE_INTEGER endLi = {};
             ::QueryPerformanceCounter(&endLi);
             m_PaceQpcEnd = endLi.QuadPart;
@@ -140,13 +140,17 @@ void BallrainIO::CaptureClose() {
                              "{\"qpc_freq\": %lld, \"qpc_start\": %lld, \"qpc_end\": %lld, "
                              "\"game_ms\": %.4f, \"wall_ms\": %.4f, \"frames\": %u}\n",
                              (long long) m_PaceFreq, (long long) m_PaceQpc0, (long long) m_PaceQpcEnd,
-                             m_CaptureTime, wallMs, (unsigned) m_FrameIndex);
-                std::fclose(fp);
-                ::MoveFileExA(tmp.c_str(), m_AudioSyncPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+                             m_PaceSimMs, wallMs, (unsigned) m_FrameIndex);
+                const bool writeOk = std::fflush(fp) == 0 && std::ferror(fp) == 0;
+                const bool closeOk = std::fclose(fp) == 0;
+                if (writeOk && closeOk)
+                    ::MoveFileExA(tmp.c_str(), m_AudioSyncPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+                else
+                    ::DeleteFileA(tmp.c_str());
             }
         }
         GetLogger()->Info("capture: realtime pacing closed, %.1f ms game / %.1f ms wall (%u frames)",
-                          m_CaptureTime, wallMs, (unsigned) m_FrameIndex);
+                          m_PaceSimMs, wallMs, (unsigned) m_FrameIndex);
         m_PaceQpc0 = 0;
     }
     if (m_PaceTimer) {
@@ -183,6 +187,7 @@ void BallrainIO::CaptureProcess() {
             return;   // menu / level load before the run: rendered as usual, not written
         m_CaptureStarted = true;
         m_CaptureTime = 0.0;
+        m_PaceSimMs = 0.0;
         m_CaptureNext = 0;
         m_CaptureLastIndex = m_FrameIndex;
         if (!m_CapturePath.empty()) {
@@ -225,7 +230,12 @@ void BallrainIO::CaptureProcess() {
     }
     if (m_FrameIndex != m_CaptureLastIndex) {   // a frame was played in this tick
         m_CaptureLastIndex = m_FrameIndex;
-        m_CaptureTime += (double) m_TimeManager->GetLastDeltaTime();
+        const float rawDt = m_TimeManager->GetLastDeltaTime();
+        if (std::isfinite(rawDt) && rawDt > 0.0f) {
+            const double dt = std::min<double>((double) rawDt, 250.0);
+            m_CaptureTime += (double) rawDt;
+            m_PaceSimMs += dt;
+        }
         if (!m_CapturePath.empty()) {
             uint32_t due = 0;
             while ((double) m_CaptureNext * 1000.0 / m_CaptureFps <= m_CaptureTime + 1e-9) {
@@ -235,7 +245,7 @@ void BallrainIO::CaptureProcess() {
             m_CaptureRepeat = due;
         }
         if (m_PaceRealtime && m_PaceFreq > 0) {
-            const int64_t target = m_PaceQpc0 + (int64_t) std::llround(m_CaptureTime * 0.001 * (double) m_PaceFreq);
+            const int64_t target = m_PaceQpc0 + (int64_t) std::llround(m_PaceSimMs * 0.001 * (double) m_PaceFreq);
             LARGE_INTEGER now = {};
             for (;;) {
                 ::QueryPerformanceCounter(&now);
@@ -255,6 +265,16 @@ void BallrainIO::CaptureProcess() {
                 }
             }
             m_PaceQpcEnd = now.QuadPart;
+        }
+        if (m_CaptureTailActive && m_CaptureTailLeft > 0) {
+            --m_CaptureTailLeft;
+            if (m_CaptureTailLeft == 0 && m_CapturePath.empty()) {
+                m_CaptureTailActive = false;
+                CaptureClose();
+                if (m_ExitWhenDone)
+                    m_BML->ExitGame();
+                return;
+            }
         }
     }
 }

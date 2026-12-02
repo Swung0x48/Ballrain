@@ -26,6 +26,7 @@ import json
 import math
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -1316,12 +1317,12 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
         game_frame[first:min(first + rep, nvid)] = gf
     pn = Panel(panel, frames, meta_pub)
     if maxrate is None:  # the dashboard serves media up to 64 MB (server.MEDIA_MAX); reserve headroom for AAC audio
-        maxrate = capture.maxrate_for(nvid / fps, limit_mb=57.0 if audio_wav is not None else 60.0)
+        ak = capture._parse_bitrate_k(audio_bitrate) if audio_wav is not None else 0
+        maxrate = capture.maxrate_for(nvid / fps, limit_mb=59.0 if audio_wav is not None else 60.0,
+                                      audio_bitrate_k=ak)
     ff = capture.ffmpeg_exe()
     scale = [] if tuple(cap["size"]) == (GAME_W, H) else ["-vf", f"scale={GAME_W}:{H}:flags=lanczos"]
-    dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4")] + scale +
-                           ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                           creationflags=capture.low_priority_flags(idle=True))
+    bufsize = f"{max(int(maxrate[:-1]) * 2, 2800)}k" if maxrate.endswith("k") and maxrate[:-1].isdigit() else "2800k"
     enc_cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", f"{W}x{H}", "-r", f"{fps:g}", "-i", "-"]
     if audio_wav is not None:
@@ -1329,17 +1330,24 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
     else:
         enc_cmd += ["-an"]
     enc_cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-maxrate", maxrate,
-                "-bufsize", f"{int(maxrate[:-1]) * 2}k", "-profile:v", "high", "-pix_fmt", "yuv420p"]
+                "-bufsize", bufsize, "-profile:v", "high", "-pix_fmt", "yuv420p"]
     if audio_wav is not None:
         enc_cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
     enc_cmd += ["-movflags", "+faststart", "-threads", "4", str(dst)]
-    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
-                           creationflags=capture.low_priority_flags(idle=True))
     fsize = GAME_W * H * 3
     canvas = Image.new("RGB", (W, H))
     last_g, last_panel = None, None
+    dec = None
+    enc = None
+    enc_err = ""
+    enc_broken_pipe = False
     t0 = time.time()
     try:
+        dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4")] + scale +
+                               ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL, creationflags=capture.low_priority_flags(idle=True))
+        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                               creationflags=capture.low_priority_flags(idle=True))
         for j in range(nvid):
             buf = dec.stdout.read(fsize)
             if len(buf) < fsize:
@@ -1350,20 +1358,59 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
                 last_panel = pn.draw(g, g_prev=last_g)
                 last_g = g
             canvas.paste(last_panel, (GAME_W, 0))
-            enc.stdin.write(canvas.tobytes())
-        if not cut and dec.stdout.read(1):
+            try:
+                enc.stdin.write(canvas.tobytes())
+            except BrokenPipeError:
+                enc_broken_pipe = True
+                break
+        if not enc_broken_pipe and not cut and dec.stdout.read(1):
             raise RuntimeError(f"the capture has more than the {nvid} frames its sidecar lists")
     finally:
-        enc.stdin.close()
-        err = enc.stderr.read().decode("utf-8", "replace")
-        enc.wait()
-        if cut:
-            dec.kill()
-        dec.stdout.close()
-        dec.wait()
+        if enc is not None:
+            try:
+                if enc.stdin is not None:
+                    enc.stdin.close()
+            except OSError:
+                pass
+            try:
+                if enc.stderr is not None:
+                    enc_err = enc.stderr.read().decode("utf-8", "replace")
+                    enc.stderr.close()
+            except OSError:
+                pass
+            try:
+                enc.wait(timeout=30)
+            except Exception:
+                try:
+                    enc.kill()
+                    enc.wait(timeout=5)
+                except Exception:
+                    pass
+        if dec is not None:
+            need_kill = cut or enc_broken_pipe or sys.exc_info()[0] is not None
+            try:
+                if need_kill and dec.poll() is None:
+                    dec.kill()
+            except OSError:
+                pass
+            try:
+                if dec.stdout is not None:
+                    dec.stdout.close()
+            except OSError:
+                pass
+            try:
+                dec.wait(timeout=10)
+            except Exception:
+                try:
+                    dec.kill()
+                    dec.wait(timeout=5)
+                except Exception:
+                    pass
     if enc.returncode != 0:
-        raise RuntimeError(f"overlay encode failed: {err[-500:]}")
-    if dec.returncode != 0 and not cut:
+        raise RuntimeError(f"overlay encode failed: {enc_err[-500:]}")
+    if enc_broken_pipe and audio_wav is None:
+        raise RuntimeError(f"overlay encoder closed stdin early: {enc_err[-500:]}")
+    if dec.returncode != 0 and not (cut or enc_broken_pipe):
         raise RuntimeError(f"decoding the capture failed (exit {dec.returncode})")
     log(f"  overlay: {nvid} frames in {time.time() - t0:.0f}s, {dst.stat().st_size} bytes")
     return dst

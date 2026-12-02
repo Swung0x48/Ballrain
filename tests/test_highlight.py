@@ -550,6 +550,144 @@ def test_align_audio_wav_trim_pad_and_drift(tmp_path):
     assert np.all(got2[:int(0.55 * sr)] == 0)  # 0.1s prepended + 0.5s leading silence
     assert abs(int(got2[-1, 0])) == 0          # 5 ms fade-out avoids end click
 
+    # Impulse-position verification under offset (+0.2s) + drift resampling (1.02)
+    imp = np.zeros((2 * sr, 2), np.int16)
+    imp_idx = int(round(0.8 * sr))
+    imp[imp_idx, :] = 28000
+    imp_wav = tmp_path / "imp.wav"
+    with wave.open(str(imp_wav), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(imp.tobytes())
+    sync_imp = {"qpc_freq": qpc_freq, "qpc_start": 1_000_000 + int(0.2 * qpc_freq), "game_ms": 1000.0, "wall_ms": 1020.0}
+    out_imp = tmp_path / "aligned_imp.wav"
+    capture.align_audio_wav(imp_wav, cap_meta, sync_imp, target_dur_s=1.0, out_wav=out_imp)
+    with wave.open(str(out_imp), "rb") as w:
+        got_imp = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, 2)
+    peak_pos = int(np.argmax(np.abs(got_imp[:, 0])))
+    expected_pos = int(round(((0.8 - 0.2) / 1.02) * sr))
+    assert abs(peak_pos - expected_pos) <= 2
+
+    # Empty WAV and non-positive target_dur_s must fail loudly
+    empty_wav = tmp_path / "empty.wav"
+    with wave.open(str(empty_wav), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(b"")
+    with pytest.raises(ValueError):
+        capture.align_audio_wav(empty_wav, cap_meta, sync_meta, target_dur_s=1.0, out_wav=tmp_path / "e1.wav")
+    with pytest.raises(ValueError):
+        capture.align_audio_wav(raw_wav, cap_meta, sync_meta, target_dur_s=0.0, out_wav=tmp_path / "e2.wav")
+
+
+def test_maxrate_for_audio_budget():
+    assert capture._parse_bitrate_k("128k") == 128
+    assert capture._parse_bitrate_k("192K") == 192
+    assert capture._parse_bitrate_k("1M") == 1000
+    for dur_s in (120.0, 600.0, 1200.0):
+        mr = capture.maxrate_for(dur_s, limit_mb=59.0, audio_bitrate_k=128)
+        vid_k = int(mr[:-1])
+        total_mib = (vid_k + 128 + 16) * 1000.0 * dur_s / 8.0 / (1024.0 * 1024.0)
+        assert total_mib < 60.0, f"dur={dur_s}s exceeded budget: {total_mib:.2f} MiB"
+
+
+def test_instances_managed_audio_env_isolation(tmp_path, monkeypatch):
+    from ballrain import instances
+    monkeypatch.setenv("BALLRAIN_PACE_REALTIME", "1")
+    monkeypatch.setenv("BALLRAIN_AUDIO_SYNC", "leak.json")
+    env = instances.full_env({})
+    assert "BALLRAIN_PACE_REALTIME" not in env
+    assert "BALLRAIN_AUDIO_SYNC" not in env
+    txt = instances.launch_script_text(instances.GameCopy(tmp_path), {})
+    assert 'set "BALLRAIN_PACE_REALTIME="' in txt
+    assert 'set "BALLRAIN_AUDIO_SYNC="' in txt
+
+
+def test_capture_audio_pass_cleans_player_on_popen_failure(tmp_path, monkeypatch):
+    import subprocess
+    from ballrain import instances, tas
+
+    fake_exe = tmp_path / "proc_audio_cap.exe"
+    fake_exe.write_bytes(b"")
+    seen = {"env": None, "stopped": []}
+
+    class DummyHandle:
+        def __init__(self, pid, exe):
+            self.pid = pid
+            self.expected_exe = exe
+
+    monkeypatch.setattr(instances, "get_copy", lambda name: instances.GameCopy(tmp_path))
+    monkeypatch.setattr(instances, "preflight", lambda cp: None)
+
+    def fake_launch(cp, env, **kw):
+        seen["env"] = dict(env)
+        return 42424
+
+    monkeypatch.setattr(instances, "launch_nofocus", fake_launch)
+    monkeypatch.setattr(instances, "ProcessHandle", DummyHandle)
+    monkeypatch.setattr(instances, "stop_handle", lambda h, wait_s=10.0: seen["stopped"].append((h.pid, wait_s)))
+    monkeypatch.setattr(capture, "_pin_process", lambda *a, **kw: None)
+
+    def boom(*a, **kw):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    monkeypatch.chdir(tmp_path)
+    fr = tas.make_frames([7.5] * 10, [0] * 10)
+    with pytest.raises(OSError, match="spawn failed"):
+        capture.capture_audio_pass(fr, Path("rel_out"), audiocap_exe=fake_exe, log=lambda *a: None)
+    assert seen["stopped"] and seen["stopped"][0][0] == 42424
+    assert Path(seen["env"]["BALLRAIN_AUDIO_SYNC"]).is_absolute()
+    assert Path(seen["env"]["BALLRAIN_FRAMES"]).is_absolute()
+
+
+@pytest.mark.skipif(not Path(r"C:\Windows\Fonts\msyh.ttc").is_file(), reason="needs the Microsoft YaHei font")
+def test_overlay_render_with_audio_and_error_cleanup(tmp_path):
+    import math
+    import subprocess
+    import wave
+    import overlay
+    from ballrain import tas
+
+    ff = capture.ffmpeg_exe()
+    work = tmp_path / "work"
+    work.mkdir()
+    fps = 30.0
+    nvid = 10
+    subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", f"color=c=navy:s=1024x768:r={int(fps)}:d={nvid / fps:.4f}",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(work / "capture.mp4")], check=True)
+    cap_j = {"fps": fps, "size": [1024, 768], "video_frames": nvid, "records": nvid,
+             "rows": [[i, 1, i, round(i * 1000.0 / fps, 3)] for i in range(nvid)]}
+    (work / "capture.json").write_text(json.dumps(cap_j), encoding="utf-8")
+
+    fr = tas.make_frames([1000.0 / fps] * 20, [0] * 20)
+    panel = {"k": 0, "agent_start": 0, "tas": [], "steps": [], "sr": [float(i) for i in range(25)],
+             "layout": [], "layout_tas": [], "feat": {"camera": "world"}}
+    sr = 48000
+    n_s = int(round((nvid / fps) * sr))
+    tone = (np.sin(2 * math.pi * 440.0 * np.arange(n_s) / sr) * 10000.0).astype(np.int16)
+    wav_p = tmp_path / "audio.wav"
+    with wave.open(str(wav_p), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(np.column_stack([tone, tone]).tobytes())
+
+    dst = tmp_path / "out_overlay.mp4"
+    overlay.render_overlay(work, fr, panel, {"run": "r10", "update": 1}, dst, fps=fps,
+                           audio_wav=wav_p, log=lambda *a: None)
+    pr = subprocess.run([ff, "-hide_banner", "-i", str(dst)], capture_output=True, text=True)
+    assert "Video: h264" in pr.stderr and "1920x1080" in pr.stderr and "Audio: aac" in pr.stderr
+
+    bad_wav = tmp_path / "corrupt.wav"
+    bad_wav.write_bytes(b"not a wav")
+    with pytest.raises(RuntimeError, match="overlay encode failed"):
+        overlay.render_overlay(work, fr, panel, {"run": "r10", "update": 1}, tmp_path / "fail.mp4",
+                               fps=fps, audio_wav=bad_wav, log=lambda *a: None)
+
 
 def test_encode_final_and_mux_audio_streams(tmp_path):
     """Verify encode_final(..., audio_wav=...) and mux_audio produce valid H.264 + AAC stereo MP4s."""

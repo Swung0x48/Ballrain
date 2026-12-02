@@ -54,6 +54,11 @@ if sys.platform == "win32":
     _k32.CreateFileW.restype = wintypes.HANDLE
     _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.GetCurrentProcess.argtypes = []
+    _k32.GetCurrentProcess.restype = wintypes.HANDLE
+    _k32.GetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+                                            ctypes.POINTER(ctypes.c_size_t)]
+    _k32.GetProcessAffinityMask.restype = wintypes.BOOL
     _k32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
     _k32.SetProcessAffinityMask.restype = wintypes.BOOL
     _k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -216,11 +221,32 @@ class FfmpegSink:
         return info
 
 
-def maxrate_for(duration_s: float, *, limit_mb: float = 60.0, ceiling_k: int = 3600) -> str:
+def _parse_bitrate_k(bitrate: str | int | float) -> int:
+    """Parse an ffmpeg bitrate string such as '128k', '192K', '1M', or '128000' into integer kbit/s."""
+    if isinstance(bitrate, (int, float)):
+        v = float(bitrate)
+        return max(0, int(round(v / 1000.0)) if v >= 10000.0 else int(round(v)))
+    s = str(bitrate).strip().lower()
+    if not s:
+        return 0
+    if s.endswith("k"):
+        return max(0, int(round(float(s[:-1]))))
+    if s.endswith("m"):
+        return max(0, int(round(float(s[:-1]) * 1000.0)))
+    v = float(s)
+    return max(0, int(round(v / 1000.0)) if v >= 1000.0 else int(round(v)))
+
+
+def maxrate_for(duration_s: float, *, limit_mb: float = 60.0, ceiling_k: int = 3600,
+                audio_bitrate_k: int = 0) -> str:
     """An x264 -maxrate that keeps a clip of this length under limit_mb MiB (the dashboard serves media up to 64 MiB),
-    at most ceiling_k kbit/s (enough for 1080p at crf 24). Pass limit_mb=57.0 when muxing 128 kbps AAC audio."""
-    k = int(limit_mb * 8 * 1048.576 / max(float(duration_s), 1.0))
-    return f"{max(min(k, ceiling_k), 300)}k"
+    at most ceiling_k kbit/s (enough for 1080p at crf 24). When audio_bitrate_k > 0, subtracts the audio bitrate plus
+    16 kbit/s mux overhead so video + audio stays under limit_mb MiB even on long clips."""
+    total_k = int(limit_mb * 8 * 1048.576 / max(float(duration_s), 1.0))
+    if audio_bitrate_k > 0:
+        video_k = total_k - int(audio_bitrate_k) - 16
+        return f"{max(min(video_k, ceiling_k), 120)}k"
+    return f"{max(min(total_k, ceiling_k), 300)}k"
 
 
 def encode_final(src: Path, dst: Path, *, fps: float = 60.0, crf: int = 26, maxrate: str = "1400k",
@@ -263,16 +289,28 @@ def mux_audio(video_mp4: Path, audio_wav: Path, dst_mp4: Path, *, audio_bitrate:
 def align_audio_wav(raw_wav: Path, cap_meta: dict, sync_meta: dict, target_dur_s: float, out_wav: Path) -> dict:
     """Trim/pad/drift-correct a 16-bit PCM WAV captured by proc_audio_cap.exe using QPC sync metadata so
     sample 0 aligns to game_ms == 0 (start of video) and length matches target_dur_s exactly."""
+    import math
     import wave
+    if not (math.isfinite(float(target_dur_s)) and float(target_dur_s) > 0.0):
+        raise ValueError(f"target_dur_s must be positive and finite, got {target_dur_s!r}")
     with wave.open(str(raw_wav), "rb") as w:
         sr = w.getframerate()
         nch = w.getnchannels()
         sw = w.getsampwidth()
+        nframes = w.getnframes()
+        if sr <= 0 or nch <= 0:
+            raise ValueError(f"invalid WAV format: sr={sr}, ch={nch}")
         if sw != 2:
             raise ValueError(f"expected 16-bit PCM WAV, got {sw * 8}-bit")
-        raw_bytes = w.readframes(w.getnframes())
+        if nframes <= 0:
+            raise ValueError(f"empty raw audio WAV: {raw_wav}")
+        raw_bytes = w.readframes(nframes)
     pcm = np.frombuffer(raw_bytes, np.int16).reshape(-1, nch)
+    if len(pcm) == 0:
+        raise ValueError(f"empty raw audio PCM: {raw_wav}")
     qpc_freq = float(sync_meta.get("qpc_freq") or cap_meta.get("qpc_freq") or 10_000_000)
+    if not (math.isfinite(qpc_freq) and qpc_freq > 0.0):
+        raise ValueError(f"invalid qpc_freq: {qpc_freq!r}")
     qpc_start = int(sync_meta["qpc_start"])
     qpc_first = int(cap_meta.get("qpc_first_sample") or cap_meta["qpc_start"])
     offset_s = (qpc_start - qpc_first) / qpc_freq
@@ -337,7 +375,14 @@ def _pin_process(pid: int, affinity_mask: int | None, below_normal: bool = True)
         if hp:
             try:
                 if affinity_mask:
-                    _k32.SetProcessAffinityMask(hp, ctypes.c_size_t(int(affinity_mask)))
+                    proc_mask = ctypes.c_size_t(0)
+                    sys_mask = ctypes.c_size_t(0)
+                    eff_mask = int(affinity_mask)
+                    if _k32.GetProcessAffinityMask(_k32.GetCurrentProcess(), ctypes.byref(proc_mask),
+                                                   ctypes.byref(sys_mask)):
+                        eff_mask &= int(proc_mask.value)
+                    if eff_mask:
+                        _k32.SetProcessAffinityMask(hp, ctypes.c_size_t(eff_mask))
                 if below_normal:
                     _k32.SetPriorityClass(hp, BELOW_NORMAL_PRIORITY_CLASS)
             finally:
@@ -354,9 +399,9 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
     with audio unmuted (routed to Virtual Audio Cable when present) while proc_audio_cap.exe records strictly
     that Player.exe PID via Win11 Process Loopback, then align the WAV via QPC timestamps."""
     from . import instances, tas
-    out_dir = Path(out_dir)
+    out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    exe = Path(audiocap_exe) if audiocap_exe is not None else AUDIOCAP_EXE
+    exe = Path(audiocap_exe).resolve() if audiocap_exe is not None else AUDIOCAP_EXE.resolve()
     if not exe.is_file():
         raise FileNotFoundError(f"proc_audio_cap.exe missing at {exe}; run tools/audiocap/build.bat")
 
@@ -377,6 +422,7 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
     max_s = max(est_s + 60.0, 90.0)
 
     cp = instances.get_copy(copy)
+    instances.preflight(cp)
     env = {
         "BALLRAIN_MODE": "replay",
         "BALLRAIN_LEVEL": str(int(level)),
@@ -388,28 +434,46 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
         "BALLRAIN_CAPTURE_TAIL": str(int(post_frames)),
     }
     pid = instances.launch_nofocus(cp, env, visible=False, audio_on=True, keep_focus=False)
-    _pin_process(pid, affinity_mask, below_normal=True)
-    cmd = [str(exe), "--pid", str(pid), "--out", str(raw_wav), "--meta", str(cap_meta_p),
-           "--max-s", f"{max_s:.1f}"]
-    if route_match:
-        cmd += ["--route-match", route_match]
-    cap_proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, creationflags=low_priority_flags(idle=False))
-    _pin_process(cap_proc.pid, affinity_mask, below_normal=True)
+    h = None
+    cap_proc = None
+    cap_ok = False
     t0 = time.time()
     try:
-        out, err = cap_proc.communicate(timeout=max_s + 30.0)
+        h = instances.ProcessHandle(pid, cp.exe)
+        _pin_process(pid, affinity_mask, below_normal=True)
+        cmd = [str(exe), "--pid", str(pid), "--out", str(raw_wav), "--meta", str(cap_meta_p),
+               "--max-s", f"{max_s:.1f}"]
+        if route_match:
+            cmd += ["--route-match", route_match]
+        cap_proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, creationflags=low_priority_flags(idle=False))
+        _pin_process(cap_proc.pid, affinity_mask, below_normal=True)
+        _out, err = cap_proc.communicate(timeout=max_s + 30.0)
         if cap_proc.returncode != 0:
             raise RuntimeError(f"proc_audio_cap failed (exit {cap_proc.returncode}): {err[-400:]}")
+        cap_ok = True
     finally:
-        if cap_proc.poll() is None:
-            cap_proc.kill()
-            cap_proc.wait(5)
-        try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/F"], stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=10, creationflags=low_priority_flags(idle=False))
-        except Exception:
-            pass
+        if cap_proc is not None:
+            try:
+                if cap_proc.poll() is None:
+                    cap_proc.kill()
+                    cap_proc.wait(timeout=5)
+            except Exception:
+                pass
+            finally:
+                for stream in (cap_proc.stdout, cap_proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+        if h is not None:
+            try:
+                instances.stop_handle(h, wait_s=5.0 if cap_ok else 0.5)
+            except Exception:
+                pass
+        else:
+            instances._LAUNCHED.pop(pid, None)
     if not sync_meta_p.is_file():
         raise RuntimeError(f"BallrainIO did not write audio sync file {sync_meta_p}")
     if not cap_meta_p.is_file() or not raw_wav.is_file():
