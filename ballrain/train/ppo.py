@@ -840,7 +840,9 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                        and "step" not in opt.__dict__)
         can_cuda_graph = (dev.type == "cuda" and is_std_adam
                           and bool(opt.param_groups) and all(g.get("capturable", False) for g in opt.param_groups))
-        sync_per_mb = (target_kl is not None) or (not is_std_adam)
+        # Check target_kl per epoch on accelerator (4 syncs/upd instead of 64) so CUDAGraph stays active
+        # with --target-kl; keep per-minibatch sync only when opt.step is custom/monkeypatched.
+        sync_per_mb = not is_std_adam
         dm_sz = min(demo_batch, len(d_act)) if use_demo else 0
         sm_sz = min(sil_batch, len(s_act)) if use_sil else 0
         n_act = int(model.pi[-1].out_features)
@@ -1017,6 +1019,8 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                     for k in range(ran_mbs):
                         _record_mb_stats(stats, ep_np[k], use_teacher, mb_has_t[k], use_demo, use_sil,
                                          use_anchor, mb_has_a[k], value_only)
+                    if target_kl is not None and bool((ep_np[:, 5] > 1.5 * target_kl).any()):
+                        stop = True
             if stop or nonfinite is not None:
                 break
 

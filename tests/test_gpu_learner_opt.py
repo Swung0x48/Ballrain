@@ -349,3 +349,96 @@ def test_cuda_ball_type_unused_head_and_nonfinite_restore():
     # Subsequent finite update after restore must succeed cleanly (no stale CUDAGraph pointers!)
     st_ok = ppo_update(m, o, b_all, 2, 64, 0.2, 0.5, 0.01, 0.5, device="cuda:0", gen=torch.Generator().manual_seed(4))
     assert "nonfinite" not in st_ok and np.isfinite(st_ok["pg_loss"])
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA not available")
+def test_cuda_graph_with_target_kl_captures_reuses_and_matches_cpu():
+    torch.manual_seed(31)
+    n, n_obs, n_act = 512, 32, 9
+    m_cpu = ActorCritic(n_obs, n_act, (64, 64), "tanh", "ball_type")
+    o_cpu = torch.optim.Adam(m_cpu.parameters(), lr=3e-4, eps=1e-5)
+    batch = _make_batch(n, n_obs, n_act, seed=13)
+    # Use near-on-policy old log-probs so approx_kl stays well below 1.5 * 0.0134
+    with torch.no_grad():
+        logits0, _ = m_cpu(torch.as_tensor(batch["obs"]))
+        lp0 = torch.log_softmax(logits0, -1).gather(-1, torch.as_tensor(batch["actions"])[:, None]).squeeze(-1).numpy()
+    batch["logp"] = lp0.astype(np.float32)
+
+    # Warm up 1 step so Adam state is populated and CUDAGraph activates immediately
+    l0, v0 = m_cpu(torch.as_tensor(batch["obs"][:32]))
+    (l0.sum() + v0.sum()).backward()
+    o_cpu.step()
+    o_cpu.zero_grad(set_to_none=True)
+
+    m_gpu = copy.deepcopy(m_cpu).to("cuda:0")
+    o_gpu = torch.optim.Adam(m_gpu.parameters(), lr=3e-4, eps=1e-5, fused=True, capturable=True)
+    o_gpu.load_state_dict(copy.deepcopy(o_cpu.state_dict()))
+    for g in o_gpu.param_groups:
+        g["fused"] = True
+        g["capturable"] = True
+    for st in o_gpu.state.values():
+        if "step" in st and torch.is_tensor(st["step"]):
+            st["step"] = st["step"].to("cuda:0")
+
+    keys_u1 = None
+    for upd in range(2):
+        st_cpu = ppo_update(m_cpu, o_cpu, batch, epochs=2, minibatch=128, clip=0.2, vf_coef=0.5, ent_coef=0.01,
+                            max_grad_norm=0.5, device="cpu", gen=torch.Generator().manual_seed(50 + upd),
+                            target_kl=0.0134)
+        st_gpu = ppo_update(m_gpu, o_gpu, batch, epochs=2, minibatch=128, clip=0.2, vf_coef=0.5, ent_coef=0.01,
+                            max_grad_norm=0.5, device="cuda:0", gen=torch.Generator().manual_seed(50 + upd),
+                            target_kl=0.0134)
+        assert "nonfinite" not in st_cpu and "nonfinite" not in st_gpu
+        assert st_cpu["early_stop"] == 0.0 and st_gpu["early_stop"] == 0.0
+        for k in ("pg_loss", "v_loss", "entropy", "approx_kl", "clip_frac", "grad_norm"):
+            np.testing.assert_allclose(st_gpu[k], st_cpu[k], rtol=1e-4, atol=1e-5, err_msg=f"stat {k} upd {upd}")
+        for (name, p_cpu), (_, p_gpu) in zip(m_cpu.named_parameters(), m_gpu.named_parameters()):
+            np.testing.assert_allclose(p_gpu.detach().cpu().numpy(), p_cpu.detach().numpy(), rtol=1e-4, atol=1e-5,
+                                       err_msg=f"param {name} upd {upd}")
+        if upd == 0:
+            keys_u1 = list(getattr(o_gpu, "_ppo_cuda_graphs", {}).keys())
+            assert len(keys_u1) > 0, "Expected CUDAGraph capture when target_kl=0.0134"
+        else:
+            assert list(o_gpu._ppo_cuda_graphs.keys()) == keys_u1, "Expected CUDAGraph reuse on update 2 with target_kl"
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA not available")
+def test_cuda_graph_target_kl_early_stops_and_preserves_nonfinite_restore():
+    torch.manual_seed(37)
+    n, n_obs, n_act = 256, 16, 9
+    m = ActorCritic(n_obs, n_act, (32, 32), "tanh", "ball_type").to("cuda:0")
+    o = torch.optim.Adam(m.parameters(), lr=3e-3, eps=1e-5, fused=True, capturable=True)
+    batch = _make_batch(n, n_obs, n_act, seed=17)
+    # Warm up Adam state
+    ppo_update(m, o, batch, 1, 64, 0.2, 0.5, 0.01, 0.5, device="cuda:0", gen=torch.Generator().manual_seed(1))
+
+    # Tight target_kl=1e-6 with 4 epochs (4 minibatches/epoch): must early-stop after epoch 0 via CUDAGraph!
+    step_before = int(o.state[m.v[0].weight]["step"].item())
+    st_stop = ppo_update(m, o, batch, epochs=4, minibatch=64, clip=0.2, vf_coef=0.5, ent_coef=0.01, max_grad_norm=0.5,
+                         device="cuda:0", gen=torch.Generator().manual_seed(2), target_kl=1e-6)
+    step_after = int(o.state[m.v[0].weight]["step"].item())
+    assert "nonfinite" not in st_stop
+    assert st_stop["early_stop"] == 1.0
+    assert len(getattr(o, "_ppo_cuda_graphs", {})) > 0
+    assert step_after - step_before == n // 64  # stopped after 1 epoch (4 mbs), did not run all 4 epochs (16 mbs)
+
+    # Non-finite minibatch with target_kl set: must restore state & clear stale CUDAGraphs cleanly!
+    before_nf = {k: v.detach().clone() for k, v in m.state_dict().items()}
+    steps_nf = {p: o.state[p]["step"].clone() for p in m.parameters() if p in o.state}
+    bad = {k: v.copy() for k, v in batch.items()}
+    bad["logp"][0] = -1e4
+    bad["adv"][0] = -50.0
+    st_nf = ppo_update(m, o, bad, epochs=2, minibatch=64, clip=0.2, vf_coef=0.5, ent_coef=0.01, max_grad_norm=0.5,
+                       device="cuda:0", gen=torch.Generator().manual_seed(3), target_kl=0.0134)
+    assert "nonfinite" in st_nf and st_nf["early_stop"] == 0.0
+    assert not getattr(o, "_ppo_cuda_graphs", None), "Stale CUDAGraphs must be cleared on nonfinite restore"
+    for k, v in before_nf.items():
+        assert torch.equal(v, m.state_dict()[k])
+    for p, s_old in steps_nf.items():
+        assert torch.equal(s_old, o.state[p]["step"])
+
+    # Clean recovery on subsequent finite update with target_kl=0.0134
+    st_ok = ppo_update(m, o, batch, epochs=2, minibatch=64, clip=0.2, vf_coef=0.5, ent_coef=0.01, max_grad_norm=0.5,
+                       device="cuda:0", gen=torch.Generator().manual_seed(4), target_kl=0.0134)
+    assert "nonfinite" not in st_ok and np.isfinite(st_ok["pg_loss"])
+    assert len(getattr(o, "_ppo_cuda_graphs", {})) > 0
