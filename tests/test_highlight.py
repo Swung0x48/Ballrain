@@ -319,6 +319,77 @@ def test_panel_draws():
         assert overlay.GAME_W + im.size[0] == overlay.W
 
 
+def test_support_vectors_orientation_and_modes():
+    """Verify Top-Down X-Z orientation (+x right, +z up, never inverted Z), route cross-section
+    projection, dual-rail V-support, airborne vs impact-zero state, and non-pressure fallback."""
+    import math
+    import overlay
+    from ballrain import tas
+
+    fr = tas.make_frames([7.5] * 10, [0] * 10)
+    panel = {"k": 0, "agent_start": 0, "tas": [], "steps": [], "sr": [0.0] * 10,
+             "layout": [], "layout_tas": [], "feat": {"camera": "world"}}
+    pn = overlay.Panel(panel, fr, {"run": "r6", "update": 1})
+
+    # 1. At yaw=0, +x maps to sx>0 (right) and +z maps to sz>0 (up; never inverted)
+    B_xz = {
+        "pressure": np.array([
+            1.0, 0.6, 0.8, 0.0, 0.6, 0.8, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ]),
+        "pressure_agg": np.array([0.6, 0.48, 0.0, 0.36, 0.25]),
+        "path_tangent_cam": np.array([0.0, 1.0]),  # route forward = +z -> route right = +x
+    }
+    sv = pn._support_vectors({"yaw": 0.0}, B_xz)
+    assert sv["source"] == "pressure" and len(sv["items"]) == 1
+    sx, sy, sz, lat = sv["items"][0]["vec"]
+    assert math.isclose(sx, 0.48, abs_tol=1e-6) and sx > 0  # +x right
+    assert math.isclose(sz, 0.36, abs_tol=1e-6) and sz > 0  # +z up
+    assert math.isclose(lat, 0.48, abs_tol=1e-6)
+    assert math.isclose(sv["resultant"]["tilt"], 90.0, abs_tol=1e-4)
+
+    # 2. At yaw=+90deg (camera facing world +x, right is world -z): world (+1, 0, 0) -> sz=+1 (up)
+    sv90 = pn._support_vectors({"yaw": math.pi / 2}, {
+        "pressure": np.array([1.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        "pressure_agg": np.array([0.5, 0.5, 0.0, 0.0, 0.25]),
+    })
+    sx90, _, sz90, _ = sv90["items"][0]["vec"]
+    assert abs(sx90) < 1e-6 and math.isclose(sz90, 0.5, abs_tol=1e-6)
+
+    # 3. Dual rail symmetric V-support: two tilted rails (+/-lat, +y), upright resultant
+    B_rail = {
+        "pressure": np.array([
+            1.0, 0.6, -0.8, 0.6, 0.0, -0.8, 1.0,
+            1.0, 0.6,  0.8, 0.6, 0.0,  0.8, 1.0,
+        ]),
+        "pressure_agg": np.array([0.75, 0.0, 0.65, 0.0, 0.5]),
+        "path_tangent_cam": np.array([0.0, 1.0]),
+    }
+    sv_r = pn._support_vectors({"yaw": 0.0}, B_rail)
+    assert len(sv_r["items"]) == 2 and all(it["rail"] for it in sv_r["items"])
+    assert sv_r["items"][0]["vec"][3] < 0 and sv_r["items"][1]["vec"][3] > 0  # left & right push
+    assert math.isclose(sv_r["resultant"]["tilt"], 0.0, abs_tol=1e-4)
+
+    # 4. Airborne (no pressure, no geometric touch) vs transient impact (no pressure, geom touch)
+    B_air = {"pressure": np.zeros(14), "pressure_agg": np.zeros(5), "contact_agg": np.zeros(5)}
+    sv_air = pn._support_vectors({"yaw": 0.0}, B_air)
+    assert sv_air["resultant"] is None and not sv_air["items"] and not sv_air["geom_touch"]
+
+    B_imp = {"pressure": np.zeros(14), "pressure_agg": np.zeros(5),
+             "contact_agg": np.array([0.0, 1.0, 0.0, 0.25, 0.0])}
+    sv_imp = pn._support_vectors({"yaw": 0.0}, B_imp)
+    assert sv_imp["resultant"] is None and sv_imp["geom_touch"]
+
+    # 5. Non-pressure fallback (contacts block only): ignores non-touching (<0.95), uses touching (>=0.95)
+    c_arr = np.zeros((4, 8))
+    c_arr[1] = [1.0, 0.99, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]  # touching floor
+    c_arr[0] = [1.0, 0.70, -1.0, 0.0, 0.0, -1.0, 1.0, 0.0]  # far rail (not touching)
+    sv_fb = pn._support_vectors({"yaw": 0.0}, {"contacts": c_arr.ravel(),
+                                               "contact_agg": np.array([0.0, 1.0, 0.0, 0.25, 0.0])})
+    assert sv_fb["source"] == "contacts" and len(sv_fb["items"]) == 1
+    assert sv_fb["resultant"] is not None and math.isclose(sv_fb["resultant"]["tilt"], 0.0, abs_tol=1e-4)
+
+
 def test_public_meta_is_public_safe():
     import report
     run = D.Run("r6", Path("."), True)

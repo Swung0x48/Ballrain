@@ -61,6 +61,7 @@ KEY_BITS = [(tas.KEY_UP, "↑"), (tas.KEY_DOWN, "↓"), (tas.KEY_LEFT, "←"), (
 AMBER, AMBER2, BRASS, BRASS_HI, INK, MUTED = (255, 207, 90), (255, 159, 28), (184, 137, 58), (233, 196, 106), \
     (235, 227, 207), (169, 160, 137)
 GOOD, BAD, BLUE = (126, 214, 154), (255, 122, 102), (120, 160, 255)
+RAIL_COL, SURF_COL = (96, 200, 255), (255, 128, 96)
 PANEL_BG = (9, 14, 32)
 
 
@@ -496,26 +497,28 @@ class Panel:
         B = self._blocks(kind, rec)
         x0, R = 12, PANEL_W - 12
         self._header(im, d, x0, R, g, kind, rec)
-        self._hr(d, 120)
+        self._hr(d, 112)
         held = int(self.frames["keys"][g - 1]) if 1 <= g <= self.n else 0
-        self._keys(d, x0, 128, held)
-        self._key_log(d, 166, 124, R, g)
-        self._hr(d, 268)
-        self._policy(d, x0, 274, kind, rec, held)
-        self._terrain(im, d, 158, 274, 140, rec)
-        self._route_map(d, 312, 274, 156, rec, B)
-        self._hr(d, 456)
-        self._motion_text(d, x0, 462, R, B)
-        self._hr(d, 568)
-        self._contacts(d, x0, 574, B)
-        self._hr(d, 694)
-        self._reward(d, x0, 700, R, kind, rec, g)
-        self._hr(d, 812)
-        self._strips(d, x0, 818, R, B, n_obs=sum(len(v) for v in B.values()))
+        self._keys(d, x0, 118, held)
+        self._key_log(d, 166, 116, R, g)
+        self._hr(d, 248)
+        self._policy(d, x0, 254, kind, rec, held)
+        self._terrain(im, d, 158, 254, 140, rec)
+        self._route_map(d, 312, 254, 148, rec, B)
+        self._hr(d, 428)
+        self._motion_text(d, x0, 434, R, B)
+        self._hr(d, 534)
+        self._support_viz(d, x0, 540, R, rec, B)
+        self._hr(d, 664, col=(64, 48, 22))
+        self._contacts(d, x0, 670, B)
+        self._hr(d, 770)
+        self._reward(d, x0, 776, R, kind, rec, g)
+        self._hr(d, 880)
+        self._strips(d, x0, 886, R, B, n_obs=sum(len(v) for v in B.values()))
         return im
 
-    def _hr(self, d, y):
-        d.line([(10, y), (PANEL_W - 10, y)], fill=(107, 74, 23), width=1)
+    def _hr(self, d, y, col=(107, 74, 23)):
+        d.line([(10, y), (PANEL_W - 10, y)], fill=col, width=1)
 
     def _title(self, d, x, y, text):
         d.text((x, y), text, font=self.fb[13], fill=BRASS_HI)
@@ -540,25 +543,25 @@ class Panel:
             mode, col = LABELS["mode_tas"], BLUE
         else:
             mode, col = LABELS["mode_env"], MUTED
-        d.rounded_rectangle([x0 - 2, 10, x0 + 136, 38], radius=5, fill=(30, 22, 8) if col == AMBER else (14, 22, 44),
+        d.rounded_rectangle([x0 - 2, 8, x0 + 136, 35], radius=5, fill=(30, 22, 8) if col == AMBER else (14, 22, 44),
                             outline=col, width=2)
-        d.text((x0 + 67, 24), mode, font=self.fb[16], fill=col, anchor="mm")
+        d.text((x0 + 67, 21), mode, font=self.fb[16], fill=col, anchor="mm")
         lv = f"第 {self.pub['level']} 关 · " if self.pub.get("level") else ""
-        d.text((R, 12), f"{self.pub['run']} · {lv}第 {self.pub['update']} 次更新", font=self.f[12], fill=MUTED, anchor="ra")
-        d.text((R, 28), f"从 TAS 第 {self.k} 帧接手", font=self.f[12], fill=MUTED, anchor="ra")
-        y = 48
+        d.text((R, 9), f"{self.pub['run']} · {lv}第 {self.pub['update']} 次更新", font=self.f[12], fill=MUTED, anchor="ra")
+        d.text((R, 25), f"从 TAS 第 {self.k} 帧接手", font=self.f[12], fill=MUTED, anchor="ra")
+        y = 43
         d.text((x0, y + 4), "第", font=self.fb[16], fill=INK)
-        tw = self._game_text(im, str(g), (x0 + 22, y), 26)
+        tw = self._game_text(im, str(g), (x0 + 22, y), 25)
         d.text((x0 + 26 + tw, y + 4), "tick", font=self.fb[16], fill=INK)
         if self.agent_start < g <= self.n:
             step = (g - self.agent_start - 1) // 2 + 1
-            d.text((R, y + 4), f"智能体第 {step} 步", font=self.f[13], fill=AMBER, anchor="ra")
-            d.text((R, y + 21), "每步 2 tick", font=self.f[11], fill=MUTED, anchor="ra")
-        y = 84
+            d.text((R, y + 3), f"智能体第 {step} 步", font=self.f[13], fill=AMBER, anchor="ra")
+            d.text((R, y + 19), "每步 2 tick", font=self.f[11], fill=MUTED, anchor="ra")
+        y = 77
         sr = self.sr[min(max(g - 1, 0), len(self.sr) - 1)] if len(self.sr) else 0.0
-        d.text((x0, y + 5), "SR 计时", font=self.f[14], fill=INK)
-        tw = self._game_text(im, f"{sr / 1000:.3f}", (x0 + 62, y), 24)
-        d.text((x0 + 66 + tw, y + 5), "秒", font=self.f[14], fill=INK)
+        d.text((x0, y + 4), "SR 计时", font=self.f[14], fill=INK)
+        tw = self._game_text(im, f"{sr / 1000:.3f}", (x0 + 62, y), 23)
+        d.text((x0 + 66 + tw, y + 4), "秒", font=self.f[14], fill=INK)
         if rec is not None:
             ball = LABELS["ball"].get(rec.get("ball"), "—")
             d.text((R, y - 2), f"{ball} · 速度 {rec['speed']:.1f}", font=self.f[13], fill=INK, anchor="ra")
@@ -572,7 +575,7 @@ class Panel:
                fill=(30, 18, 4) if on else MUTED, anchor="mm")
 
     def _keys(self, d, x0, y0, held):
-        s = 32
+        s = 30
         cx = x0 + s + 6
         self._cap(d, [cx, y0, cx + s, y0 + s - 2], "↑", held & tas.KEY_UP)
         self._cap(d, [cx - s - 2, y0 + s, cx - 2, y0 + 2 * s - 2], "←", held & tas.KEY_LEFT)
@@ -581,8 +584,8 @@ class Panel:
         for i, (bit, lab) in enumerate([(tas.KEY_SHIFT, "Shift"), (tas.KEY_SPACE, "Space"), (tas.KEY_Q, "Q"),
                                         (tas.KEY_ESC, "Esc")]):
             xx = x0 + (i % 2) * 70
-            yy = y0 + 2 * s + 6 + (i // 2) * 30
-            self._cap(d, [xx, yy, xx + 66, yy + 26], lab, held & bit, small=True)
+            yy = y0 + 2 * s + 5 + (i // 2) * 28
+            self._cap(d, [xx, yy, xx + 66, yy + 24], lab, held & bit, small=True)
 
     @staticmethod
     def _key_names(mask):
@@ -592,11 +595,11 @@ class Panel:
         self._title(d, x0, y0, "按键记录（游戏收到的输入）")
         j = int(np.searchsorted(self.change_ticks, tick, side="right"))
         rows = self.changes[max(0, j - 7):j]
-        y = y0 + 20
+        y = y0 + 18
         d.text((x0, y), "tick", font=self.f[11], fill=MUTED)
         d.text((x0 + 58, y), "变化", font=self.f[11], fill=MUTED)
         d.text((R, y), "来源", font=self.f[11], fill=MUTED, anchor="ra")
-        y += 15
+        y += 14
         for n, (t, before, after) in enumerate(reversed(rows)):
             down, up = after & ~before, before & ~after
             txt = " ".join(([f"+{self._key_names(down)}"] if down else []) + ([f"−{self._key_names(up)}"] if up else []))
@@ -802,10 +805,10 @@ class Panel:
         half = (R - x0) / 2
         for i, (lab, val) in enumerate(rows[:8]):
             xx = x0 + (i // 4) * (half + 8)
-            yy = y0 + 20 + (i % 4) * 16
+            yy = y0 + 18 + (i % 4) * 15
             d.text((xx, yy), lab, font=self.f[12], fill=MUTED)
             d.text((xx + half - 10, yy), val, font=self.fb[12], fill=INK, anchor="ra")
-        y = y0 + 20 + 4 * 16 + 2
+        y = y0 + 18 + 4 * 15 + 3
         x = x0
         for col, lab, shape in ((AMBER, "路线点 近/远", "o"), (BLUE, "活动物体", "s"), ((255, 230, 120), "分数球", "d"),
                                 (GOOD, "生命球", "d"), (INK, "0.5 秒后", "l")):
@@ -827,11 +830,252 @@ class Panel:
         if v > 0:
             d.rectangle([x + 1, y + 1, x + 1 + (w - 2) * v, y + 8], fill=col)
 
+    @staticmethod
+    def _arrow(d, x0, y0, x1, y1, col, width=2, head=7):
+        dx, dy = x1 - x0, y1 - y0
+        L = math.hypot(dx, dy)
+        if L < 1.5:
+            return
+        ux, uy = dx / L, dy / L
+        hl = min(float(head), L * 0.55)
+        hw = hl * 0.54
+        bx, by = x1 - ux * hl, y1 - uy * hl
+        sx, sy = x1 - ux * (hl * 0.65), y1 - uy * (hl * 0.65)
+        d.line([(x0, y0), (sx, sy)], fill=col, width=width)
+        px, py = -uy * hw, ux * hw
+        d.polygon([(x1, y1), (bx + px, by + py), (bx - px, by - py)], fill=col)
+
+    def _support_vectors(self, rec, B: dict) -> dict:
+        """Extract 3D contact / support force vectors projected into:
+        - Top-down horizontal (sx right, sz up — camera-aligned, strictly +x right, +z up)
+        - Route cross-section (lat right, y up — perpendicular to path_tangent_cam, fallback sx)."""
+        if not B:
+            return {"source": None, "items": [], "resultant": None}
+        cy_, sy_ = self._rot(rec)
+        lx, lz = cy_, -sy_
+        if "path_tangent_cam" in B:
+            tx, tz = float(B["path_tangent_cam"][0]), float(B["path_tangent_cam"][1])
+            th = math.hypot(tx, tz)
+            if th > 1e-6:
+                lx, lz = tz / th, -tx / th
+
+        def proj(vx, vy, vz):
+            sx = vx * cy_ - vz * sy_
+            sz = vx * sy_ + vz * cy_
+            lat = vx * lx + vz * lz
+            return sx, vy, sz, lat
+
+        items, resultant, source = [], None, None
+        geom_touch = False
+        if "contact_agg" in B and float(B["contact_agg"][3]) > 1e-4:
+            geom_touch = True
+        elif "geom_contact" in B and float(B["geom_contact"][0]) > 0.5:
+            geom_touch = True
+        if "pressure" in B or "pressure_agg" in B:
+            source = "pressure"
+            if "pressure" in B:
+                for i, c in enumerate(B["pressure"].reshape(-1, 7)):
+                    if c[0] > 0.5 and c[1] > 1e-4:
+                        p = float(c[1])
+                        nx, ny, nz = float(c[2]), float(c[3]), float(c[4])
+                        nh = math.sqrt(nx * nx + ny * ny + nz * nz)
+                        if nh > 1e-6:
+                            nx, ny, nz = nx / nh, ny / nh, nz / nh
+                        tilt = math.degrees(math.atan2(math.hypot(nx, nz), ny))
+                        items.append({
+                            "idx": i + 1, "mag": p, "rail": bool(c[6] > 0.5),
+                            "vec": proj(nx * p, ny * p, nz * p),
+                            "unit": proj(nx, ny, nz), "tilt": tilt,
+                        })
+            if "pressure_agg" in B:
+                pa = B["pressure_agg"]
+                fx, fy, fz = float(pa[1]), float(pa[2]), float(pa[3])
+                mag = math.sqrt(fx * fx + fy * fy + fz * fz)
+                if mag > 1e-4:
+                    horiz = math.hypot(fx, fz)
+                    resultant = {
+                        "mag": mag, "total": float(pa[0]), "vert": fy, "horiz": horiz,
+                        "tilt": math.degrees(math.atan2(horiz, fy)),
+                        "vec": proj(fx, fy, fz),
+                        "n_contacts": int(round(float(pa[4]) * 4)),
+                    }
+        elif "contacts" in B or "contact_agg" in B or "normal_cam" in B:
+            source = "contacts"
+            if "contacts" in B:
+                for i, c in enumerate(B["contacts"].reshape(-1, 8)):
+                    if c[0] > 0.5 and c[1] >= 0.95:  # touching (CONTACT_TOUCH_GAP = 0.1 -> proximity >= 0.95)
+                        nx, ny, nz = float(c[2]), float(c[3]), float(c[4])
+                        nh = math.sqrt(nx * nx + ny * ny + nz * nz)
+                        if nh > 1e-6:
+                            nx, ny, nz = nx / nh, ny / nh, nz / nh
+                            mag = 0.72
+                            items.append({
+                                "idx": i + 1, "mag": mag, "rail": bool(c[6] > 0.5),
+                                "vec": proj(nx * mag, ny * mag, nz * mag),
+                                "unit": proj(nx, ny, nz),
+                                "tilt": math.degrees(math.atan2(math.hypot(nx, nz), ny)),
+                            })
+            rn = None
+            if "contact_agg" in B:
+                ca = B["contact_agg"]
+                if math.sqrt(float(ca[0] ** 2 + ca[1] ** 2 + ca[2] ** 2)) > 1e-4:
+                    rn = (float(ca[0]), float(ca[1]), float(ca[2]))
+            elif "normal_cam" in B and ("geom_contact" not in B or B["geom_contact"][0] > 0.5):
+                nc = B["normal_cam"]
+                if math.sqrt(float(nc[0] ** 2 + nc[1] ** 2 + nc[2] ** 2)) > 1e-4:
+                    rn = (float(nc[0]), float(nc[1]), float(nc[2]))
+            if rn is not None:
+                nh = math.sqrt(rn[0] ** 2 + rn[1] ** 2 + rn[2] ** 2)
+                nx, ny, nz = rn[0] / nh, rn[1] / nh, rn[2] / nh
+                mag = 0.75
+                horiz = math.hypot(nx * mag, nz * mag)
+                resultant = {
+                    "mag": mag, "total": mag, "vert": ny * mag, "horiz": horiz,
+                    "tilt": math.degrees(math.atan2(math.hypot(nx, nz), ny)),
+                    "vec": proj(nx * mag, ny * mag, nz * mag),
+                    "n_contacts": len(items),
+                }
+        return {"source": source, "items": items, "resultant": resultant, "geom_touch": geom_touch}
+
+    def _support_viz(self, d, x0, y0, R, rec, B):
+        """Dual 3D support-force visualization: Top-Down horizontal (X right, Z up) + Route Cross-Section
+        elevation (lateral vs vertical), plus live resultant & per-contact tilt/magnitude readout."""
+        sv = self._support_vectors(rec, B)
+        is_force = sv["source"] != "contacts"
+        size = 98
+        top = y0 + 20
+        x1, x2, x3 = x0, x0 + size + 8, x0 + 2 * size + 20
+
+        # ---- Plot 1: Top-Down Horizontal (strictly +x right, +z up) ----
+        self._title(d, x1, y0, "支持力 · 俯视" if is_force else "法向 · 俯视")
+        d.rectangle([x1, top, x1 + size, top + size], fill=(5, 8, 18), outline=(70, 56, 30))
+        cx1, cy1 = x1 + size / 2, top + size / 2
+        rad1 = 35.0
+        for frac, col in ((0.5, (28, 34, 52)), (1.0, (48, 56, 80))):
+            rr = rad1 * frac
+            d.ellipse([cx1 - rr, cy1 - rr, cx1 + rr, cy1 + rr], outline=col)
+        d.line([(cx1 - rad1, cy1), (cx1 + rad1, cy1)], fill=(28, 34, 52))
+        d.line([(cx1, cy1 - rad1), (cx1, cy1 + rad1)], fill=(28, 34, 52))
+        d.text((cx1, top + 1), "前", font=self.f[11], fill=(128, 122, 106), anchor="ma")
+        d.text((x1 + size - 2, cy1), "右", font=self.f[11], fill=(128, 122, 106), anchor="rm")
+
+        # ---- Plot 2: Route Cross-Section Elevation (lateral right, vertical up) ----
+        self._title(d, x2, y0, "支持力 · 截面" if is_force else "法向 · 截面")
+        d.rectangle([x2, top, x2 + size, top + size], fill=(5, 8, 18), outline=(70, 56, 30))
+        cx2, cy2 = x2 + size / 2, top + 68
+        rad2 = 41.0
+        for deg in (30, 60, 120, 150):
+            a = math.radians(deg)
+            d.line([(cx2, cy2), (cx2 + math.cos(a) * rad2, cy2 - math.sin(a) * rad2)], fill=(24, 30, 46))
+        r_lo = rad2 * 0.5
+        d.arc([cx2 - r_lo, cy2 - r_lo, cx2 + r_lo, cy2 + r_lo], 0, 180, fill=(24, 30, 46))
+        for frac, col in ((0.5, (28, 34, 52)), (1.0, (48, 56, 80))):
+            rr = rad2 * frac
+            d.arc([cx2 - rr, cy2 - rr, cx2 + rr, cy2 + rr], 180, 360, fill=col)
+        d.line([(x2 + 4, cy2), (x2 + size - 4, cy2)], fill=(48, 56, 80))
+        d.line([(cx2, cy2 - rad2), (cx2, cy2 + r_lo)], fill=(28, 34, 52))
+        d.text((cx2, top + 3), "上", font=self.f[11], fill=(128, 122, 106), anchor="ma")
+        d.text((x2 + 4, cy2 + 13), "左", font=self.f[11], fill=(128, 122, 106), anchor="lm")
+        d.text((x2 + size - 4, cy2 + 13), "右", font=self.f[11], fill=(128, 122, 106), anchor="rm")
+
+        # ---- Column 3: Live Force Telemetry ----
+        self._title(d, x3, y0, "合力与分量" if is_force else "接触法向")
+        if sv["source"] is None:
+            d.text((cx1, cy1), "—", font=self.f[14], fill=MUTED, anchor="mm")
+            d.text((cx2, cy2 - 14), "—", font=self.f[14], fill=MUTED, anchor="mm")
+            d.text((x3, top + 24), "无接触数据", font=self.f[12], fill=MUTED)
+            return
+
+        res = sv["resultant"]
+        items = sv["items"]
+        supported = res is not None or bool(items)
+
+        # Ball markers at plot centers (drawn beneath arrows)
+        ball_fill = (118, 92, 58) if supported else (24, 28, 44)
+        ball_out = (214, 170, 110) if supported else (88, 84, 74)
+        if res is not None and res["vert"] > 0.05:
+            rg = 5.5 + 7.5 * min(1.0, res["vert"])
+            d.ellipse([cx1 - rg, cy1 - rg, cx1 + rg, cy1 + rg], outline=(176, 140, 52), width=1)
+        d.ellipse([cx1 - 3.5, cy1 - 3.5, cx1 + 3.5, cy1 + 3.5], fill=ball_fill, outline=ball_out)
+        d.ellipse([cx2 - 3.5, cy2 - 3.5, cx2 + 3.5, cy2 + 3.5], fill=ball_fill, outline=ball_out)
+
+        # Component contact force vectors
+        for it in items:
+            col = RAIL_COL if it["rail"] else SURF_COL
+            sx, sy, sz, lat = it["vec"]
+            ux, uy, uz, ulat = it["unit"]
+            if math.hypot(ux, uz) > 0.15:
+                px, py = cx1 - ux * 5.5, cy1 + uz * 5.5
+                d.ellipse([px - 2.0, py - 2.0, px + 2.0, py + 2.0], fill=col)
+            self._arrow(d, cx1, cy1, cx1 + sx * rad1, cy1 - sz * rad1, col, width=2, head=6)
+            if math.hypot(ulat, uy) > 0.15:
+                px, py = cx2 - ulat * 5.5, cy2 + uy * 5.5
+                d.ellipse([px - 2.0, py - 2.0, px + 2.0, py + 2.0], fill=col)
+            self._arrow(d, cx2, cy2, cx2 + lat * rad2, cy2 - sy * rad2, col, width=2, head=6)
+
+        # Resultant support force vector (drawn on top in bold gold)
+        if res is not None:
+            sx, sy, sz, lat = res["vec"]
+            h_px = math.hypot(sx * rad1, sz * rad1)
+            if h_px >= 2.5:
+                self._arrow(d, cx1, cy1, cx1 + sx * rad1, cy1 - sz * rad1, AMBER, width=3, head=7)
+            elif res["vert"] > 0.05:
+                d.ellipse([cx1 - 2.8, cy1 - 2.8, cx1 + 2.8, cy1 + 2.8], fill=AMBER)
+            v_px = math.hypot(lat * rad2, sy * rad2)
+            if v_px >= 2.5:
+                self._arrow(d, cx2, cy2, cx2 + lat * rad2, cy2 - sy * rad2, AMBER, width=3, head=7)
+
+        # Numeric readout in Column 3 (5 clean rows inside height 98)
+        mid = (x3 + R) / 2
+        y = top
+        if res is None:
+            st_lab = "瞬时接触（无压力）" if (is_force and sv.get("geom_touch")) else "悬空（无支持力）"
+            d.text((x3, y), "状态", font=self.f[12], fill=MUTED)
+            d.text((R, y), st_lab, font=self.fb[12], fill=MUTED, anchor="ra")
+            d.text((x3, y + 19), "竖直", font=self.f[12], fill=MUTED)
+            d.text((mid - 6, y + 19), "+0.00", font=self.f[12], fill=MUTED, anchor="ra")
+            d.text((mid + 6, y + 19), "水平", font=self.f[12], fill=MUTED)
+            d.text((R, y + 19), "0.00", font=self.f[12], fill=MUTED, anchor="ra")
+        else:
+            tcol = GOOD if res["tilt"] < 20 else (AMBER if res["tilt"] < 55 else BAD)
+            d.text((x3, y), "合力" if is_force else "法向", font=self.f[12], fill=MUTED)
+            d.text((mid - 6, y), f"{res['mag']:.2f}", font=self.fb[13], fill=AMBER, anchor="ra")
+            d.text((mid + 6, y), "倾角", font=self.f[12], fill=MUTED)
+            d.text((R, y), f"{res['tilt']:.0f}°", font=self.fb[13], fill=tcol, anchor="ra")
+            d.text((x3, y + 19), "竖直", font=self.f[12], fill=MUTED)
+            d.text((mid - 6, y + 19), f"{res['vert']:+.2f}", font=self.fb[12],
+                   fill=GOOD if res["vert"] > 0.1 else INK, anchor="ra")
+            d.text((mid + 6, y + 19), "水平", font=self.f[12], fill=MUTED)
+            d.text((R, y + 19), f"{res['horiz']:.2f}", font=self.fb[12], fill=INK, anchor="ra")
+
+        for slot_i in range(2):
+            yy = y + 40 + slot_i * 18
+            if slot_i < len(items):
+                it = items[slot_i]
+                col = RAIL_COL if it["rail"] else SURF_COL
+                d.ellipse([x3, yy + 3, x3 + 8, yy + 11], fill=col)
+                tag = "轨" if it["rail"] else "面"
+                d.text((x3 + 12, yy), f"力 {slot_i + 1} · {tag}", font=self.f[12], fill=INK)
+                d.text((mid + 34, yy), f"{it['mag']:.2f}", font=self.fb[12], fill=col, anchor="ra")
+                d.text((R, yy), f"倾 {it['tilt']:.0f}°", font=self.f[12], fill=MUTED, anchor="ra")
+            else:
+                d.ellipse([x3, yy + 3, x3 + 8, yy + 11], fill=(34, 38, 56))
+                d.text((x3 + 12, yy), f"力 {slot_i + 1}", font=self.f[12], fill=MUTED)
+                d.text((R, yy), "—", font=self.f[12], fill=MUTED, anchor="ra")
+
+        # Inline legend row at bottom of telemetry column (never under plots)
+        ly = y + 81
+        lx = x3
+        for col, lab in ((AMBER, "合力"), (RAIL_COL, "轨道"), (SURF_COL, "表面")):
+            d.line([(lx, ly + 7), (lx + 12, ly + 7)], fill=col, width=3)
+            d.text((lx + 16, ly), lab, font=self.f[11], fill=MUTED)
+            lx += 20 + int(d.textlength(lab, font=self.f[11])) + 14
+
     def _contacts(self, d, x0, y0, B):
         """f8 contact slots (by direction from the route), the two largest contact pressures, the nearest rail on
         each side."""
         self._title(d, x0, y0, "接触（越近条越长）")
-        y = y0 + 22
+        y = y0 + 20
         if "contacts" in B:
             for name, c in zip(("右侧", "下方", "左侧", "其他"), B["contacts"].reshape(-1, 8)):
                 on = c[0] > 0.5
@@ -839,48 +1083,48 @@ class Panel:
                 self._bar(d, x0 + 36, y, 130, c[1] if on else 0, AMBER2)
                 tags = " ".join(t for t, f in (("轨", c[6]), ("动", c[7])) if on and f > 0.5)
                 d.text((x0 + 172, y - 3), tags, font=self.f[11], fill=BLUE)
-                y += 18
+                y += 15.5
         if "contact_agg" in B:
             a = B["contact_agg"]
             d.text((x0, y - 2), f"贴着 {a[3] * 4:.0f} 处 · 其中轨道 {a[4] * 2:.0f}", font=self.f[12], fill=MUTED)
         x1, y = x0 + 236, y0
         if "pressure" in B:
             self._title(d, x1, y, "压力 / 两侧轨道")
-            y += 22
+            y += 20
             for i, c in enumerate(B["pressure"].reshape(-1, 7)):
                 on = c[0] > 0.5
                 d.text((x1, y - 3), f"第 {i + 1}", font=self.f[12], fill=INK if on else MUTED)
                 self._bar(d, x1 + 36, y, 150, c[1] if on else 0, BAD)
                 d.text((x1 + 192, y - 3), "轨" if on and c[6] > 0.5 else "", font=self.f[11], fill=BLUE)
-                y += 18
+                y += 15.5
             if "pressure_agg" in B:
                 d.text((x1, y - 3), "总和", font=self.f[12], fill=INK)
                 self._bar(d, x1 + 36, y, 150, B["pressure_agg"][0], BAD)
-                y += 18
+                y += 15.5
         if "rails_lr" in B:
             r = B["rails_lr"].reshape(2, -1)
             for lab, rr in (("左轨", r[0]), ("右轨", r[1])):
                 on = rr[0] > 0.5
                 d.text((x1, y - 3), lab, font=self.f[12], fill=INK if on else MUTED)
                 self._bar(d, x1 + 36, y, 150, rr[1] if on else 0, BLUE)
-                y += 18
+                y += 15.5
 
     def _reward(self, d, x0, y0, R, kind, rec, g):
         self._title(d, x0, y0, "奖励与价值")
         if kind != "agent" or rec is None or g <= self.agent_start:
-            d.text((x0, y0 + 26), "TAS 控制中：没有奖励、价值或策略输出（智能体从接手帧开始控制）", font=self.f[12], fill=MUTED)
+            d.text((x0, y0 + 24), "TAS 控制中：没有奖励、价值或策略输出（智能体从接手帧开始控制）", font=self.f[12], fill=MUTED)
             return
         d.text((R, y0), f"价值估计 {rec['v']:+.2f}", font=self.fb[14], fill=AMBER, anchor="ra")
         r = rec["r"]
-        d.text((x0, y0 + 22), "本步奖励", font=self.f[13], fill=INK)
-        d.text((x0 + 70, y0 + 22), f"{r:+.4f}", font=self.fb[14], fill=GOOD if r >= 0 else BAD)
-        d.text((R, y0 + 22), f"累计回报 {rec['ret']:+.2f}", font=self.fb[14], fill=INK, anchor="ra")
+        d.text((x0, y0 + 20), "本步奖励", font=self.f[13], fill=INK)
+        d.text((x0 + 70, y0 + 20), f"{r:+.4f}", font=self.fb[14], fill=GOOD if r >= 0 else BAD)
+        d.text((R, y0 + 20), f"累计回报 {rec['ret']:+.2f}", font=self.fb[14], fill=INK, anchor="ra")
         terms = rec.get("terms") or {}
         half = (R - x0) / 2
         for n, (key, lab) in enumerate(TERM_LABELS):
             v = terms.get(key, 0.0)
             xx = x0 + (n % 2) * (half + 8)
-            yy = y0 + 44 + (n // 2) * 16
+            yy = y0 + 41 + (n // 2) * 15
             col = MUTED if abs(v) < 1e-9 else (GOOD if v > 0 else BAD)
             d.text((xx, yy), lab, font=self.f[12], fill=MUTED)
             d.text((xx + half - 10, yy), f"{v:+.4f}", font=self.f[12], fill=col, anchor="ra")
@@ -891,7 +1135,7 @@ class Panel:
         d.text((R, y0 + 1), f"每步 {n_obs} 个数" if n_obs else "", font=self.f[12], fill=MUTED, anchor="ra")
         if not B:
             return
-        y = y0 + 22
+        y = y0 + 20
         used, rows = set(), []
         for lab, names in self.GROUPS:
             v = [B[nm] for nm in names if nm in B]
@@ -902,7 +1146,8 @@ class Panel:
         if rest:
             rows.append(("其他", np.concatenate(rest)))
         wmax = R - x0 - 90
-        rh = max(10, min(22, (H - 22 - y) // max(len(rows), 1) - 4))
+        gap = 3
+        rh = max(8, min(20, (H - 12 - y) // max(len(rows), 1) - gap))
         for lab, v in rows:
             d.text((x0, y + rh / 2), lab, font=self.f[12], fill=MUTED, anchor="lm")
             d.text((x0 + 84, y + rh / 2), str(len(v)), font=self.f[11], fill=(110, 104, 90), anchor="rm")
@@ -913,7 +1158,7 @@ class Panel:
                 base = AMBER if q >= 0 else BLUE
                 col = tuple(int(16 + (c - 16) * abs(q) ** 0.6) for c in base)
                 d.rectangle([xx + j * cw, y, xx + (j + 1) * cw - (1 if cw >= 3 else 0), y + rh], fill=col)
-            y += rh + 4
+            y += rh + gap
 
 
 def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, dst: Path, *, fps: float,
