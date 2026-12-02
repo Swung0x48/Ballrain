@@ -208,6 +208,8 @@ def main() -> int:
             points = 0
             sector = 1
             max_s = 0.0
+            last_prog_sr = 0.0
+            best_s_for_stall = -1.0
 
             for step_i in range(args.max_steps):
                 f_now = int(env.session.frames_done)
@@ -240,6 +242,13 @@ def main() -> int:
                 s_now = float(env.reward.s or 0.0)
                 if s_now > max_s:
                     max_s = s_now
+                if s_now > best_s_for_stall + 2.0:
+                    best_s_for_stall = s_now
+                    last_prog_sr = sr_ms
+                elif sr_ms > 5000.0 and (sr_ms - last_prog_sr) >= 8000.0:
+                    end_reason = "stall"
+                    finished = False
+                    break
 
                 if o is not None:
                     try:
