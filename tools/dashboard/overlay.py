@@ -1301,7 +1301,9 @@ class Panel:
 
 
 def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, dst: Path, *, fps: float,
-                   crf: int = 24, maxrate: str | None = None, log=print, upto: int | None = None,
+                   crf: int = 24, maxrate: str | None = None, preset: str = "fast", threads: int = 6,
+                   priority: str = "normal", encoder: str = "auto", nvenc_gpu: int = 0,
+                   log=print, upto: int | None = None,
                    audio_wav: Path | None = None, audio_bitrate: str = "128k") -> Path:
     """Decode the captured video, put the panel next to every frame and encode the published file (its first `upto`
     video frames only, when given: a capture whose tail ran longer than wanted). When `audio_wav` is given, muxes
@@ -1331,11 +1333,15 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
         enc_cmd += ["-i", str(audio_wav), "-map", "0:v:0", "-map", "1:a:0"]
     else:
         enc_cmd += ["-an"]
-    enc_cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-maxrate", maxrate,
-                "-bufsize", bufsize, "-profile:v", "high", "-pix_fmt", "yuv420p"]
+    enc_name, v_args = capture.video_encode_args(
+        crf=crf, maxrate=maxrate, bufsize=bufsize, preset=preset, threads=threads,
+        encoder=encoder, nvenc_gpu=nvenc_gpu,
+    )
+    enc_cmd += v_args
     if audio_wav is not None:
         enc_cmd += ["-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
-    enc_cmd += ["-movflags", "+faststart", "-threads", "4", str(dst)]
+    enc_cmd += ["-movflags", "+faststart", str(dst)]
+    flags = capture.process_priority_flags(priority)
     fsize = GAME_W * H * 3
     canvas = Image.new("RGB", (W, H))
     last_g, last_panel = None, None
@@ -1348,11 +1354,12 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
     frames_written = 0
     t0 = time.time()
     try:
-        dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4")] + scale +
+        dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-threads", "4",
+                                "-i", str(work / "capture.mp4")] + scale +
                                ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE,
-                               stdin=subprocess.DEVNULL, creationflags=capture.low_priority_flags(idle=True))
+                               stdin=subprocess.DEVNULL, creationflags=flags)
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
-                               creationflags=capture.low_priority_flags(idle=True))
+                               creationflags=flags)
 
         def _drain_stderr(stream):
             try:
@@ -1441,5 +1448,5 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
         raise RuntimeError(f"overlay encoder stopped early at frame {frames_written}/{nvid}: {enc_err[-500:]}")
     if dec.returncode != 0 and not cut:
         raise RuntimeError(f"decoding the capture failed (exit {dec.returncode})")
-    log(f"  overlay: {nvid} frames in {time.time() - t0:.0f}s, {dst.stat().st_size} bytes")
+    log(f"  overlay ({enc_name}): {nvid} frames in {time.time() - t0:.0f}s, {dst.stat().st_size} bytes")
     return dst

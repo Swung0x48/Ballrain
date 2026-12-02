@@ -174,12 +174,77 @@ def ffmpeg_exe() -> str:
 
 IDLE_PRIORITY_CLASS = 0x40
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+NORMAL_PRIORITY_CLASS = 0x20
+
+_NVENC_CACHE: dict[int, bool] = {}
 
 
 def low_priority_flags(idle: bool = True) -> int:
     if sys.platform != "win32":
         return 0
     return (IDLE_PRIORITY_CLASS if idle else BELOW_NORMAL_PRIORITY_CLASS) | subprocess.CREATE_NO_WINDOW
+
+
+def process_priority_flags(priority: str = "normal") -> int:
+    """Windows creationflags for capture/encode helpers: Normal by default so training workers do not starve encoding."""
+    if sys.platform != "win32":
+        return 0
+    p = (priority or "normal").strip().lower()
+    cls = {
+        "normal": NORMAL_PRIORITY_CLASS,
+        "below_normal": BELOW_NORMAL_PRIORITY_CLASS,
+        "idle": IDLE_PRIORITY_CLASS,
+    }.get(p, NORMAL_PRIORITY_CLASS)
+    return cls | subprocess.CREATE_NO_WINDOW
+
+
+def nvenc_available(gpu: int = 0) -> bool:
+    """Probe once whether bundled ffmpeg can encode H.264 via h264_nvenc on the requested GPU (default GPU 0)."""
+    gpu = int(gpu)
+    if gpu in _NVENC_CACHE:
+        return _NVENC_CACHE[gpu]
+    try:
+        r = subprocess.run(
+            [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "color=c=black:s=256x144:r=30:d=0.1", "-frames:v", "1",
+             "-c:v", "h264_nvenc", "-gpu", str(gpu), "-preset", "p5", "-pix_fmt", "yuv420p",
+             "-f", "null", "-"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0,
+            creationflags=process_priority_flags("normal"),
+        )
+        ok = (r.returncode == 0)
+    except Exception:
+        ok = False
+    _NVENC_CACHE[gpu] = ok
+    return ok
+
+
+def video_encode_args(*, crf: int = 24, maxrate: str = "1400k", bufsize: str = "2800k",
+                      fps: float | None = None, preset: str = "fast", threads: int = 6,
+                      encoder: str = "auto", nvenc_gpu: int = 0) -> tuple[str, list[str]]:
+    """Build ffmpeg H.264 video codec flags: prefers dedicated h264_nvenc (GPU 0) when available, else fast libx264."""
+    enc_pref = (os.environ.get("BALLRAIN_VIDEO_ENCODER") or encoder or "auto").strip().lower()
+    gpu = int(os.environ.get("BALLRAIN_NVENC_GPU", str(nvenc_gpu)))
+    use_nvenc = (enc_pref == "nvenc") or (enc_pref == "auto" and nvenc_available(gpu))
+    if use_nvenc:
+        args = [
+            "-c:v", "h264_nvenc", "-gpu", str(gpu), "-preset", "p5",
+            "-rc", "vbr", "-cq", str(crf), "-b:v", "0",
+            "-maxrate", maxrate, "-bufsize", bufsize,
+            "-profile:v", "high", "-pix_fmt", "yuv420p",
+        ]
+        if fps is not None:
+            args += ["-r", f"{fps:g}"]
+        return "h264_nvenc", args
+    args = [
+        "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+        "-maxrate", maxrate, "-bufsize", bufsize,
+        "-profile:v", "high", "-pix_fmt", "yuv420p",
+    ]
+    if fps is not None:
+        args += ["-r", f"{fps:g}"]
+    args += ["-threads", str(threads)]
+    return "libx264", args
 
 
 class FfmpegSink:
@@ -208,7 +273,7 @@ class FfmpegSink:
                  "-preset", "ultrafast", "-crf", str(self.crf), "-pix_fmt", "yuv420p", "-threads", str(self.threads),
                  str(self.out)],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                creationflags=low_priority_flags(idle=False))
+                creationflags=process_priority_flags("normal"))
         elif (f.width, f.height) != self.size:
             raise ValueError(f"capture size changed from {self.size} to {(f.width, f.height)}")
         img = np.ascontiguousarray(f.bgr0()).tobytes()
@@ -263,37 +328,51 @@ def maxrate_for(duration_s: float, *, limit_mb: float = 60.0, ceiling_k: int = 3
 
 
 def encode_final(src: Path, dst: Path, *, fps: float = 60.0, crf: int = 26, maxrate: str = "1400k",
-                 threads: int = 2, vf: str | None = None, timeout: float = 3 * 3600,
-                 audio_wav: Path | None = None, audio_bitrate: str = "128k") -> None:
-    """The published file: H.264 high, yuv420p, faststart, capped bitrate; idle priority.
+                 threads: int = 6, preset: str = "fast", priority: str = "normal",
+                 encoder: str = "auto", nvenc_gpu: int = 0, vf: str | None = None,
+                 timeout: float = 3 * 3600, audio_wav: Path | None = None,
+                 audio_bitrate: str = "128k") -> None:
+    """The published file: H.264 high, yuv420p, faststart, capped bitrate; Normal priority by default.
+    Uses h264_nvenc (GPU 0) when available with automatic fallback to fast libx264 (e.g. tiny frames or no NVENC).
     When `audio_wav` is given, muxes 48 kHz stereo AAC alongside the video stream (instead of `-an`)."""
-    cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
-    if audio_wav is not None:
-        cmd += ["-i", str(audio_wav), "-map", "0:v:0", "-map", "1:a:0"]
-    else:
-        cmd += ["-an"]
     bufsize = f"{max(int(maxrate[:-1]) * 2, 2800)}k" if maxrate.endswith("k") and maxrate[:-1].isdigit() else "2800k"
-    cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-maxrate", maxrate, "-bufsize", bufsize,
-            "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", f"{fps:g}"]
-    if audio_wav is not None:
-        cmd += ["-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
-    cmd += ["-movflags", "+faststart", "-threads", str(threads)]
-    if vf:
-        cmd += ["-vf", vf]
-    r = subprocess.run(cmd + [str(dst)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
-                       creationflags=low_priority_flags(idle=True))
+    flags = process_priority_flags(priority)
+
+    def _run_enc(enc_mode: str) -> subprocess.CompletedProcess:
+        cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
+        if audio_wav is not None:
+            cmd += ["-i", str(audio_wav), "-map", "0:v:0", "-map", "1:a:0"]
+        else:
+            cmd += ["-an"]
+        chosen, v_args = video_encode_args(
+            crf=crf, maxrate=maxrate, bufsize=bufsize, fps=fps,
+            preset=preset, threads=threads, encoder=enc_mode, nvenc_gpu=nvenc_gpu,
+        )
+        cmd += v_args
+        if audio_wav is not None:
+            cmd += ["-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
+        cmd += ["-movflags", "+faststart"]
+        if vf:
+            cmd += ["-vf", vf]
+        r = subprocess.run(cmd + [str(dst)], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=timeout, creationflags=flags)
+        return chosen, r
+
+    chosen, r = _run_enc(encoder)
+    if r.returncode != 0 and chosen == "h264_nvenc" and (os.environ.get("BALLRAIN_VIDEO_ENCODER") or encoder).strip().lower() == "auto":
+        _, r = _run_enc("libx264")
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg exit {r.returncode}: {r.stderr[-800:]}")
 
 
 def mux_audio(video_mp4: Path, audio_wav: Path, dst_mp4: Path, *, audio_bitrate: str = "128k",
-              timeout: float = 600.0) -> Path:
+              priority: str = "normal", timeout: float = 600.0) -> Path:
     """Stream-copy H.264 video and mux synced 48 kHz stereo AAC audio into a faststart MP4."""
     cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video_mp4), "-i", str(audio_wav),
            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate,
            "-ac", "2", "-ar", "48000", "-shortest", "-movflags", "+faststart", str(dst_mp4)]
     r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
-                       creationflags=low_priority_flags(idle=True))
+                       creationflags=process_priority_flags(priority))
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg mux exit {r.returncode}: {r.stderr[-800:]}")
     return dst_mp4
@@ -398,6 +477,8 @@ def _pin_process(pid: int, affinity_mask: int | None, below_normal: bool = True)
                         _k32.SetProcessAffinityMask(hp, ctypes.c_size_t(eff_mask))
                 if below_normal:
                     _k32.SetPriorityClass(hp, BELOW_NORMAL_PRIORITY_CLASS)
+                else:
+                    _k32.SetPriorityClass(hp, NORMAL_PRIORITY_CLASS)
             finally:
                 _k32.CloseHandle(hp)
     except Exception:
@@ -406,8 +487,8 @@ def _pin_process(pid: int, affinity_mask: int | None, below_normal: bool = True)
 
 def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "video-00", post_frames: int = 0,
                        target_dur_s: float | None = None, route_match: str = "Virtual Audio Cable",
-                       affinity_mask: int | None = 0x0FFFFF00, audiocap_exe: Path | None = None,
-                       log=print) -> dict:
+                       affinity_mask: int | None = 0x0FFFFF00, below_normal: bool = False,
+                       audiocap_exe: Path | None = None, log=print) -> dict:
     """Run one 1x real-time paced replay pass (BALLRAIN_PACE_REALTIME=1, BALLRAIN_SKIP_RENDER=1) on `copy`
     with audio unmuted (routed to Virtual Audio Cable when present) while proc_audio_cap.exe records strictly
     that Player.exe PID via Win11 Process Loopback, then align the WAV via QPC timestamps."""
@@ -455,7 +536,7 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
     t0 = time.time()
     try:
         h = instances.ProcessHandle(pid, cp.exe)
-        _pin_process(pid, affinity_mask, below_normal=True)
+        _pin_process(pid, affinity_mask, below_normal=below_normal)
         if sys.platform == "win32":
             stop_ev_h = _k32.CreateEventW(None, True, False, stop_ev_name)
         cmd = [str(exe), "--pid", str(pid), "--out", str(raw_wav), "--meta", str(cap_meta_p),
@@ -464,9 +545,11 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
             cmd += ["--stop-event", stop_ev_name]
         if route_match:
             cmd += ["--route-match", route_match]
-        cap_proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, creationflags=low_priority_flags(idle=False))
-        _pin_process(cap_proc.pid, affinity_mask, below_normal=True)
+        cap_proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, creationflags=process_priority_flags("below_normal" if below_normal else "normal"),
+        )
+        _pin_process(cap_proc.pid, affinity_mask, below_normal=below_normal)
         _out, err = cap_proc.communicate(timeout=max_s + 30.0)
         if cap_proc.returncode != 0:
             raise RuntimeError(f"proc_audio_cap failed (exit {cap_proc.returncode}): {err[-400:]}")
@@ -542,7 +625,7 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
 def probe_duration(path: Path) -> float | None:
     """Duration in seconds from ffmpeg's own banner (no ffprobe in imageio-ffmpeg)."""
     r = subprocess.run([ffmpeg_exe(), "-hide_banner", "-i", str(path)], capture_output=True, text=True,
-                       creationflags=low_priority_flags(idle=True))
+                       creationflags=process_priority_flags("normal"))
     import re
     m = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", r.stderr)
     return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
