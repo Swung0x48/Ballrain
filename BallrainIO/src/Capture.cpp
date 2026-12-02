@@ -55,7 +55,9 @@ std::string Env(const char *name) {
 
 void BallrainIO::CaptureInit() {
     m_CapturePath = Env("BALLRAIN_CAPTURE");
-    if (m_CapturePath.empty())
+    m_PaceRealtime = Env("BALLRAIN_PACE_REALTIME") == "1";
+    m_AudioSyncPath = Env("BALLRAIN_AUDIO_SYNC");
+    if (m_CapturePath.empty() && !m_PaceRealtime)
         return;
     const std::string fps = Env("BALLRAIN_CAPTURE_FPS");
     if (!fps.empty()) {
@@ -64,7 +66,11 @@ void BallrainIO::CaptureInit() {
             m_CaptureFps = f;
     }
     m_CaptureTail = (uint32_t) std::strtoul(Env("BALLRAIN_CAPTURE_TAIL").c_str(), nullptr, 10);
-    GetLogger()->Info("capture: %.3g fps to %s, tail %u frames", m_CaptureFps, m_CapturePath.c_str(), m_CaptureTail);
+    if (!m_CapturePath.empty())
+        GetLogger()->Info("capture: %.3g fps to %s, tail %u frames", m_CaptureFps, m_CapturePath.c_str(), m_CaptureTail);
+    if (m_PaceRealtime)
+        GetLogger()->Info("capture: realtime pacing on, tail %u frames, sync %s", m_CaptureTail,
+                          m_AudioSyncPath.empty() ? "(none)" : m_AudioSyncPath.c_str());
 }
 
 // Capture tail (agent mode, BALLRAIN_CAPTURE_TAIL=<n>): after a finished run's final observation (AgentFinish: SR tail
@@ -72,7 +78,8 @@ void BallrainIO::CaptureInit() {
 // and captured so the video shows the ending; then the game exits as it would have. Nothing the run reports is
 // affected: the frame log, trace, events and final observation are all written before the first of these frames.
 bool BallrainIO::CaptureTailStart() {
-    if (m_CapturePath.empty() || m_CaptureDone || !m_CaptureTail || !m_CaptureFile)
+    if ((m_CapturePath.empty() && !m_PaceRealtime) || m_CaptureDone || !m_CaptureTail ||
+        (!m_CaptureFile && !m_PaceRealtime))
         return false;
     m_CaptureTailActive = true;
     m_CaptureTailLeft = m_CaptureTail;
@@ -118,6 +125,34 @@ void BallrainIO::CaptureClose() {
         GetLogger()->Info("capture: closed, %u frames rendered, %u written (%lld video frames, %.1f ms game time), %u failed",
                           m_CaptureFrames, m_CaptureWritten, m_CaptureNext, m_CaptureTime, m_CaptureFailed);
     }
+    if (m_PaceRealtime && m_PaceQpc0 != 0) {
+        if (m_PaceQpcEnd == 0) {
+            LARGE_INTEGER endLi = {};
+            ::QueryPerformanceCounter(&endLi);
+            m_PaceQpcEnd = endLi.QuadPart;
+        }
+        const double wallMs = m_PaceFreq > 0 ? (double) (m_PaceQpcEnd - m_PaceQpc0) * 1000.0 / (double) m_PaceFreq : 0.0;
+        if (!m_AudioSyncPath.empty()) {
+            const std::string tmp = m_AudioSyncPath + ".tmp";
+            FILE *fp = std::fopen(tmp.c_str(), "wb");
+            if (fp) {
+                std::fprintf(fp,
+                             "{\"qpc_freq\": %lld, \"qpc_start\": %lld, \"qpc_end\": %lld, "
+                             "\"game_ms\": %.4f, \"wall_ms\": %.4f, \"frames\": %u}\n",
+                             (long long) m_PaceFreq, (long long) m_PaceQpc0, (long long) m_PaceQpcEnd,
+                             m_CaptureTime, wallMs, (unsigned) m_FrameIndex);
+                std::fclose(fp);
+                ::MoveFileExA(tmp.c_str(), m_AudioSyncPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
+        }
+        GetLogger()->Info("capture: realtime pacing closed, %.1f ms game / %.1f ms wall (%u frames)",
+                          m_CaptureTime, wallMs, (unsigned) m_FrameIndex);
+        m_PaceQpc0 = 0;
+    }
+    if (m_PaceTimer) {
+        ::CloseHandle((HANDLE) m_PaceTimer);
+        m_PaceTimer = nullptr;
+    }
     m_CaptureDone = true;
     m_CaptureRepeat = 0;
 }
@@ -125,19 +160,21 @@ void BallrainIO::CaptureClose() {
 // OnProcess, every frame while the mod is active (before the replay trace line and the agent step).
 void BallrainIO::CaptureProcess() {
     m_CaptureRepeat = 0;
-    if (m_CapturePath.empty())
+    if (m_CapturePath.empty() && !m_PaceRealtime)
         return;
     // The capture tail ends when it is over, or as soon as the capture stopped (pipe gone: the reader died or
     // closed it): close, then the exit AgentFinish deferred. Checked before anything else so the game can never
     // keep running idle frames after the run with nobody reading.
-    if (m_CaptureTailActive && (m_CaptureTailLeft == 0 || m_CaptureDone || !m_CaptureFile)) {
+    if (m_CaptureTailActive && (m_CaptureTailLeft == 0 || m_CaptureDone || (!m_CaptureFile && !m_PaceRealtime))) {
         m_CaptureTailActive = false;
         CaptureClose();
         if (m_ExitWhenDone)
             m_BML->ExitGame();
         return;
     }
-    if (m_CaptureDone || !CaptureRegister())
+    if (m_CaptureDone)
+        return;
+    if (!m_CapturePath.empty() && !CaptureRegister())
         return;
     const bool agentTail = m_Mode == Mode::Agent && (m_Phase == Phase::Tail || m_Phase == Phase::Post);
     const bool inRun = m_Playing || agentTail || m_CaptureTailActive;
@@ -148,25 +185,37 @@ void BallrainIO::CaptureProcess() {
         m_CaptureTime = 0.0;
         m_CaptureNext = 0;
         m_CaptureLastIndex = m_FrameIndex;
-        if (m_CapturePath.rfind("\\\\.\\pipe\\", 0) == 0) {
-            HANDLE h = INVALID_HANDLE_VALUE;
-            for (int i = 0; i < 100 && h == INVALID_HANDLE_VALUE; ++i) {
-                h = ::CreateFileA(m_CapturePath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-                if (h == INVALID_HANDLE_VALUE && ::GetLastError() == ERROR_PIPE_BUSY)
-                    ::WaitNamedPipeA(m_CapturePath.c_str(), 100);
-                else if (h == INVALID_HANDLE_VALUE)
-                    break;
+        if (!m_CapturePath.empty()) {
+            if (m_CapturePath.rfind("\\\\.\\pipe\\", 0) == 0) {
+                HANDLE h = INVALID_HANDLE_VALUE;
+                for (int i = 0; i < 100 && h == INVALID_HANDLE_VALUE; ++i) {
+                    h = ::CreateFileA(m_CapturePath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                    if (h == INVALID_HANDLE_VALUE && ::GetLastError() == ERROR_PIPE_BUSY)
+                        ::WaitNamedPipeA(m_CapturePath.c_str(), 100);
+                    else if (h == INVALID_HANDLE_VALUE)
+                        break;
+                }
+                m_CaptureFile = h == INVALID_HANDLE_VALUE ? nullptr : (void *) h;
+            } else {
+                HANDLE h = ::CreateFileA(m_CapturePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr);
+                m_CaptureFile = h == INVALID_HANDLE_VALUE ? nullptr : (void *) h;
             }
-            m_CaptureFile = h == INVALID_HANDLE_VALUE ? nullptr : (void *) h;
-        } else {
-            HANDLE h = ::CreateFileA(m_CapturePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                     FILE_ATTRIBUTE_NORMAL, nullptr);
-            m_CaptureFile = h == INVALID_HANDLE_VALUE ? nullptr : (void *) h;
+            if (!m_CaptureFile) {
+                GetLogger()->Error("capture: cannot open %s (error %lu): capture off", m_CapturePath.c_str(), ::GetLastError());
+                m_CaptureDone = true;
+                return;
+            }
         }
-        if (!m_CaptureFile) {
-            GetLogger()->Error("capture: cannot open %s (error %lu): capture off", m_CapturePath.c_str(), ::GetLastError());
-            m_CaptureDone = true;
-            return;
+        if (m_PaceRealtime) {
+            LARGE_INTEGER fq = {}, q0 = {};
+            ::QueryPerformanceFrequency(&fq);
+            ::QueryPerformanceCounter(&q0);
+            m_PaceFreq = fq.QuadPart;
+            m_PaceQpc0 = q0.QuadPart;
+            m_PaceQpcEnd = q0.QuadPart;
+            m_PaceTimer = (void *) ::CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                                            TIMER_ALL_ACCESS);
         }
         GetLogger()->Info("capture: started at frame %u", (unsigned) m_FrameIndex);
     }
@@ -177,12 +226,36 @@ void BallrainIO::CaptureProcess() {
     if (m_FrameIndex != m_CaptureLastIndex) {   // a frame was played in this tick
         m_CaptureLastIndex = m_FrameIndex;
         m_CaptureTime += (double) m_TimeManager->GetLastDeltaTime();
-        uint32_t due = 0;
-        while ((double) m_CaptureNext * 1000.0 / m_CaptureFps <= m_CaptureTime + 1e-9) {
-            ++m_CaptureNext;
-            ++due;
+        if (!m_CapturePath.empty()) {
+            uint32_t due = 0;
+            while ((double) m_CaptureNext * 1000.0 / m_CaptureFps <= m_CaptureTime + 1e-9) {
+                ++m_CaptureNext;
+                ++due;
+            }
+            m_CaptureRepeat = due;
         }
-        m_CaptureRepeat = due;
+        if (m_PaceRealtime && m_PaceFreq > 0) {
+            const int64_t target = m_PaceQpc0 + (int64_t) std::llround(m_CaptureTime * 0.001 * (double) m_PaceFreq);
+            LARGE_INTEGER now = {};
+            for (;;) {
+                ::QueryPerformanceCounter(&now);
+                const int64_t rem = target - now.QuadPart;
+                if (rem <= 0)
+                    break;
+                const double remMs = (double) rem * 1000.0 / (double) m_PaceFreq;
+                if (remMs > 1.5 && m_PaceTimer) {
+                    LARGE_INTEGER due100ns = {};
+                    due100ns.QuadPart = -(int64_t) ((remMs - 0.8) * 10000.0);
+                    ::SetWaitableTimer((HANDLE) m_PaceTimer, &due100ns, 0, nullptr, nullptr, FALSE);
+                    ::WaitForSingleObject((HANDLE) m_PaceTimer, 50);
+                } else if (remMs > 2.0) {
+                    ::Sleep(1);
+                } else {
+                    ::SwitchToThread();
+                }
+            }
+            m_PaceQpcEnd = now.QuadPart;
+        }
     }
 }
 

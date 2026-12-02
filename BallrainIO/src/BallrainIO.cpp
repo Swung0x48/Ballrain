@@ -787,6 +787,12 @@ void BallrainIO::Stop(StopReason reason) {
         m_ReloadDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         return;
     }
+    if (reason == StopReason::LevelFinish && m_PaceRealtime) {
+        if (m_LastDelta <= 0.0f)
+            m_LastDelta = m_InjectedDelta > 0.0f ? m_InjectedDelta : (1000.0f / 132.0f);
+        if (CaptureTailStart())
+            return;
+    }
     if (m_ExitWhenDone)
         m_BML->ExitGame();   // reference :458-461 (ExitOnFinish)
 }

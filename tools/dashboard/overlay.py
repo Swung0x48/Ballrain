@@ -1298,9 +1298,11 @@ class Panel:
 
 
 def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, dst: Path, *, fps: float,
-                   crf: int = 24, maxrate: str | None = None, log=print, upto: int | None = None) -> Path:
+                   crf: int = 24, maxrate: str | None = None, log=print, upto: int | None = None,
+                   audio_wav: Path | None = None, audio_bitrate: str = "128k") -> Path:
     """Decode the captured video, put the panel next to every frame and encode the published file (its first `upto`
-    video frames only, when given: a capture whose tail ran longer than wanted)."""
+    video frames only, when given: a capture whose tail ran longer than wanted). When `audio_wav` is given, muxes
+    48 kHz stereo AAC alongside the video and reserves bitrate headroom to stay safely under 64 MiB."""
     from PIL import Image
     cap = json.loads((work / "capture.json").read_text(encoding="utf-8"))
     if tuple(cap.get("size") or ()) not in ((1024, 768), (GAME_W, H)):  # 4:3: scaled to the game area
@@ -1313,18 +1315,26 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
     for first, rep, gf, _ms in rows:
         game_frame[first:min(first + rep, nvid)] = gf
     pn = Panel(panel, frames, meta_pub)
-    if maxrate is None:  # the dashboard serves media up to 64 MB (server.MEDIA_MAX)
-        maxrate = capture.maxrate_for(nvid / fps)
+    if maxrate is None:  # the dashboard serves media up to 64 MB (server.MEDIA_MAX); reserve headroom for AAC audio
+        maxrate = capture.maxrate_for(nvid / fps, limit_mb=57.0 if audio_wav is not None else 60.0)
     ff = capture.ffmpeg_exe()
     scale = [] if tuple(cap["size"]) == (GAME_W, H) else ["-vf", f"scale={GAME_W}:{H}:flags=lanczos"]
     dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4")] + scale +
                            ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
                            creationflags=capture.low_priority_flags(idle=True))
-    enc = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                            "-s", f"{W}x{H}", "-r", f"{fps:g}", "-i", "-", "-an", "-c:v", "libx264", "-preset", "slow",
-                            "-crf", str(crf), "-maxrate", maxrate, "-bufsize", f"{int(maxrate[:-1]) * 2}k", "-profile:v", "high",
-                            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-threads", "4", str(dst)],
-                           stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=capture.low_priority_flags(idle=True))
+    enc_cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+               "-s", f"{W}x{H}", "-r", f"{fps:g}", "-i", "-"]
+    if audio_wav is not None:
+        enc_cmd += ["-i", str(audio_wav), "-map", "0:v:0", "-map", "1:a:0"]
+    else:
+        enc_cmd += ["-an"]
+    enc_cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-maxrate", maxrate,
+                "-bufsize", f"{int(maxrate[:-1]) * 2}k", "-profile:v", "high", "-pix_fmt", "yuv420p"]
+    if audio_wav is not None:
+        enc_cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2", "-ar", "48000", "-shortest"]
+    enc_cmd += ["-movflags", "+faststart", "-threads", "4", str(dst)]
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                           creationflags=capture.low_priority_flags(idle=True))
     fsize = GAME_W * H * 3
     canvas = Image.new("RGB", (W, H))
     last_g, last_panel = None, None

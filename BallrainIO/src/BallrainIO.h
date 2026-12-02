@@ -203,6 +203,11 @@ private:
     uint32_t m_CaptureFrames = 0, m_CaptureWritten = 0, m_CaptureFailed = 0;
     bool m_CaptureStarted = false, m_CaptureDone = false;
     std::vector<uint8_t> m_CaptureBuf;
+    // Real-time pacing & QPC audio sync (BALLRAIN_PACE_REALTIME=1, BALLRAIN_AUDIO_SYNC=<path>; inert without them).
+    bool m_PaceRealtime = false;
+    std::string m_AudioSyncPath;
+    void *m_PaceTimer = nullptr;             // HANDLE (high-resolution waitable timer)
+    int64_t m_PaceFreq = 0, m_PaceQpc0 = 0, m_PaceQpcEnd = 0;
 
     // Physics DLL identity: 0 = not checked yet, 1 = the 2002 physics_RT.dll, -1 = refused.
     int m_PhysicsOk = 0;

@@ -508,6 +508,86 @@ def test_support_anti_flicker_and_safety():
         assert pn2.draw(3, g_prev=1).size == (overlay.PANEL_W, overlay.H)
 
 
+def test_align_audio_wav_trim_pad_and_drift(tmp_path):
+    """Verify QPC offset trimming/prepending, drift resampling, and exact target duration padding/fade."""
+    import math
+    import wave
+
+    sr = 48000
+    # Build a 2.0s raw WAV: first 0.5s silence, then 1.0s 440 Hz tone, then 0.5s silence
+    n_tot = 2 * sr
+    t = np.arange(sr, dtype=np.float64) / sr
+    tone = (np.sin(2 * math.pi * 440.0 * t) * 16000.0).astype(np.int16)
+    pcm = np.zeros((n_tot, 2), np.int16)
+    pcm[sr // 2:sr // 2 + sr, 0] = tone
+    pcm[sr // 2:sr // 2 + sr, 1] = tone
+    raw_wav = tmp_path / "raw.wav"
+    with wave.open(str(raw_wav), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+
+    # Positive offset (+0.5s): aligns tone directly to t=0, trims/pads to exact 1.2s
+    qpc_freq = 10_000_000
+    cap_meta = {"qpc_freq": qpc_freq, "qpc_start": 1_000_000, "qpc_first_sample": 1_000_000}
+    sync_meta = {"qpc_freq": qpc_freq, "qpc_start": 1_000_000 + int(0.5 * qpc_freq), "game_ms": 1000.0, "wall_ms": 1000.0}
+    out1 = tmp_path / "aligned1.wav"
+    info = capture.align_audio_wav(raw_wav, cap_meta, sync_meta, target_dur_s=1.2, out_wav=out1)
+    assert info["frames"] == int(round(1.2 * sr)) and info["peak"] > 0.45 and abs(info["offset_s"] - 0.5) < 1e-4
+    with wave.open(str(out1), "rb") as w:
+        got = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, 2)
+    assert abs(int(got[20, 0])) > 1000  # tone starts immediately at t=0
+    assert abs(int(got[-1, 0])) == 0    # padded tail is silent
+
+    # Negative offset (-0.1s) + slight drift (1.005) + trim with click-free fade-out
+    sync_meta2 = {"qpc_freq": qpc_freq, "qpc_start": 1_000_000 - int(0.1 * qpc_freq), "game_ms": 1000.0, "wall_ms": 1005.0}
+    out2 = tmp_path / "aligned2.wav"
+    info2 = capture.align_audio_wav(raw_wav, cap_meta, sync_meta2, target_dur_s=1.0, out_wav=out2)
+    assert info2["frames"] == sr and abs(info2["drift_ratio"] - 1.005) < 1e-5
+    with wave.open(str(out2), "rb") as w:
+        got2 = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, 2)
+    assert np.all(got2[:int(0.55 * sr)] == 0)  # 0.1s prepended + 0.5s leading silence
+    assert abs(int(got2[-1, 0])) == 0          # 5 ms fade-out avoids end click
+
+
+def test_encode_final_and_mux_audio_streams(tmp_path):
+    """Verify encode_final(..., audio_wav=...) and mux_audio produce valid H.264 + AAC stereo MP4s."""
+    import math
+    import subprocess
+    import wave
+
+    ff = capture.ffmpeg_exe()
+    # 1s 48 kHz stereo sine WAV
+    sr = 48000
+    t = np.arange(sr, dtype=np.float64) / sr
+    tone = (np.sin(2 * math.pi * 440.0 * t) * 12000.0).astype(np.int16)
+    wav_p = tmp_path / "tone.wav"
+    with wave.open(str(wav_p), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(np.column_stack([tone, tone]).tobytes())
+
+    # 1s tiny 64x48 raw video input
+    src_mp4 = tmp_path / "src.mp4"
+    subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "color=c=blue:s=64x48:r=30:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src_mp4)],
+                   check=True)
+
+    dst_enc = tmp_path / "enc_audio.mp4"
+    mr = capture.maxrate_for(200.0, limit_mb=57.0)
+    assert int(mr[:-1]) < int(capture.maxrate_for(200.0, limit_mb=60.0)[:-1])
+    capture.encode_final(src_mp4, dst_enc, fps=30.0, crf=26, maxrate=mr, audio_wav=wav_p)
+    pr = subprocess.run([ff, "-hide_banner", "-i", str(dst_enc)], capture_output=True, text=True)
+    assert "Video: h264" in pr.stderr and "Audio: aac" in pr.stderr and "48000 Hz" in pr.stderr
+
+    dst_mux = tmp_path / "mux_audio.mp4"
+    capture.mux_audio(src_mp4, wav_p, dst_mux)
+    pr2 = subprocess.run([ff, "-hide_banner", "-i", str(dst_mux)], capture_output=True, text=True)
+    assert "Video: h264" in pr2.stderr and "Audio: aac" in pr2.stderr and "48000 Hz" in pr2.stderr
+
+
 def test_public_meta_is_public_safe():
     import report
     run = D.Run("r6", Path("."), True)
