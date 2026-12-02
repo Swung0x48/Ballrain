@@ -262,24 +262,25 @@ class LivePanelRenderer:
             y += rh + gap
 
     def render(self, *, meta: dict | None, step: list | None, obs_vec: np.ndarray | None,
-               gframe: int, stats: dict, pb_info: dict, status_text: str = "") -> pygame.Surface:
+               gframe: int, stats: dict, pb_info: dict, cp_times: list[float] | None = None,
+               status_text: str = "") -> pygame.Surface:
         im = Image.new("RGB", (PANEL_W, H), BG)
         d = ImageDraw.Draw(im)
         pad = 14
         R = PANEL_W - pad
 
         # 1. Header LIVE badge & Model version
-        self._card(d, pad, 12, R, 104)
+        self._card(d, pad, 12, R, 98)
         d.rounded_rectangle([pad + 12, 22, pad + 82, 46], radius=6, fill=(210, 44, 54))
         d.text((pad + 47, 34), "LIVE", font=self.fb[14], fill=(255, 255, 255), anchor="mm")
         d.text((pad + 92, 22), "Ballrain AI · 第 1 关 HS 实跑", font=self.fb[17], fill=INK)
         upd = (meta or {}).get("update") or pb_info.get("update") or 0
         seq = (meta or {}).get("seq") or 0
-        d.text((pad + 14, 54), f"当前模型: 主线最新 u{upd:,} (全真实随机局)", font=self.f[15], fill=AMBER)
-        d.text((pad + 14, 78), f"第 #{seq} 局 · {status_text or '实机 1× 原速演绎中'}", font=self.f[13], fill=MUTED)
+        d.text((pad + 14, 52), f"当前模型: 主线最新 u{upd:,} (全真实随机局)", font=self.f[15], fill=AMBER)
+        d.text((pad + 14, 74), f"第 #{seq} 局 · {status_text or '实机 1× 原速演绎中'}", font=self.f[13], fill=MUTED)
 
-        # 2. Live SR Timer & Ball / Sector / Speed
-        self._card(d, pad, 114, R, 236)
+        # 2. Live SR Timer + Live S1/S2/S3/S4 Sector Splits + Progress
+        self._card(d, pad, 108, R, 254)
         sr_s = step[10] if step else 0.0
         sector = step[6] if step else 1
         speed = step[7] if step else 0.0
@@ -287,29 +288,71 @@ class LivePanelRenderer:
         s_now = step[9] if step else 0.0
         pct = min(100.0, max(0.0, s_now / 2397.7 * 100.0))
 
-        d.text((pad + 14, 124), "实时 SR 计时", font=self.f[13], fill=MUTED)
-        d.text((R - 14, 124), f"第 {sector} 小节 · {BALL_NAMES.get(btype, '木球')}", font=self.fb[15], fill=CYAN, anchor="ra")
+        d.text((pad + 14, 117), "实时 SR 计时", font=self.f[13], fill=MUTED)
+        d.text((R - 14, 117), f"第 {sector} 小节 · {BALL_NAMES.get(btype, '木球')}", font=self.fb[15], fill=CYAN, anchor="ra")
         mins = int(sr_s // 60)
         secs = sr_s - mins * 60
-        d.text((pad + 14, 144), f"{mins:02d}:{secs:06.3f}", font=self.fb[38], fill=AMBER)
-        d.text((R - 14, 158), f"速度 {speed:4.1f}", font=self.fb[20], fill=INK, anchor="ra")
+        d.text((pad + 14, 136), f"{mins:02d}:{secs:06.3f}", font=self.fb[38], fill=AMBER)
+        d.text((R - 14, 150), f"速度 {speed:4.1f}", font=self.fb[20], fill=INK, anchor="ra")
 
-        bx0, by0, bx1, by1 = pad + 14, 198, R - 14, 212
+        # Live S1-S4 per-sector split pills (spoiler-free: ticks live in current sector, locks green when crossed!)
+        cps = cp_times or []
+        t_cp1 = cps[0] if len(cps) >= 1 else None
+        t_cp2 = cps[1] if len(cps) >= 2 else None
+        t_cp3 = cps[2] if len(cps) >= 3 else None
+        sec_vals: list[tuple[str, str, tuple[int, int, int]]] = []
+        if step is None:
+            sec_vals = [(f"S{i}", "—", MUTED) for i in range(1, 5)]
+        else:
+            # S1
+            if sector > 1 and t_cp1 is not None:
+                sec_vals.append(("S1", f"{t_cp1:.2f}s", GOOD))
+            else:
+                sec_vals.append(("S1", f"{sr_s:.2f}s", AMBER))
+            # S2
+            if sector < 2 or t_cp1 is None:
+                sec_vals.append(("S2", "—", MUTED))
+            elif sector > 2 and t_cp2 is not None:
+                sec_vals.append(("S2", f"{max(0.0, t_cp2 - t_cp1):.2f}s", GOOD))
+            else:
+                sec_vals.append(("S2", f"{max(0.0, sr_s - t_cp1):.2f}s", AMBER))
+            # S3
+            if sector < 3 or t_cp2 is None:
+                sec_vals.append(("S3", "—", MUTED))
+            elif sector > 3 and t_cp3 is not None:
+                sec_vals.append(("S3", f"{max(0.0, t_cp3 - t_cp2):.2f}s", GOOD))
+            else:
+                sec_vals.append(("S3", f"{max(0.0, sr_s - t_cp2):.2f}s", AMBER))
+            # S4
+            if sector < 4 or t_cp3 is None:
+                sec_vals.append(("S4", "—", MUTED))
+            else:
+                sec_vals.append(("S4", f"{max(0.0, sr_s - t_cp3):.2f}s", AMBER))
+
+        pill_w = (R - pad - 28 - 18) // 4
+        py0, py1 = 188, 214
+        for idx, (sl, sv, scol) in enumerate(sec_vals):
+            px0 = pad + 14 + idx * (pill_w + 6)
+            d.rounded_rectangle([px0, py0, px0 + pill_w, py1], radius=5, fill=(14, 18, 28), outline=BORDER, width=1)
+            d.text((px0 + 6, py0 + 13), sl, font=self.f[12], fill=MUTED, anchor="lm")
+            d.text((px0 + pill_w - 6, py0 + 13), sv, font=self.fb[14], fill=scol, anchor="rm")
+
+        bx0, by0, bx1, by1 = pad + 14, 222, R - 14, 232
         d.rounded_rectangle([bx0, by0, bx1, by1], radius=5, fill=(28, 33, 48))
         fill_w = max(8, int((bx1 - bx0) * pct / 100.0))
         d.rounded_rectangle([bx0, by0, bx0 + fill_w, by1], radius=5, fill=GOOD if pct > 98 else AMBER)
-        d.text((pad + 14, 216), f"路线进度 {pct:5.1f}%  (s={s_now:.0f}/2398)", font=self.f[12], fill=MUTED)
-        d.text((R - 14, 216), f"帧 {gframe}", font=self.f[12], fill=MUTED, anchor="ra")
+        d.text((pad + 14, 235), f"路线进度 {pct:5.1f}%  (s={s_now:.0f}/2398)", font=self.f[12], fill=MUTED)
+        d.text((R - 14, 235), f"帧 {gframe}", font=self.f[12], fill=MUTED, anchor="ra")
 
         # 3. Left: 3x3 Policy Heatmap | Right: Value & Reward Telemetry
-        self._card(d, pad, 246, R, 444)
-        d.text((pad + 14, 256), "AI 实时决策分布", font=self.fb[14], fill=INK)
-        d.text((pad + 220, 256), "奖励与价值估计", font=self.fb[14], fill=INK)
+        self._card(d, pad, 264, R, 456)
+        d.text((pad + 14, 273), "AI 实时决策分布", font=self.fb[14], fill=INK)
+        d.text((pad + 220, 273), "奖励与价值估计", font=self.fb[14], fill=INK)
 
         probs = step[2] if step else [0.0] * 9
         act = step[1] if step else 0
-        gx0, gy0 = pad + 16, 282
-        cell = 48
+        gx0, gy0 = pad + 16, 298
+        cell = 46
         gap = 5
         for idx, (a_id, sym) in enumerate(GRID_CELLS):
             r_i, c_i = divmod(idx, 3)
@@ -329,23 +372,23 @@ class LivePanelRenderer:
                 outline=(255, 240, 160) if chosen else BORDER,
                 width=3 if chosen else 1,
             )
-            d.text((cx0 + cell // 2, cy0 + 16), sym, font=self.fb[17], fill=(12, 14, 20) if p > 0.55 else INK, anchor="mm")
-            d.text((cx0 + cell // 2, cy0 + 36), f"{p*100:.0f}%", font=self.f[11], fill=(12, 14, 20) if p > 0.55 else MUTED, anchor="mm")
+            d.text((cx0 + cell // 2, cy0 + 15), sym, font=self.fb[17], fill=(12, 14, 20) if p > 0.55 else INK, anchor="mm")
+            d.text((cx0 + cell // 2, cy0 + 34), f"{p*100:.0f}%", font=self.f[11], fill=(12, 14, 20) if p > 0.55 else MUTED, anchor="mm")
 
         v_est = step[3] if step else 0.0
         rew = step[4] if step else 0.0
         ret = step[5] if step else 0.0
         vx = pad + 220
-        d.text((vx, 288), "价值估计 (Value)", font=self.f[12], fill=MUTED)
-        d.text((vx, 306), f"{v_est:+.2f}", font=self.fb[24], fill=AMBER)
-        d.text((vx, 344), "本步奖励", font=self.f[12], fill=MUTED)
-        d.text((vx, 362), f"{rew:+.4f}", font=self.fb[20], fill=GOOD if rew >= 0 else BAD)
-        d.text((vx, 396), "累计回报", font=self.f[12], fill=MUTED)
-        d.text((vx, 412), f"{ret:+.1f}", font=self.fb[20], fill=INK)
+        d.text((vx, 302), "价值估计 (Value)", font=self.f[12], fill=MUTED)
+        d.text((vx, 320), f"{v_est:+.2f}", font=self.fb[24], fill=AMBER)
+        d.text((vx, 356), "本步奖励", font=self.f[12], fill=MUTED)
+        d.text((vx, 374), f"{rew:+.4f}", font=self.fb[20], fill=GOOD if rew >= 0 else BAD)
+        d.text((vx, 406), "累计回报", font=self.f[12], fill=MUTED)
+        d.text((vx, 422), f"{ret:+.1f}", font=self.fb[20], fill=INK)
 
         # 4. Full 349-dim Observation Input Strips ("全部输入（按块；橙 = 正，蓝 = 负）")
-        self._card(d, pad, 454, R, 718)
-        self._draw_obs_strips(d, pad + 14, 464, R - 14, 712, obs_vec, (meta or {}).get("layout"))
+        self._card(d, pad, 466, R, 720)
+        self._draw_obs_strips(d, pad + 14, 475, R - 14, 714, obs_vec, (meta or {}).get("layout"))
 
         # 5. Live Session Scoreboard (NO Human WR / TAS line per user preference!)
         self._card(d, pad, 728, R, 862)
@@ -468,6 +511,40 @@ def _next_bundle(queue_dir: Path) -> Path | None:
     return cands[0] if cands else None
 
 
+def _draw_spinner(surface: pygame.Surface, cx: int, cy: int, radius: int = 28, n_dots: int = 12) -> None:
+    """Smooth 60fps animated glowing dot spinner so loading/intermission cards are never static."""
+    phase = time.monotonic() * 2.8
+    for i in range(n_dots):
+        ang = (2.0 * math.pi * i / n_dots) - phase
+        # Brightest dot at i=0 trailing smoothly
+        t = ((i / n_dots) + (phase / (2.0 * math.pi))) % 1.0
+        glow = max(0.14, 1.0 - t)
+        col = (
+            int(28 + (AMBER[0] - 28) * glow),
+            int(34 + (AMBER[1] - 34) * glow),
+            int(50 + (AMBER[2] - 50) * glow),
+        )
+        r_dot = int(3 + 4 * glow)
+        px = int(cx + math.cos(2.0 * math.pi * i / n_dots) * radius)
+        py = int(cy + math.sin(2.0 * math.pi * i / n_dots) * radius)
+        pygame.draw.circle(surface, col, (px, py), r_dot)
+
+
+def _compute_cp_times(steps: list) -> list[float]:
+    """Extract first SR time (seconds) when entering sector 2, 3, 4 for live spoiler-free splits."""
+    cps: list[float] = []
+    want = 2
+    for s in steps:
+        sec = int(s[6])
+        if sec >= want:
+            while want <= min(sec, 4):
+                cps.append(float(s[10]))
+                want += 1
+        if want > 4:
+            break
+    return cps
+
+
 def main() -> int:
     live_root = Path(os.environ.get("BALLRAIN_LIVE_ROOT", r"C:\BallrainLive"))
     game_dir = live_root / "game"
@@ -513,9 +590,10 @@ def main() -> int:
             if not pump_events():
                 return False
             screen.blit(card, (0, 0))
+            _draw_spinner(screen, GAME_W // 2, H - 355, radius=26)
             screen.blit(pan, (GAME_W, 0))
             pygame.display.flip()
-            clock.tick(30)
+            clock.tick(60)
         return True
 
     # Initial splash while waiting for first episode in queue
@@ -538,6 +616,7 @@ def main() -> int:
         tele = _load_json(bundle / "telemetry.json", {"steps": []})
         steps = tele.get("steps") or []
         step_frames = [int(s[0]) for s in steps]
+        cp_times = _compute_cp_times(steps)
         obs_arr = None
         obs_p = bundle / "obs_i8.npy"
         if obs_p.is_file():
@@ -556,7 +635,7 @@ def main() -> int:
         )
         last_seq = -1
         last_step_idx = -2
-        pan_surf = panel_r.render(meta=meta, step=None, obs_vec=None, gframe=0, stats=stats, pb_info=pb_info, status_text="正在启动原版游戏…")
+        pan_surf = panel_r.render(meta=meta, step=None, obs_vec=None, gframe=0, stats=stats, pb_info=pb_info, cp_times=cp_times, status_text="正在启动原版游戏…")
 
         try:
             pipe = LivePipeReceiver()
@@ -616,11 +695,14 @@ def main() -> int:
                             gframe=gframe,
                             stats=stats,
                             pb_info=pb_info,
+                            cp_times=cp_times,
                             status_text="实机 1× 原速演绎中" if pipe.connected.is_set() else "原版游戏载入中…",
                         )
                         last_panel_t = now
 
                 screen.blit(last_game_surf, (0, 0))
+                if last_seq < 0:
+                    _draw_spinner(screen, GAME_W // 2, H - 355, radius=26)
                 screen.blit(pan_surf, (GAME_W, 0))
                 pygame.display.flip()
                 clock.tick(60)
