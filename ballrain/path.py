@@ -31,9 +31,213 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
+
+try:
+    if os.environ.get("BALLRAIN_NO_NUMBA"):
+        raise ImportError("disabled")
+    import numba
+    HAVE_NUMBA = True
+except ImportError:  # pragma: no cover - depends on the environment
+    numba = None
+    HAVE_NUMBA = False
+
+
+def _ss_right(a, v):
+    lo = 0
+    hi = a.shape[0]
+    while lo < hi:
+        m = (lo + hi) >> 1
+        if a[m] <= v:
+            lo = m + 1
+        else:
+            hi = m
+    return lo
+
+
+def _ss_left(a, v):
+    lo = 0
+    hi = a.shape[0]
+    while lo < hi:
+        m = (lo + hi) >> 1
+        if a[m] < v:
+            lo = m + 1
+        else:
+            hi = m
+    return lo
+
+
+def _nearest_slice_nb(px, py, pz, P, seg, L2, i0, i1):
+    best_d2 = math.inf
+    best_i = i0
+    best_t = 0.0
+    best_qx = P[i0, 0]
+    best_qy = P[i0, 1]
+    best_qz = P[i0, 2]
+    for i in range(i0, i1):
+        ax = P[i, 0]
+        ay = P[i, 1]
+        az = P[i, 2]
+        dx = seg[i, 0]
+        dy = seg[i, 1]
+        dz = seg[i, 2]
+        dot = ((px - ax) * dx + (py - ay) * dy) + (pz - az) * dz
+        t = dot / L2[i]
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        qx = ax + dx * t
+        qy = ay + dy * t
+        qz = az + dz * t
+        ex = px - qx
+        ey = py - qy
+        ez = pz - qz
+        d2 = (ex * ex + ey * ey) + ez * ez
+        if d2 < best_d2:
+            best_d2 = d2
+            best_i = i
+            best_t = t
+            best_qx = qx
+            best_qy = qy
+            best_qz = qz
+    return best_i, best_t, best_qx, best_qy, best_qz, math.sqrt(best_d2)
+
+
+def _seg_bounds_nb(cum, n_seg, s_lo, s_hi):
+    i0 = _ss_right(cum, s_lo) - 1
+    if i0 < 0:
+        i0 = 0
+    elif i0 > n_seg - 1:
+        i0 = n_seg - 1
+    i1 = _ss_left(cum, s_hi)
+    if i1 < i0 + 1:
+        i1 = i0 + 1
+    elif i1 > n_seg:
+        i1 = n_seg
+    return i0, i1
+
+
+def _project_nb(px, py, pz, P, seg, seg_len, L2, cum, lo, hi, has_prev, s_prev, back, ahead, reacquire):
+    """Compiled ReferencePath.project returning (s, seg_i, t, qx, qy, qz, dist, mode_code).
+    mode_code: 0=init, 1=window_empty, 2=window, 3=reacquire."""
+    n_seg = seg.shape[0]
+    if not has_prev:
+        i0, i1 = _seg_bounds_nb(cum, n_seg, lo, hi)
+        bi, bt, qx, qy, qz, dist = _nearest_slice_nb(px, py, pz, P, seg, L2, i0, i1)
+        return cum[bi] + bt * seg_len[bi], bi, bt, qx, qy, qz, dist, 0
+    wlo = lo if lo > s_prev - back else s_prev - back
+    whi = hi if hi < s_prev + ahead else s_prev + ahead
+    if whi <= wlo:
+        i0, i1 = _seg_bounds_nb(cum, n_seg, lo, hi)
+        bi, bt, qx, qy, qz, dist = _nearest_slice_nb(px, py, pz, P, seg, L2, i0, i1)
+        return cum[bi] + bt * seg_len[bi], bi, bt, qx, qy, qz, dist, 1
+    wi0, wi1 = _seg_bounds_nb(cum, n_seg, wlo, whi)
+    wi, wt, wqx, wqy, wqz, wdist = _nearest_slice_nb(px, py, pz, P, seg, L2, wi0, wi1)
+    if wdist <= reacquire:
+        return cum[wi] + wt * seg_len[wi], wi, wt, wqx, wqy, wqz, wdist, 2
+    gi0, gi1 = _seg_bounds_nb(cum, n_seg, lo, hi)
+    gi, gt, gqx, gqy, gqz, gdist = _nearest_slice_nb(px, py, pz, P, seg, L2, gi0, gi1)
+    if wdist <= gdist + reacquire:
+        return cum[wi] + wt * seg_len[wi], wi, wt, wqx, wqy, wqz, wdist, 2
+    return cum[gi] + gt * seg_len[gi], gi, gt, gqx, gqy, gqz, gdist, 3
+
+
+def _points_at_nb(cum, P, seg, seg_len, length, s_vals):
+    n = s_vals.shape[0]
+    n_seg = seg.shape[0]
+    out = np.empty((n, 3), np.float64)
+    for k in range(n):
+        s = s_vals[k]
+        if s < 0.0:
+            s = 0.0
+        elif s > length:
+            s = length
+        i = _ss_right(cum, s) - 1
+        if i < 0:
+            i = 0
+        elif i > n_seg - 1:
+            i = n_seg - 1
+        sl = seg_len[i]
+        t = (s - cum[i]) / sl if sl > 0.0 else 0.0
+        out[k, 0] = P[i, 0] + seg[i, 0] * t
+        out[k, 1] = P[i, 1] + seg[i, 1] * t
+        out[k, 2] = P[i, 2] + seg[i, 2] * t
+    return out
+
+
+def _points_ahead_nb(cum, P, seg, seg_len, length, s0, k_cnt, spacing):
+    n_seg = seg.shape[0]
+    out = np.empty((k_cnt, 3), np.float64)
+    for j in range(k_cnt):
+        s = s0 + spacing * (j + 1)
+        if s < 0.0:
+            s = 0.0
+        elif s > length:
+            s = length
+        i = _ss_right(cum, s) - 1
+        if i < 0:
+            i = 0
+        elif i > n_seg - 1:
+            i = n_seg - 1
+        sl = seg_len[i]
+        t = (s - cum[i]) / sl if sl > 0.0 else 0.0
+        out[j, 0] = P[i, 0] + seg[i, 0] * t
+        out[j, 1] = P[i, 1] + seg[i, 1] * t
+        out[j, 2] = P[i, 2] + seg[i, 2] * t
+    return out
+
+
+def _interp1_nb(x, xp, fp):
+    n = xp.shape[0]
+    if x <= xp[0]:
+        return fp[0]
+    if x >= xp[n - 1]:
+        return fp[n - 1]
+    i = _ss_right(xp, x) - 1
+    if i < 0:
+        i = 0
+    elif i > n - 2:
+        i = n - 2
+    dx = xp[i + 1] - xp[i]
+    if dx == 0.0:
+        return fp[i]
+    slope = (fp[i + 1] - fp[i]) / dx
+    return slope * (x - xp[i]) + fp[i]
+
+
+def _speed_at_nb(cum, t_ms, length, s, half):
+    a = 0.0 if s - half < 0.0 else s - half
+    b = length if s + half > length else s + half
+    ta = _interp1_nb(a, cum, t_ms)
+    tb = _interp1_nb(b, cum, t_ms)
+    dt = tb - ta
+    if dt < 1e-6:
+        dt = 1e-6
+    return (b - a) / dt * 1000.0
+
+
+def _speeds_at_nb(cum, t_ms, length, s, offsets, half, out):
+    for j in range(offsets.shape[0]):
+        out[j] = _speed_at_nb(cum, t_ms, length, s + offsets[j], half)
+
+
+if HAVE_NUMBA:
+    _ss_right = numba.njit(cache=True, nogil=True)(_ss_right)
+    _ss_left = numba.njit(cache=True, nogil=True)(_ss_left)
+    _nearest_slice_nb = numba.njit(cache=True, nogil=True)(_nearest_slice_nb)
+    _seg_bounds_nb = numba.njit(cache=True, nogil=True)(_seg_bounds_nb)
+    _project_nb = numba.njit(cache=True, nogil=True)(_project_nb)
+    _points_at_nb = numba.njit(cache=True, nogil=True)(_points_at_nb)
+    _points_ahead_nb = numba.njit(cache=True, nogil=True)(_points_ahead_nb)
+    _interp1_nb = numba.njit(cache=True, nogil=True)(_interp1_nb)
+    _speed_at_nb = numba.njit(cache=True, nogil=True)(_speed_at_nb)
+    _speeds_at_nb = numba.njit(cache=True, nogil=True)(_speeds_at_nb)
+
+_PROJECT_MODES = ("init", "window_empty", "window", "reacquire")
 
 START_NAMES = ("PS_FourFlames_MF",)
 AIRSHIP_NAMES = ("PE_Balloon_Platform", "PE_Balloon_MF")
@@ -162,6 +366,8 @@ class ReferencePath:
         for s in np.unique(self.seg_sector):
             idx = np.flatnonzero(self.seg_sector == s)
             self.sector_range[int(s)] = (float(self.cum[idx[0]]), float(self.cum[idx[-1] + 1]))
+        self._min_sec = min(self.sector_range) if self.sector_range else 0
+        self._max_sec = max(self.sector_range) if self.sector_range else 0
         # horizontal tangent per segment, smoothed over +-tangent_span of arc length
         self._tan = self._tangents(self.meta.get("tangent_span", 0.0))
 
@@ -216,13 +422,22 @@ class ReferencePath:
     def arc_window(self, sector: int | None, margin: float) -> tuple[float, float]:
         if sector is None or not self.sector_range:
             return 0.0, self.length
-        s = int(np.clip(sector, min(self.sector_range), max(self.sector_range)))
-        if s not in self.sector_range:
+        s = int(sector)
+        if s < self._min_sec:
+            s = self._min_sec
+        elif s > self._max_sec:
+            s = self._max_sec
+        r = self.sector_range.get(s)
+        if r is None:
             return 0.0, self.length
-        lo, hi = self.sector_range[s]
-        return max(0.0, lo - margin), min(self.length, hi + margin)
+        lo, hi = r
+        a = lo - margin
+        b = hi + margin
+        return (0.0 if a < 0.0 else a), (self.length if b > self.length else b)
 
     def _segment_bounds(self, s_lo: float, s_hi: float) -> tuple[int, int]:
+        if HAVE_NUMBA:
+            return _seg_bounds_nb(self.cum, len(self.seg), float(s_lo), float(s_hi))
         i0 = int(np.clip(np.searchsorted(self.cum, s_lo, side="right") - 1, 0, len(self.seg) - 1))
         i1 = int(np.clip(np.searchsorted(self.cum, s_hi, side="left"), i0 + 1, len(self.seg)))
         return i0, i1
@@ -232,6 +447,12 @@ class ReferencePath:
         return np.arange(i0, i1)
 
     def _nearest_slice(self, p: np.ndarray, i0: int, i1: int) -> dict:
+        if HAVE_NUMBA:
+            bi, bt, qx, qy, qz, dist = _nearest_slice_nb(
+                float(p[0]), float(p[1]), float(p[2]), self.P, self.seg, self.L2, i0, i1)
+            return {"s": float(self.cum[bi] + bt * self.seg_len[bi]), "seg": int(bi), "t": float(bt),
+                    "point": np.array([qx, qy, qz], np.float64), "tangent": self._tan[bi], "dist": float(dist),
+                    "sector": int(self.seg_sector[bi])}
         A = self.P[i0:i1]
         d = self.seg[i0:i1]
         t = np.clip(((p - A) * d).sum(1) / self.L2[i0:i1], 0.0, 1.0)
@@ -259,8 +480,17 @@ class ReferencePath:
                 ahead: float = 30.0, margin: float = 20.0, reacquire: float = 5.0) -> dict:
         """Projection of p with continuity (see the module docstring). Returns dict(s, seg, t, point,
         tangent (horizontal unit), dist, sector, jump, mode)."""
-        p = np.asarray(p, np.float64)
         lo, hi = self.arc_window(sector, margin)
+        if HAVE_NUMBA:
+            s_val, bi, bt, qx, qy, qz, dist, mc = _project_nb(
+                float(p[0]), float(p[1]), float(p[2]), self.P, self.seg, self.seg_len, self.L2, self.cum,
+                lo, hi, s_prev is not None, 0.0 if s_prev is None else float(s_prev),
+                float(back), float(ahead), float(reacquire))
+            bi = int(bi)
+            return {"s": float(s_val), "seg": bi, "t": float(bt),
+                    "point": np.array([qx, qy, qz], np.float64), "tangent": self._tan[bi], "dist": float(dist),
+                    "sector": int(self.seg_sector[bi]), "jump": mc != 2, "mode": _PROJECT_MODES[mc]}
+        p = np.asarray(p, np.float64)
         if s_prev is None:
             glob = self._nearest_slice(p, *self._segment_bounds(lo, hi))
             glob.update(jump=True, mode="init")
@@ -294,16 +524,34 @@ class ReferencePath:
         [s - half, s + half]. None without t_ms."""
         if self.t_ms is None:
             return None
+        if HAVE_NUMBA:
+            return float(_speed_at_nb(self.cum, self.t_ms, self.length, float(s), float(half)))
         a, b = max(0.0, s - half), min(self.length, s + half)
         ta, tb = np.interp([a, b], self.cum, self.t_ms)
         return float((b - a) / max(tb - ta, 1e-6) * 1000.0)
 
+    def speeds_at(self, s: float, offsets: np.ndarray, out: np.ndarray, half: float = 2.5) -> None:
+        """Fill out[j] = speed_at(s + offsets[j]) / 1.0 (0 when t_ms is None)."""
+        if self.t_ms is None:
+            out[:] = 0.0
+            return
+        if HAVE_NUMBA:
+            _speeds_at_nb(self.cum, self.t_ms, self.length, float(s), offsets, float(half), out)
+            return
+        for j in range(len(offsets)):
+            out[j] = self.speed_at(s + float(offsets[j]), half) or 0.0
+
     def points_at(self, s: float, offsets) -> np.ndarray:
         """Points at arc s + offset for each offset (clamped to the line)."""
+        if HAVE_NUMBA:
+            off = offsets if isinstance(offsets, np.ndarray) and offsets.dtype == np.float64 else np.asarray(offsets, np.float64)
+            return _points_at_nb(self.cum, self.P, self.seg, self.seg_len, self.length, float(s) + off)
         return np.array([self.point_at(s + float(o)) for o in offsets]).reshape(-1, 3)
 
     def points_ahead(self, s: float, k: int, spacing: float) -> np.ndarray:
         """k points at arc length s + spacing, s + 2 spacing, ... (the end point repeated past the end)."""
+        if HAVE_NUMBA:
+            return _points_ahead_nb(self.cum, self.P, self.seg, self.seg_len, self.length, float(s), int(k), float(spacing))
         return np.array([self.point_at(s + spacing * (j + 1)) for j in range(k)]).reshape(k, 3)
 
     def next_nodes(self, seg: int, k: int) -> np.ndarray:

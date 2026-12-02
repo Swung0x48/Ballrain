@@ -57,6 +57,11 @@ class TASFormatError(ValueError):
 
 def make_frames(deltas, keys) -> np.ndarray:
     """Build a frame array; deltas are converted to float32 (round to nearest), keys to uint32."""
+    if isinstance(deltas, (list, tuple)) and isinstance(keys, (list, tuple)) and len(deltas) == 1 and len(keys) == 1:
+        out = np.empty(1, dtype=FRAME_DTYPE)
+        out["delta"][0] = deltas[0]
+        out["keys"][0] = keys[0]
+        return out
     deltas = np.atleast_1d(np.asarray(deltas, dtype=np.float32))
     keys = np.atleast_1d(np.asarray(keys, dtype=np.uint32))
     deltas, keys = np.broadcast_arrays(deltas, keys)

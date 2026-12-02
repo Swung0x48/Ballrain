@@ -38,10 +38,11 @@ from .branch_move import uses_branch_move
 from .branch_rules import DEFAULT_RULES
 from .client import AgentSession, SessionConfig
 from .curriculum import CurriculumConfig, ReverseCurriculum, TasStarts
-from .features import FeatureConfig, FeatureExtractor
+from .features import FeatureConfig, FeatureExtractor, yaw_of
 from .protocol import Ev
 from .recording import RunRecorder
 from .rewards import Reward, RewardConfig
+from .state import SMALL_BALL_POINTS
 from .transport import PeerGone, Timeout
 
 ARROWS9 = (0, tas.KEY_UP, tas.KEY_DOWN, tas.KEY_LEFT, tas.KEY_RIGHT, tas.KEY_UP | tas.KEY_LEFT,
@@ -225,6 +226,31 @@ def key_push_dirs(cam_matrix) -> dict:
 
 
 _KEY_SETS = tuple(k for k in ARROWS9 if k)  # the 8 non-empty arrow combinations (each pair of keys is a sum of forces)
+_ARROWS9_SET = frozenset(ARROWS9)
+_CAMERA_ACTIONS_SET = frozenset(CAMERA_ACTIONS)
+_W2C_CACHE: dict = {}  # (m00, m02, m20, m22) -> {arrow_bits: mapped_arrow_bits}
+
+
+def _build_w2c_table(cam_matrix) -> dict:
+    dirs = key_push_dirs(cam_matrix)
+    # precompute unit push vector for each of the 8 non-empty camera key sets
+    cands = []
+    for ks in _KEY_SETS:
+        v = sum(dirs[b] for b in ARROW_BITS if ks & b)
+        n = float(np.linalg.norm(v))
+        cands.append((ks, (v / n) if n > 1e-9 else None))
+    table = {0: 0}
+    for ks_w in _KEY_SETS:
+        w = np.array([bool(ks_w & tas.KEY_RIGHT) - bool(ks_w & tas.KEY_LEFT), 0.0,
+                      bool(ks_w & tas.KEY_UP) - bool(ks_w & tas.KEY_DOWN)], np.float64)
+        w /= np.linalg.norm(w)
+        best, best_c = 0, -np.inf
+        for ks, vn in cands:
+            c = float(vn @ w) if vn is not None else -np.inf
+            if c > best_c + 1e-9:
+                best, best_c = ks, c
+        table[ks_w] = best
+    return table
 
 
 def world_to_camera_keys(keys: int, cam_matrix) -> int:
@@ -234,11 +260,24 @@ def world_to_camera_keys(keys: int, cam_matrix) -> int:
     single keys before diagonals). At rest Cam_OrientRef is a quarter turn and this is the exact rotation of the action;
     off a quarter turn (mid-turn or after an interrupted turn) it is the nearest of the 8 directions the keys can push.
     Other bits pass through."""
-    if not keys & ARROW_MASK:
+    arrows = keys & ARROW_MASK
+    if not arrows:
         return keys
+    if arrows in _ARROWS9_SET:
+        ck = (float(cam_matrix[0][0]), float(cam_matrix[0][2]), float(cam_matrix[2][0]), float(cam_matrix[2][2]))
+        table = _W2C_CACHE.get(ck)
+        if table is None:
+            table = _build_w2c_table(cam_matrix)
+            if len(_W2C_CACHE) > 256:
+                _W2C_CACHE.clear()
+            _W2C_CACHE[ck] = table
+        return (keys & ~ARROW_MASK) | table[arrows]
     w = np.array([bool(keys & tas.KEY_RIGHT) - bool(keys & tas.KEY_LEFT), 0.0,
                   bool(keys & tas.KEY_UP) - bool(keys & tas.KEY_DOWN)], np.float64)
-    w /= np.linalg.norm(w)
+    n_w = np.linalg.norm(w)
+    if n_w <= 1e-9:
+        return keys & ~ARROW_MASK
+    w /= n_w
     dirs = key_push_dirs(cam_matrix)
     best, best_c = 0, -np.inf
     for ks in _KEY_SETS:
@@ -289,6 +328,9 @@ class BallanceEnv(gym.Env):
                     or not self.cfg.start_frame or self.cfg.start_frame <= 0)):
                 raise ValueError("fixed moving start requires a branch member, station and positive prefix")
         self.fx = FeatureExtractor(fc, branch_root=self._branch_temp.name if self._branch_temp else None)
+        self._fx_slices = self.fx.slices()
+        self._points_slot = self._fx_slices["points"].start if "points" in self._fx_slices else None
+        self._frame1_cache: dict[int, np.ndarray] = {}
         from .pickups import PickupState
         # score / life balls still present: tracked only where something reads them (the pickup block, the pickup
         # shaping); otherwise empty, so other runs never need the start record's level data
@@ -323,12 +365,14 @@ class BallanceEnv(gym.Env):
         self.starts = (TasStarts(c.start_record, camera_tol=c.camera_quarter_tol, camera_grace_ms=c.camera_turn_grace_ms)
                        if c.start_record else None)
         self._own_cam = None
+        self._own_cam_mod = None
         if c.own_camera:
             if not c.world_actions or c.camera_actions or c.features.camera != "world":
                 raise ValueError("own_camera needs world_actions, no camera_actions and the 'world' feature frame")
             if self.starts is not None:
                 from . import own_camera
                 self._own_cam = own_camera.spawn_quarter(self.starts)
+                self._own_cam_mod = own_camera
         if self.starts is not None and c.exclude_starts:
             v = self.starts.valid
             keep = np.ones(len(v), bool)
@@ -800,8 +844,16 @@ class BallanceEnv(gym.Env):
             finally:
                 s.close()
 
+    def _frame1(self, keys: int) -> np.ndarray:
+        k = int(keys)
+        fr = self._frame1_cache.get(k)
+        if fr is None:
+            fr = tas.make_frames([self.delta], [k])
+            self._frame1_cache[k] = fr
+        return fr
+
     def _idle(self):
-        return tas.make_frames([self.delta], [self.cfg.idle_keys])
+        return self._frame1(self.cfg.idle_keys)
 
     def _intro(self, s: AgentSession):
         if not s.tracker.flags.started:
@@ -907,7 +959,10 @@ class BallanceEnv(gym.Env):
         self._apply_collect_invisible(obs)
         if self.reward.cfg.lane_weight and self.fx.path is not None:
             self.reward.check_lane_window(self.fx.path.length)
-        self.reward.begin(s.tracker, self._arc(finfo), pickup_dist=self._pickup_dist())
+        pk_dist = None
+        if self.reward.cfg.pickup_shaping:
+            pk_dist = finfo.get("pickup_dist") if self.cfg.features.pickups else self._pickup_dist()
+        self.reward.begin(s.tracker, self._arc(finfo), pickup_dist=pk_dist)
         info = self._info(finfo, [])
         return obs, info
 
@@ -925,15 +980,21 @@ class BallanceEnv(gym.Env):
 
     def _apply_collect_invisible(self, obs) -> None:
         if self.cfg.collect_invisible and self.session is not None:
-            sl = self.fx.slices().get("points")
-            if sl is not None:
-                from .state import SMALL_BALL_POINTS
-                obs[sl.start] += SMALL_BALL_POINTS * self.session.tracker.followers() / 1000.0  # features: points / 1000
+            if hasattr(self, "_points_slot"):
+                slot = self._points_slot
+            else:
+                sl = self.fx.slices().get("points")
+                slot = sl.start if sl is not None else None
+            if slot is not None:
+                obs[slot] += SMALL_BALL_POINTS * self.session.tracker.followers() / 1000.0  # features: points / 1000
 
     def _apply_own_camera(self, obs) -> None:
         if self._own_cam is not None:
-            from . import own_camera
-            own_camera.write(obs, self.fx.slices(), self._own_cam)
+            mod = getattr(self, "_own_cam_mod", None)
+            if mod is None:
+                from . import own_camera as mod
+            sl = getattr(self, "_fx_slices", None)
+            mod.write(obs, sl if sl is not None else self.fx.slices(), self._own_cam)
 
     @staticmethod
     def _arc(finfo):
@@ -963,13 +1024,13 @@ class BallanceEnv(gym.Env):
                 extra["collect"] = self._collect()
             else:
                 keys = a
-                if self.cfg.world_actions and a in ARROWS9:
+                if self.cfg.world_actions and a in _ARROWS9_SET:
                     cams = s.tracker.obs.cams if s.tracker.obs is not None else None
                     if cams is not None:
                         keys = world_to_camera_keys(a, cams["cams"][0]["matrix"])
                 if s.tracker.flags.paused and self.cfg.mask_keys_while_paused:
                     keys = self.cfg.pause_keys
-                if a in CAMERA_ACTIONS:
+                if a in _CAMERA_ACTIONS_SET:
                     self._ms_since_turn = -float(self.delta) * self.cfg.action_repeat  # counts from the press
                 stale = self._stale(keys) if self._repress else 0
                 if stale and self.cfg.action_repeat > 1:
@@ -983,7 +1044,7 @@ class BallanceEnv(gym.Env):
                     if done >= 2:
                         self._set_held(keys)
                 else:
-                    s.act(tas.make_frames([self.delta], [keys]), repeat=self.cfg.action_repeat, stop=EPISODE_STOP)
+                    s.act(self._frame1(keys), repeat=self.cfg.action_repeat, stop=EPISODE_STOP)
                     if s.frames_done > n0:
                         self._set_held(keys)
             if (self.cfg.auto_collect and not s.ended and not paused0 and not s.tracker.flags.paused
@@ -1033,9 +1094,12 @@ class BallanceEnv(gym.Env):
         self._apply_own_camera(obs)
         self._apply_collect_invisible(obs)
         p = finfo.get("path")
+        pk_dist = None
+        if self.reward.cfg.pickup_shaping:
+            pk_dist = finfo.get("pickup_dist") if self.cfg.features.pickups else self._pickup_dist()
         r, terms = self.reward.step(s.tracker, self._arc(finfo), died, finished, terminated,
                                     rebase=bool(p and p.get("jump")), supported=finfo.get("supported", False),
-                                    pickup_dist=self._pickup_dist(),
+                                    pickup_dist=pk_dist,
                                     s3_features=finfo if self.cfg.level == 2 else None,
                                     lane_features=finfo if self.reward.cfg.lane_weight else None,
                                     action=int(action) if self.reward.cfg.key_switch_cost else None)
@@ -1072,21 +1136,19 @@ class BallanceEnv(gym.Env):
         cams = o.cams if o is not None else None
         if cams is None:
             return None
-        from .features import yaw_of
-        return int(round(yaw_of(cams["cams"][0]["matrix"]) / (np.pi / 2))) % 4
+        return int(round(yaw_of(cams["cams"][0]["matrix"]) / (math.pi / 2))) % 4
 
     def _camera_dev(self) -> float:
         o = self.session.tracker.obs if self.session is not None else None
         cams = o.cams if o is not None else None
         if cams is None:
             return 0.0
-        from .features import yaw_of
         return abs(math.remainder(yaw_of(cams["cams"][0]["matrix"]), math.pi / 2))
 
     def _camera_off_quarter(self) -> bool:
         """Camera guard: Cam_OrientRef off a quarter turn (camera_quarter_tol) with no turn in progress."""
-        return (self._camera_dev() > self.cfg.camera_quarter_tol
-                and self._ms_since_turn > self.cfg.camera_turn_grace_ms)
+        return (self._ms_since_turn > self.cfg.camera_turn_grace_ms
+                and self._camera_dev() > self.cfg.camera_quarter_tol)
 
     def _invalidate_held(self) -> None:
         """Control returns after the game shut the key forces down (death, pause): every held arrow key is stale."""
@@ -1097,20 +1159,33 @@ class BallanceEnv(gym.Env):
     def _set_held(self, keys: int) -> None:
         """The arrow keys of the frame just injected; a key that went down takes the current camera."""
         keys = int(keys) & ARROW_MASK
-        q = self._cam_quarter()
-        for b in ARROW_BITS:
-            if keys & b and not self._held & b:
-                self._press_q[b] = q
-            elif not keys & b:
-                self._press_q.pop(b, None)
+        held = self._held
+        if keys == held:
+            return
+        newly_down = keys & ~held
+        if newly_down:
+            q = self._cam_quarter()
+            for b in ARROW_BITS:
+                if newly_down & b:
+                    self._press_q[b] = q
+        released = held & ~keys
+        if released:
+            for b in ARROW_BITS:
+                if released & b:
+                    self._press_q.pop(b, None)
         self._held = keys
 
     def _stale(self, keys: int) -> int:
         """Arrow keys of `keys` that are held since before the last Cam_OrientRef change."""
+        both = keys & self._held & ARROW_MASK
+        if not both:
+            return 0
         q = self._cam_quarter()
+        if q is None:
+            return 0
         out = 0
         for b in ARROW_BITS:
-            if keys & b and self._held & b and q is not None and self._press_q.get(b, q) != q:
+            if both & b and self._press_q.get(b, q) != q:
                 out |= b
         return out
 
@@ -1210,27 +1285,37 @@ class BallanceEnv(gym.Env):
     def _info(self, finfo, events, terms=None) -> dict:
         s = self.session
         t = s.tracker
-        info = {"frames_done": s.frames_done, "sr_ms": t.sr_ms, "episode_pause_frames": self._ep_pause_frames, "points": t.points, "lives": t.lives,
-                "sector": t.sector, "events": [(n, P.EVENT_NAMES.get(c, str(c))) for n, c, _ in events],
+        ef = finfo.get("edge_fan")
+        info = {"frames_done": s.frames_done, "sr_ms": t.sr_ms, "episode_pause_frames": self._ep_pause_frames,
+                "points": t.points, "lives": t.lives, "sector": t.sector,
+                "events": [(n, P.EVENT_NAMES.get(c, str(c))) for n, c, _ in events] if events else [],
                 "valid": t.control_valid(), "surface": finfo.get("surface"), "gap": finfo.get("gap"),
-                "paused": t.flags.paused, "followers": t.followers(),
-                "edge_fan_min": float(np.min(finfo["edge_fan"])) if "edge_fan" in finfo else None,
+                "paused": t.flags.paused,
+                "followers": finfo["followers"] if "followers" in finfo else t.followers(),
+                "edge_fan_min": float(ef.min()) if ef is not None else None,
                 "supported": finfo.get("supported"), "progress_held": self.reward.held,
                 "life": len(self.recorder.lives) - 1 if self.recorder else None,
                 "run_id": self.recorder.meta.run_id if self.recorder else None, "start": self._start}
-        route = finfo.get("path") or {}
-        key = route.get("branch_id")
-        if "branch_id" in route:
-            self.branch_rules = self.fx.branch.by_id[key][1].rules if key else DEFAULT_RULES
-            info.update(branch_id=key, phase=route["phase"])
-        if "pos" in finfo:
-            info["ball_pos"] = tuple(map(float, finfo["pos"]))
-        if "branch" in route:
-            info.update({key: route[key] for key in ("branch", "local_s", "ref_elapsed_ms", "ref_remaining_ms")})
+        route = finfo.get("path")
+        if route:
+            key = route.get("branch_id")
+            if "branch_id" in route:
+                self.branch_rules = self.fx.branch.by_id[key][1].rules if key else DEFAULT_RULES
+                info["branch_id"] = key
+                info["phase"] = route["phase"]
+        pos = finfo.get("pos")
+        if pos is not None:
+            info["ball_pos"] = (float(pos[0]), float(pos[1]), float(pos[2]))
+        if route and "branch" in route:
+            info["branch"] = route["branch"]
+            info["local_s"] = route["local_s"]
+            info["ref_elapsed_ms"] = route["ref_elapsed_ms"]
+            info["ref_remaining_ms"] = route["ref_remaining_ms"]
             if (route["branch"] and t.flags.ball_nav and not t.flags.ball_off and not t.flags.finished
                     and route["dist"] <= self.branch_rules.rest_position_tolerance):
                 # Log the physical projection in curriculum coordinates, not credited progress
                 # (a high-water mark that can advance while the ball is falling).
+                key = route.get("branch_id")
                 follower = self.fx.branch.by_id[key][1] if key else self.fx.branch
                 main_s, member_s = follower.stations
                 info["branch_progress_sample"] = float(np.interp(route["local_s"], member_s, main_s))

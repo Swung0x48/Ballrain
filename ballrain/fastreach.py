@@ -2322,6 +2322,11 @@ class FastReach:
         self.dbg = np.zeros(N_DBG)
         self.pdd = np.zeros((8, N_PDD))
         self._nocollect = np.zeros((0, 5))
+        # immutable field references shared across thread views (uzones & fans may vary per view)
+        self._static_args = (self.tiles, self.Hh, self.P1, self.P2, self.Pd, self.Poff, self.Pdim, self.Rr,
+                             self.Rl, self.Rn, self.Rf, self.bidx, self.bricks, self.seg, self.rstart, self.ritems,
+                             self.ntz, self.ox, self.oz, self.sx0, self.sy0, self.sz0, self.boxes, self.void_y)
+        self._fan_dvs = {}
 
     # ------------------------------------------------------------------------------------------------ build
     @classmethod
@@ -2838,9 +2843,7 @@ class FastReach:
         return dirs, reach.key_push(tas.KEY_RIGHT, quarter), reach.key_push(tas.KEY_UP, quarter)
 
     def _args(self):
-        return (self.tiles, self.Hh, self.P1, self.P2, self.Pd, self.Poff, self.Pdim, self.Rr, self.Rl, self.Rn,
-                self.Rf, self.bidx, self.bricks, self.seg, self.rstart, self.ritems, self.ntz, self.ox, self.oz,
-                self.sx0, self.sy0, self.sz0, self.boxes, self.void_y, self.uzones, self.fans)
+        return (*self._static_args, self.uzones, self.fans)
 
     def perceive(self, pos, vel, ball_type: int = 0, quarter: int = 0, debug: bool = False, collect: int = 0,
                  bodies=None):
@@ -2849,23 +2852,33 @@ class FastReach:
         one is within UNKNOWN_R of the ball. Returns (vector (N_FEATURES,) float64 (a copy), info dict or None).
         collect > 0: info["landings"] holds up to that many reachable landing cells (x, h, z, n, effort) of an
         airborne state."""
-        S1, S2, b = self.tables(int(ball_type))
+        bt = int(ball_type)
+        S1, S2, b = self.tables(bt)
+        fdv = self._fan_dvs.get(bt)
+        if fdv is None:
+            fdv = self._fan_dvs[bt] = fan_dv(b)
         dirs, rv, fv = self.directions(quarter)
         col = np.zeros((int(collect), 5)) if collect else self._nocollect
-        p = np.asarray(pos, np.float64)
-        v = np.asarray(vel, np.float64)
-        if not (np.isfinite(p).all() and np.isfinite(v).all()):
-            raise ValueError(f"fastreach.perceive: non-finite state pos={p} vel={v}")
-        self.stamp_id = _perceive(*self._args(), S1, S2, b.air_lambda, b.air_accel, b.ground_lambda, b.ground_accel,
-                                  b.radius, fan_dv(b), float(p[0]), float(p[1]), float(p[2]), float(v[0]),
-                                  float(v[1]), float(v[2]), dirs, rv, fv, self.yy, self.xf, self.zf, self.D, self.fins,
-                                  self.yl, self.ya, self.stack, self.stamp, self.stamp_id, col, self.work, self.out,
-                                  self.dbg, self.pdd)
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+        vx, vy, vz = float(vel[0]), float(vel[1]), float(vel[2])
+        if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)
+                and math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+            raise ValueError(f"fastreach.perceive: non-finite state pos={pos} vel={vel}")
+        self.stamp_id = _perceive(*self._static_args, self.uzones, self.fans, S1, S2, b.air_lambda, b.air_accel,
+                                  b.ground_lambda, b.ground_accel, b.radius, fdv, px, py, pz, vx, vy, vz,
+                                  dirs, rv, fv, self.yy, self.xf, self.zf, self.D, self.fins, self.yl, self.ya,
+                                  self.stack, self.stamp, self.stamp_id, col, self.work, self.out, self.dbg, self.pdd)
         vec = self.out.copy()
         if bodies is not None and len(bodies):
             bp = np.asarray(bodies, np.float64).reshape(-1, 3)
-            if (np.linalg.norm(bp - p, axis=1) < UNKNOWN_R).any():
-                vec[2] = 1.0
+            ur2 = UNKNOWN_R * UNKNOWN_R
+            for i in range(bp.shape[0]):
+                dx = float(bp[i, 0]) - px
+                dy = float(bp[i, 1]) - py
+                dz = float(bp[i, 2]) - pz
+                if dx * dx + dy * dy + dz * dz < ur2:
+                    vec[2] = 1.0
+                    break
         if vec[2] > 0.5:
             vec[1] = 0.0  # unknown_zone wins over doomed (module docstring "Doomed"; dbg doom_reason keeps the reason)
         if not debug:

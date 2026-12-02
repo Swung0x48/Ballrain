@@ -32,6 +32,8 @@ import time
 if sys.platform == "win32":
     from ctypes import wintypes
 
+import numpy as np
+
 from . import protocol as P
 
 if sys.platform == "win32":
@@ -361,6 +363,19 @@ def _recv_exact(sock, n: int) -> bytes | None:
     return bytes(buf)
 
 
+def _recv_into_exact(sock, mv: memoryview, n: int) -> bool:
+    got = 0
+    while got < n:
+        r = sock.recv_into(mv[got:n])
+        if r == 0:
+            return False
+        got += r
+    return True
+
+
+_SOCK_ACT_HDR = struct.Struct("<IIIHHIIIIIII")  # FRAME_HDR (typ, len) + ACT_HDR
+
+
 class SocketChannel:
     """Python's end of the socket transport: listens, accepts the game's connection, then the same calls as
     PyChannel (header, wait_hello, wait_obs, send_action, close). EOF on the socket is PeerGone (the game
@@ -395,6 +410,11 @@ class SocketChannel:
         self.last_mod_seq = 0
         self.py_seq = 0
         self._closed_peer = False
+        self._rhdr = bytearray(FRAME_HDR.size)
+        self._rhdr_mv = memoryview(self._rhdr)
+        self._rbuf = bytearray(65536)
+        self._rmv = memoryview(self._rbuf)
+        self._sock_timeout = -1.0  # sentinel (not equal to None or any non-negative float)
 
     @property
     def max_action_frames(self) -> int:
@@ -413,38 +433,55 @@ class SocketChannel:
         except (socket.timeout, TimeoutError):
             raise Timeout("the game did not connect") from None
         conn.settimeout(None)
+        self._sock_timeout = None
         if self.kind == "tcp":
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.conn = conn
 
-    def _recv(self, deadline: float | None):
-        """(type, payload), or None on EOF. Raises Timeout."""
+    def _recv_frame(self, timeout_s: float | None):
+        """Read next frame into self._rmv[:n]. Returns (typ, n), or None on EOF. Raises Timeout."""
         if self._closed_peer:
             return None
-        left = None if deadline is None else deadline - time.monotonic()
-        if left is not None and left <= 0:
+        if timeout_s is not None and timeout_s <= 0:
             raise Timeout("no message from the game")
-        r, _, _ = select.select([self.conn], [], [], left)
-        if not r:
-            raise Timeout("no message from the game")
+        if timeout_s != self._sock_timeout:
+            self.conn.settimeout(timeout_s)
+            self._sock_timeout = timeout_s
         try:
-            hdr = _recv_exact(self.conn, FRAME_HDR.size)
-            if hdr is None:
+            if not _recv_into_exact(self.conn, self._rhdr_mv, FRAME_HDR.size):
                 self._closed_peer = True
                 return None
-            typ, n = FRAME_HDR.unpack(hdr)
-            payload = _recv_exact(self.conn, n) if n else b""
+            typ, n = FRAME_HDR.unpack_from(self._rhdr, 0)
+            if n > len(self._rbuf):
+                self._rmv.release()
+                self._rbuf = bytearray(max(n, len(self._rbuf) * 2))
+                self._rmv = memoryview(self._rbuf)
+            if n and not _recv_into_exact(self.conn, self._rmv, n):
+                self._closed_peer = True
+                return None
+        except (socket.timeout, TimeoutError):
+            raise Timeout("no message from the game") from None
         except OSError:
             self._closed_peer = True
             return None
-        if payload is None:
-            self._closed_peer = True
-            return None
-        return typ, payload
+        return typ, n
 
-    def _apply_state(self, payload: bytes) -> None:
+    def _recv(self, deadline: float | None):
+        """(type, payload), or None on EOF. Raises Timeout."""
+        left = None if deadline is None else deadline - time.monotonic()
+        m = self._recv_frame(left)
+        if m is None:
+            return None
+        typ, n = m
+        return typ, bytes(self._rmv[:n]) if n else b""
+
+    def _apply_state(self, payload) -> None:
         st, end, frames, err = STATE_HDR.unpack_from(payload, 0)
-        self._hdr.update(mod_state=st, end_reason=end, frames_done=frames, last_error=err)
+        h = self._hdr
+        h["mod_state"] = st
+        h["end_reason"] = end
+        h["frames_done"] = frames
+        h["last_error"] = err
 
     def wait_hello(self, timeout_s: float, process_handle=None) -> dict:
         deadline = time.monotonic() + timeout_s
@@ -468,23 +505,39 @@ class SocketChannel:
     def wait_obs(self, timeout_s: float | None, process_handle=None, poll_s: float = 0.25,
                  final_grace_s: float = 2.0) -> bytes | None:
         """Next observation's bytes; None when the game ended (or failed) without a new one."""
-        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        deadline = None
         if self.conn is None:
+            deadline = None if timeout_s is None else time.monotonic() + timeout_s
             self._accept(deadline)
+        first = True
         while True:
-            m = self._recv(deadline)
+            if first:
+                left = timeout_s
+                first = False
+            else:
+                if deadline is None and timeout_s is not None:
+                    deadline = time.monotonic() + timeout_s
+                left = None if deadline is None else deadline - time.monotonic()
+            m = self._recv_frame(left)
             if m is None:
                 if self._hdr["mod_state"] in (P.ModState.ENDED, P.ModState.ERROR):
                     return None
                 raise PeerGone("game process closed the connection")
-            typ, payload = m
-            if typ == BR_STATE:
-                self._apply_state(payload)
-            elif typ == BR_OBS:
-                st, end, frames, err, seq = OBS_HDR.unpack_from(payload, 0)
-                self._hdr.update(mod_state=st, end_reason=end, frames_done=frames, last_error=err, mod_seq=seq)
+            typ, n = m
+            if typ == BR_OBS:
+                st, end, frames, err, seq = OBS_HDR.unpack_from(self._rbuf, 0)
+                h = self._hdr
+                h["mod_state"] = st
+                h["end_reason"] = end
+                h["frames_done"] = frames
+                h["last_error"] = err
+                h["mod_seq"] = seq
                 self.last_mod_seq = seq
-                return payload[OBS_HDR.size:]
+                return bytes(self._rmv[OBS_HDR.size:n])
+            if typ == BR_STATE:
+                self._apply_state(self._rbuf)
+                if deadline is None and timeout_s is not None:
+                    deadline = time.monotonic() + timeout_s
 
     def _send(self, typ: int, payload: bytes) -> None:
         try:
@@ -493,12 +546,31 @@ class SocketChannel:
             raise PeerGone(f"send failed: {e}") from None
 
     def send_action(self, action: P.Action) -> int:
-        if len(action.frames) > self.max_action_frames:
-            raise ValueError(f"{len(action.frames)} frames exceed {self.max_action_frames}")
+        frames = action.frames
+        n = len(frames)
+        if n > self.max_action_frames:
+            raise ValueError(f"{n} frames exceed {self.max_action_frames}")
+        if action.repeat < 1:
+            raise ValueError("repeat must be >= 1")
+        if not isinstance(frames, np.ndarray) or frames.dtype != P.FRAME_ACT_DT:
+            self.py_seq += 1
+            self._send(BR_ACT, P.encode_action(action, self.py_seq))
+            self._hdr["py_seq"] = self.py_seq
+            return self.py_seq
         self.py_seq += 1
-        self._send(BR_ACT, P.encode_action(action, self.py_seq))
-        self._hdr["py_seq"] = self.py_seq
-        return self.py_seq
+        seq = self.py_seq
+        plen = P.ACT_HDR.size + n * 8
+        sm = action.stop_mask
+        pkt = _SOCK_ACT_HDR.pack(BR_ACT, plen, P.ACT_MAGIC, P.ACT_VERSION, action.flags, seq & 0xFFFFFFFF,
+                                 n, action.repeat, sm & 0xFFFFFFFF, (sm >> 32) & 0xFFFFFFFF, action.obs_mask, 0)
+        if n:
+            pkt += frames.tobytes()
+        try:
+            self.conn.sendall(pkt)
+        except OSError as e:
+            raise PeerGone(f"send failed: {e}") from None
+        self._hdr["py_seq"] = seq
+        return seq
 
     def close(self):
         for s in (self.conn, self.listener):

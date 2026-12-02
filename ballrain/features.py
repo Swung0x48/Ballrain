@@ -31,6 +31,144 @@ GEOM_EPS = 0.05  # state-spec.md 3.5: geometric contact threshold on the gap
 NO_CONTACT_GAP = 2.0  # value used for "no mindist"
 SUPPORT_GAP = 1.0  # a floor-facing mindist within this gap is the ball's support (edge-fan reference)
 SURFACE_SLOTS = ("none", "stone", "wood", "metal", "other")
+_SURFACE_IDX = {s: i for i, s in enumerate(SURFACE_SLOTS)}
+_EMPTY_TRIS = G.TriangleSet(np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, np.int64), grid_cell=None)
+_MESHES_BY_CK: dict = {}  # (id(LevelData), version) -> (LevelData, {ckid: [Mesh, ...]})
+
+
+def _meshes_map(lvl) -> dict:
+    vk = (id(lvl), lvl.version)
+    hit = _MESHES_BY_CK.get(vk)
+    if hit is not None and hit[0] is lvl:
+        return hit[1]
+    mp: dict = {}
+    for (c, _), m in lvl.meshes.items():
+        mp.setdefault(c, []).append(m)
+    if len(_MESHES_BY_CK) > 16:
+        _MESHES_BY_CK.clear()
+    _MESHES_BY_CK[vk] = (lvl, mp)
+    return mp
+
+
+def _fan_edges_nb(y, h_ref, steps, fan_max, is_step, thresh):
+    n_dirs = y.shape[0]
+    n_steps = y.shape[1]
+    out = np.empty(n_dirs, np.float64)
+    for d in range(n_dirs):
+        found = fan_max
+        if is_step:
+            prev = h_ref
+            for s in range(n_steps):
+                v = y[d, s]
+                if v != v or (prev - v) > thresh:
+                    found = steps[s]
+                    break
+                prev = v
+        else:
+            lim = h_ref - thresh
+            for s in range(n_steps):
+                v = y[d, s]
+                if v != v or v < lim:
+                    found = steps[s]
+                    break
+        out[d] = found
+    return out
+
+
+def _height_grid_fill_nb(y, bottom, h_clip, out_h, out_hit):
+    inv = 1.0 / h_clip
+    neg = -h_clip
+    for i in range(y.shape[0]):
+        v = y[i]
+        if v == v:
+            d = v - bottom
+            if d < neg:
+                d = neg
+            elif d > h_clip:
+                d = h_clip
+            out_h[i] = d * inv
+            out_hit[i] = 1.0
+        else:
+            out_h[i] = -1.0
+            out_hit[i] = 0.0
+
+
+def _finalize_vec_nb(buf, clip_val):
+    n = buf.shape[0]
+    out = np.empty(n, np.float32)
+    c32 = np.float32(clip_val)
+    nc32 = np.float32(-clip_val)
+    z32 = np.float32(0.0)
+    for i in range(n):
+        v = np.float32(buf[i])
+        if v != v:
+            out[i] = z32
+        elif v > c32:
+            out[i] = c32
+        elif v < nc32:
+            out[i] = nc32
+        else:
+            out[i] = v
+    return out
+
+
+def _fill_rays_world_nb(P, n_hg, hg_off, px, py_hg, pz, n_fan, fan_off, bx, py_fan, bz, add_center, py_c):
+    for i in range(n_hg):
+        P[i, 0] = px + hg_off[i, 0]
+        P[i, 1] = py_hg
+        P[i, 2] = pz + hg_off[i, 2]
+    off = n_hg
+    for i in range(n_fan):
+        P[off + i, 0] = bx + fan_off[i, 0]
+        P[off + i, 1] = py_fan
+        P[off + i, 2] = bz + fan_off[i, 2]
+    if add_center:
+        P[off + n_fan, 0] = px
+        P[off + n_fan, 1] = py_c
+        P[off + n_fan, 2] = pz
+
+
+def _pts_to_frame_nb(pts, px, py, pz, r0, r2, f0, f2, scale, out):
+    for i in range(pts.shape[0]):
+        dx = pts[i, 0] - px
+        dy = pts[i, 1] - py
+        dz = pts[i, 2] - pz
+        o = 3 * i
+        out[o] = (dx * r0 + dz * r2) / scale
+        out[o + 1] = dy / scale
+        out[o + 2] = (dx * f0 + dz * f2) / scale
+
+
+def _mind_min_and_support_nb(gaps, ny, up_walkable):
+    """(argmin gap, argmin gap among ny >= up_walkable or -1); ties keep first index like np.argmin."""
+    n = gaps.shape[0]
+    best_k = 0
+    best_g = float(gaps[0])
+    sup_j = -1
+    sup_g = 0.0
+    if ny[0] >= up_walkable:
+        sup_j = 0
+        sup_g = best_g
+    for i in range(1, n):
+        g = float(gaps[i])
+        if g < best_g:
+            best_g = g
+            best_k = i
+        if ny[i] >= up_walkable:
+            if sup_j < 0 or g < sup_g:
+                sup_j = i
+                sup_g = g
+    return best_k, best_g, sup_j, sup_g
+
+
+if G.HAVE_NUMBA:
+    import numba as _numba
+    _fan_edges_nb = _numba.njit(cache=True, nogil=True)(_fan_edges_nb)
+    _height_grid_fill_nb = _numba.njit(cache=True, nogil=True)(_height_grid_fill_nb)
+    _finalize_vec_nb = _numba.njit(cache=True, nogil=True)(_finalize_vec_nb)
+    _fill_rays_world_nb = _numba.njit(cache=True, nogil=True)(_fill_rays_world_nb)
+    _pts_to_frame_nb = _numba.njit(cache=True, nogil=True)(_pts_to_frame_nb)
+    _mind_min_and_support_nb = _numba.njit(cache=True, nogil=True)(_mind_min_and_support_nb)
 # f8 contact block (docs/observations.md, f8). MIND entries come one per ledge / triangle pair: a single rail touch is
 # 5-15 entries (the tube's facets around the contact, shared edges twice), so entries are first merged into contacts:
 # same partner and normals within CONTACT_MERGE_COS (~32 degrees; a double rail's two tubes are one entity, with
@@ -256,33 +394,48 @@ def dynamic_triangles(tracker: GameTracker, center, radius: float, xz_box=None) 
     position; rotations keep lengths) misses the box, a triangle when its (x, z) bounds miss it. Exact for rays
     inside the box; brute-force ray casts against ~1000 triangles of nearby platforms cost 10-35 ms per frame."""
     obs = tracker.obs
+    if obs is None or len(obs.body) == 0:
+        return _EMPTY_TRIS
     items = []
     if xz_box is not None:
-        blo = np.asarray(xz_box[0], np.float64) - 1e-6
-        bhi = np.asarray(xz_box[1], np.float64) + 1e-6
-    if obs is not None:
-        lvl = tracker.level
-        for b in obs.body:
-            ck = int(b["ckid"])
-            if lvl.in_group(ck, G_STOPPER) or not lvl.is_physicalized(ck):
-                continue
-            bp = np.asarray(b["pos"], np.float64)
-            if np.linalg.norm(bp - center) > radius:
-                continue
-            for m in lvl.meshes_of(ck):
-                if xz_box is not None:
-                    r = _mesh_bound(m) + float(np.linalg.norm(np.asarray(b["shift"], np.float64)))
-                    if (bp[0] + r < blo[0] or bp[0] - r > bhi[0] or bp[2] + r < blo[1] or bp[2] - r > bhi[1]):
-                        continue
-                V = G.body_to_world(m.vertices, b["pos"], b["q"], b["q_cfo"], b["shift"])
-                F = np.asarray(m.faces, np.int64).reshape(-1, 3)
-                if xz_box is not None and len(F):
-                    X, Z = V[F, 0], V[F, 2]
-                    keep = ((X.max(1) >= blo[0]) & (X.min(1) <= bhi[0]) & (Z.max(1) >= blo[1])
-                            & (Z.min(1) <= bhi[1]))
-                    F = F[keep]
+        blo0 = float(xz_box[0][0]) - 1e-6
+        blo1 = float(xz_box[0][1]) - 1e-6
+        bhi0 = float(xz_box[1][0]) + 1e-6
+        bhi1 = float(xz_box[1][1]) + 1e-6
+    cx, cy, cz = float(center[0]), float(center[1]), float(center[2])
+    r2 = float(radius) * float(radius)
+    lvl = tracker.level
+    mmap = _meshes_map(lvl)
+    for b in obs.body:
+        ck = int(b["ckid"])
+        if lvl.in_group(ck, G_STOPPER) or not lvl.is_physicalized(ck):
+            continue
+        bp = b["pos"]
+        dx = float(bp[0]) - cx
+        dy = float(bp[1]) - cy
+        dz = float(bp[2]) - cz
+        if dx * dx + dy * dy + dz * dz > r2:
+            continue
+        ms = mmap.get(ck)
+        if not ms:
+            continue
+        bpx, bpz = float(bp[0]), float(bp[2])
+        sh = b["shift"]
+        sh_norm = math.sqrt(float(sh[0]) ** 2 + float(sh[1]) ** 2 + float(sh[2]) ** 2) if xz_box is not None else 0.0
+        for m in ms:
+            if xz_box is not None:
+                r = _mesh_bound(m) + sh_norm
+                if bpx + r < blo0 or bpx - r > bhi0 or bpz + r < blo1 or bpz - r > bhi1:
+                    continue
+            V = G.body_to_world(m.vertices, b["pos"], b["q"], b["q_cfo"], b["shift"])
+            F = np.asarray(m.faces, np.int64).reshape(-1, 3)
+            if xz_box is not None and len(F):
+                X, Z = V[F, 0], V[F, 2]
+                keep = ((X.max(1) >= blo0) & (X.min(1) <= bhi0) & (Z.max(1) >= blo1) & (Z.min(1) <= bhi1))
+                F = F[keep]
+            if len(F):
                 items.append((ck, V, F))
-    return G.TriangleSet.from_meshes(items, grid_cell=None)
+    return G.TriangleSet.from_meshes(items, grid_cell=None) if items else _EMPTY_TRIS
 
 
 IVP_ST_BALL = 3  # synapse status of a sphere (IVP_ST_POINT 0, EDGE 1, TRIANGLE 2, BALL 3)
@@ -386,17 +539,21 @@ def spin_along_velocity(w, vel, fade: float = 1.0) -> np.ndarray:
 
 
 def to_frame(v, right, fwd) -> np.ndarray:
+    if isinstance(v, np.ndarray) and v.ndim == 1 and v.shape[0] == 3:
+        v0, v1, v2 = float(v[0]), float(v[1]), float(v[2])
+        return np.array([v0 * float(right[0]) + v2 * float(right[2]), v1,
+                         v0 * float(fwd[0]) + v2 * float(fwd[2])])
     v = np.asarray(v, np.float64)
     if v.shape == (3,):  # the common single vector: the same float64 operations without np.stack's overhead
-        v0, v1, v2 = v[0], v[1], v[2]
-        return np.array([v0 * right[0] + v2 * right[2], v1, v0 * fwd[0] + v2 * fwd[2]])
+        v0, v1, v2 = float(v[0]), float(v[1]), float(v[2])
+        return np.array([v0 * float(right[0]) + v2 * float(right[2]), v1,
+                         v0 * float(fwd[0]) + v2 * float(fwd[2])])
     return np.stack([v[..., 0] * right[0] + v[..., 2] * right[2], v[..., 1],
                      v[..., 0] * fwd[0] + v[..., 2] * fwd[2]], -1)
 
 
 def yaw_of(matrix43) -> float:
-    m = np.asarray(matrix43, np.float64)
-    return math.atan2(m[2, 0], m[2, 2])
+    return math.atan2(float(matrix43[2, 0]), float(matrix43[2, 2]))
 
 
 # --------------------------------------------------------------------------------- extractor
@@ -470,6 +627,46 @@ class FeatureExtractor:
         self.branch_root = branch_root
         self._layout = self._make_layout()
         self.size = sum(n for _, n in self._layout)
+        self._slices = {}
+        o = 0
+        for n, k in self._layout:
+            self._slices[n] = slice(o, o + k)
+            o += k
+        # pre-allocated flat float64 work buffer + persistent block views (zeroed per compute)
+        self._buf = np.zeros(self.size, np.float64)
+        self._F = OrderedDict((n, self._buf[sl]) for n, sl in self._slices.items())
+        self._world_right = np.array([1.0, 0.0, 0.0])
+        self._world_fwd = np.array([0.0, 0.0, 1.0])
+        self._is_world = self.cfg.camera == "world"
+        # precompute static terrain ray offsets and reusable ray coordinate buffer
+        c = self.cfg
+        self._hg_n = 0
+        if c.height_grid:
+            g = c.height_grid
+            og = (np.arange(g) - (g - 1) / 2) * c.height_spacing
+            gx, gz = np.meshgrid(og, og, indexing="ij")
+            self._hg_gx = gx
+            self._hg_gz = gz
+            self._hg_n = g * g
+            self._hg_world_off = np.ascontiguousarray(
+                (gx[..., None] * self._world_right + gz[..., None] * self._world_fwd).reshape(-1, 3), np.float64)
+            self._hg_half = 0.5 * (g - 1) * c.height_spacing
+        self._fan_n = 0
+        self._fan_n_steps = 0
+        if c.fan_dirs:
+            ang = np.arange(c.fan_dirs) * (2 * math.pi / c.fan_dirs)
+            self._fan_cos = np.cos(ang)
+            self._fan_sin = np.sin(ang)
+            self._fan_steps = np.ascontiguousarray(np.arange(c.fan_step, c.fan_max + 1e-9, c.fan_step), np.float64)
+            self._fan_n_steps = len(self._fan_steps)
+            self._fan_n = c.fan_dirs * self._fan_n_steps
+            dirs_w = self._fan_cos[:, None] * self._world_fwd + self._fan_sin[:, None] * self._world_right
+            self._fan_world_off = np.ascontiguousarray(
+                (self._fan_steps[None, :, None] * dirs_w[:, None, :]).reshape(-1, 3), np.float64)
+        self._P_rays = np.empty((self._hg_n + self._fan_n + 1, 3), np.float64)
+        self._far_wp_arr = np.ascontiguousarray(c.far_waypoints, np.float64) if c.far_waypoints else None
+        self._ref_spd_arr = np.ascontiguousarray(c.ref_speed_at, np.float64) if c.ref_speed_at else None
+        self._ref_spd_buf = np.empty(len(c.ref_speed_at), np.float64) if c.ref_speed_at else None
         self.path: ReferencePath | None = None
         self.follower: PathFollower | None = None
         self.branch = None
@@ -488,11 +685,7 @@ class FeatureExtractor:
         return list(self._layout)
 
     def slices(self) -> dict:
-        out, o = {}, 0
-        for n, k in self._layout:
-            out[n] = slice(o, o + k)
-            o += k
-        return out
+        return dict(self._slices)
 
     # helpers ------------------------------------------------------------------------------
     def reference_path(self, tracker: GameTracker) -> ReferencePath | None:
@@ -559,10 +752,12 @@ class FeatureExtractor:
             self.branch.reset()
 
     def frame(self, tracker: GameTracker):
+        if self._is_world:
+            return self._world_right, self._world_fwd
         obs = tracker.obs
         cams = obs.cams if obs is not None else None
-        if self.cfg.camera == "world" or cams is None:
-            return np.array([1.0, 0, 0]), np.array([0, 0, 1.0])
+        if cams is None:
+            return self._world_right, self._world_fwd
         k = 0 if self.cfg.camera == "orient_ref" else 1
         return yaw_basis(cams["cams"][k]["matrix"])
 
@@ -570,9 +765,11 @@ class FeatureExtractor:
         """Camera quarter of the arrow keys (reach block, fastreach.perceive): 0 in the world frame (world actions:
         UP = +z, RIGHT = +x = the keys at quarter 0); otherwise the Cam_OrientRef quarter turn the keys push under
         (env._cam_quarter; also with camera "orient", whose frame turns with Cam_Orient during a camera turn)."""
+        if self._is_world:
+            return 0
         obs = tracker.obs
         cams = obs.cams if obs is not None else None
-        if self.cfg.camera == "world" or cams is None:
+        if cams is None:
             return 0
         return int(round(yaw_of(cams["cams"][0]["matrix"]) / (math.pi / 2))) % 4
 
@@ -580,40 +777,63 @@ class FeatureExtractor:
     def compute(self, tracker: GameTracker):
         c = self.cfg
         obs = tracker.obs
-        F = OrderedDict((n, np.zeros(k)) for n, k in self._layout)
+        self._buf.fill(0.0)
+        F = self._F
         info = {}
         right, fwd = self.frame(tracker)
+        r0, r2 = float(right[0]), float(right[2])
+        f0, f2 = float(fwd[0]), float(fwd[2])
         ball = obs.ball if obs is not None else None
         have_ball = ball is not None and bool(ball["found"]) and int(ball["type"]) in (0, 1, 2)
         valid = have_ball and not tracker.transforming
-        F["valid"][0] = float(valid)
+        F["valid"][0] = 1.0 if valid else 0.0
         bt = tracker.ball_type()
         if bt in (0, 1, 2):
-            F["ball_type"][bt] = 1
+            F["ball_type"][bt] = 1.0
         cams = obs.cams if obs is not None else None
         if cams is not None:
-            y0, y1 = yaw_of(cams["cams"][0]["matrix"]), yaw_of(cams["cams"][1]["matrix"])
-            F["cam_yaw_ref"][:] = (math.cos(y0), math.sin(y0))
-            F["cam_yaw"][:] = (math.cos(y1), math.sin(y1))
-            F["cam_rotating"][0] = float(abs(math.remainder(y0 - y1, 2 * math.pi)) > 1e-3)
+            cc = cams["cams"]
+            y0, y1 = yaw_of(cc[0]["matrix"]), yaw_of(cc[1]["matrix"])
+            cy = F["cam_yaw_ref"]
+            cy[0], cy[1] = math.cos(y0), math.sin(y0)
+            cy = F["cam_yaw"]
+            cy[0], cy[1] = math.cos(y1), math.sin(y1)
+            F["cam_rotating"][0] = 1.0 if abs(math.remainder(y0 - y1, 2 * math.pi)) > 1e-3 else 0.0
         path = self.reference_path(tracker)
         if valid:
             self.check_route(tracker)
         if have_ball:
             pos = np.asarray(ball["pos"], np.float64)
-            vel = np.asarray(ball["speed"], np.float64) + np.asarray(ball["speed_change"], np.float64)
+            sp = ball["speed"]
+            sc = ball["speed_change"]
+            vx = float(sp[0]) + float(sc[0])
+            vy = float(sp[1]) + float(sc[1])
+            vz = float(sp[2]) + float(sc[2])
+            vel = np.array([vx, vy, vz], np.float64)
             info["pos"], info["vel"] = pos, vel
-            F["vel_cam"][:] = to_frame(vel, right, fwd) / c.vel_scale
-            F["speed"][0] = np.linalg.norm(vel) / c.vel_scale
-            F["angvel"][:] = (np.asarray(ball["rot_speed"]) + np.asarray(ball["rot_speed_change"])) / c.angvel_scale
+            vs = c.vel_scale
+            vc = F["vel_cam"]
+            vc[0] = (vx * r0 + vz * r2) / vs
+            vc[1] = vy / vs
+            vc[2] = (vx * f0 + vz * f2) / vs
+            F["speed"][0] = math.sqrt(vx * vx + vy * vy + vz * vz) / vs
+            rs = ball["rot_speed"]
+            rc = ball["rot_speed_change"]
+            avs = c.angvel_scale
+            av = F["angvel"]
+            av[0] = (float(rs[0]) + float(rc[0])) / avs
+            av[1] = (float(rs[1]) + float(rc[1])) / avs
+            av[2] = (float(rs[2]) + float(rc[2])) / avs
             if c.spin:
                 w_world = spin_world(ball)
-                F["spin"][:] = to_frame(w_world, right, fwd) / c.angvel_scale
-                F["spin_vel"][:] = spin_along_velocity(w_world, vel, c.spin_vel_fade) / c.angvel_scale
+                F["spin"][:] = to_frame(w_world, right, fwd) / avs
+                F["spin_vel"][:] = spin_along_velocity(w_world, vel, c.spin_vel_fade) / avs
             if c.orient:
                 F["orient"][:] = orientation_6d(ball, right, fwd)
             if c.absolute_position:
-                F["pos_world"][:] = pos / c.pos_scale
+                ps = c.pos_scale
+                pw = F["pos_world"]
+                pw[0], pw[1], pw[2] = float(pos[0]) / ps, float(pos[1]) / ps, float(pos[2]) / ps
             radius = float(ball["extra_radius"]) or 2.0
             self._contacts(tracker, F, info, pos, vel, radius, right, fwd)
             if c.pressure:
@@ -632,20 +852,32 @@ class FeatureExtractor:
                 F["path_progress"][0] = pr["s"] / max(self.path.length, 1e-9)
                 F["path_remaining"][0] = (path.length - local_s) / (20 * c.pos_scale)
                 F["path_lateral"][0] = pr["dist"] / c.path_lateral_scale
-                tc = to_frame(pr["tangent"], right, fwd)
-                F["path_tangent_cam"][:] = (tc[0], tc[2])
-                pr_r = np.array([pr["tangent"][2], 0, -pr["tangent"][0]])
-                F["vel_path"][:] = to_frame(vel, pr_r, pr["tangent"]) / c.vel_scale
+                tan = pr["tangent"]
+                tx, tz = float(tan[0]), float(tan[2])
+                ptc = F["path_tangent_cam"]
+                ptc[0] = tx * r0 + tz * r2
+                ptc[1] = tx * f0 + tz * f2
+                vp = F["vel_path"]
+                vp[0] = (vx * tz + vz * (-tx)) / vs
+                vp[1] = vy / vs
+                vp[2] = (vx * tx + vz * tz) / vs
                 if c.waypoints:
-                    wp = path.points_ahead(local_s, c.waypoints, c.waypoint_spacing) - pos
-                    F["waypoints"][:] = (to_frame(wp, right, fwd) / c.pos_scale).ravel()
+                    pts_w = path.points_ahead(local_s, c.waypoints, c.waypoint_spacing)
+                    if G.HAVE_NUMBA:
+                        _pts_to_frame_nb(pts_w, float(pos[0]), float(pos[1]), float(pos[2]),
+                                         r0, r2, f0, f2, c.pos_scale, F["waypoints"])
+                    else:
+                        F["waypoints"][:] = (to_frame(pts_w - pos, right, fwd) / c.pos_scale).ravel()
                 if c.far_waypoints:
-                    fw = path.points_at(local_s, c.far_waypoints) - pos
-                    F["far_waypoints"][:] = (to_frame(fw, right, fwd) / c.pos_scale).ravel()
+                    pts_f = path.points_at(local_s, self._far_wp_arr)
+                    if G.HAVE_NUMBA:
+                        _pts_to_frame_nb(pts_f, float(pos[0]), float(pos[1]), float(pos[2]),
+                                         r0, r2, f0, f2, c.pos_scale, F["far_waypoints"])
+                    else:
+                        F["far_waypoints"][:] = (to_frame(pts_f - pos, right, fwd) / c.pos_scale).ravel()
                 if c.ref_speed_at:
-                    for j, o in enumerate(c.ref_speed_at):
-                        v = path.speed_at(local_s + float(o))
-                        F["ref_speed"][j] = (v or 0.0) / c.vel_scale
+                    path.speeds_at(local_s, self._ref_spd_arr, self._ref_spd_buf)
+                    F["ref_speed"][:] = self._ref_spd_buf / vs
             if c.bodies:
                 self._bodies(tracker, F, pos, vel, right, fwd)
             if self.reach is not None and valid:
@@ -663,8 +895,8 @@ class FeatureExtractor:
             F["sr_s"][0] = (sr or 0.0) / 100000.0
             npath = path.n_sectors if path is not None else 1
             F["sector"][0] = tracker.sector / max(npath, 1)
-            F["transforming"][0] = float(tracker.transforming)
-            F["ball_nav"][0] = float(tracker.flags.ball_nav)
+            F["transforming"][0] = 1.0 if tracker.transforming else 0.0
+            F["ball_nav"][0] = 1.0 if tracker.flags.ball_nav else 0.0
             if have_ball:
                 F["depth_margin"][0] = self._depth_margin(tracker, info["pos"]) / c.pos_scale
         if c.hs_block:
@@ -678,9 +910,11 @@ class FeatureExtractor:
                 d = tracker.nearest_follower(info["pos"])
                 info["follower_near"] = d
                 F["follower_near"][0] = min(d, c.pos_scale) / c.pos_scale
-            F["paused"][0] = float(tracker.flags.paused)
+            F["paused"][0] = 1.0 if tracker.flags.paused else 0.0
             F["since_checkpoint"][0] = tracker.frames_since_checkpoint() / c.checkpoint_frames_scale
-        vec = np.concatenate(list(F.values())).astype(np.float32)
+        if G.HAVE_NUMBA:
+            return _finalize_vec_nb(self._buf, float(c.clip)), info
+        vec = self._buf.astype(np.float32)
         np.clip(vec, -c.clip, c.clip, out=vec)
         np.nan_to_num(vec, copy=False, nan=0.0, posinf=c.clip, neginf=-c.clip)
         return vec, info
@@ -689,107 +923,157 @@ class FeatureExtractor:
     def _contacts(self, tracker, F, info, pos, vel, radius, right, fwd):
         obs, lvl = tracker.obs, tracker.level
         mind, fric = obs.mind, obs.fric
-        F["n_mind"][0] = len(mind) / 10
-        F["n_fric"][0] = len(fric) / 4
-        F["fric_contact"][0] = float(len(fric) > 0)
+        n_mind = len(mind)
+        n_fric = len(fric)
+        F["n_mind"][0] = n_mind / 10.0
+        F["n_fric"][0] = n_fric / 4.0
+        F["fric_contact"][0] = 1.0 if n_fric > 0 else 0.0
         partner = None
-        if len(mind):
+        r0, r2 = float(right[0]), float(right[2])
+        f0, f2 = float(fwd[0]), float(fwd[2])
+        if n_mind:
             N = mind_normals(tracker, pos, mind)
             info["mind_normals"] = N
-            k = int(np.argmin(mind["gap"]))
-            gap = float(mind["gap"][k])
+            if G.HAVE_NUMBA:
+                k, gap, j, gj = _mind_min_and_support_nb(mind["gap"], N[:, 1], G.UP_WALKABLE)
+            else:
+                k = int(np.argmin(mind["gap"]))
+                gap = float(mind["gap"][k])
+                up = np.flatnonzero(N[:, 1] >= G.UP_WALKABLE)
+                if len(up):
+                    j = int(up[np.argmin(mind["gap"][up])])
+                    gj = float(mind["gap"][j])
+                else:
+                    j, gj = -1, 0.0
             normal = N[k]
-            F["min_gap"][0] = min(gap, NO_CONTACT_GAP)
-            F["geom_contact"][0] = float(gap <= GEOM_EPS)
-            F["normal_cam"][:] = to_frame(normal, right, fwd)
+            F["min_gap"][0] = gap if gap < NO_CONTACT_GAP else NO_CONTACT_GAP
+            F["geom_contact"][0] = 1.0 if gap <= GEOM_EPS else 0.0
+            n0, n1, n2 = float(normal[0]), float(normal[1]), float(normal[2])
+            nc = F["normal_cam"]
+            nc[0] = n0 * r0 + n2 * r2
+            nc[1] = n1
+            nc[2] = n0 * f0 + n2 * f2
             partner = int(mind["partner"][k])
-            info.update(gap=gap, normal=normal, contact_point=pos - normal * (radius + gap))
-            # floor support (edge fan reference, f5): the nearest mindist whose plane faces up (n_y >= 0.5)
-            up = np.flatnonzero(N[:, 1] >= G.UP_WALKABLE)
-            if len(up):
-                j = int(up[np.argmin(mind["gap"][up])])
-                gj = float(mind["gap"][j])
-                if gj <= SUPPORT_GAP:
-                    info.update(support_gap=gj, support_point=pos - N[j] * (radius + gj))
+            rg = radius + gap
+            info["gap"] = gap
+            info["normal"] = normal
+            info["contact_point"] = np.array([float(pos[0]) - n0 * rg, float(pos[1]) - n1 * rg, float(pos[2]) - n2 * rg])
+            if j >= 0 and gj <= SUPPORT_GAP:
+                sn = N[j]
+                sg = radius + gj
+                info["support_gap"] = gj
+                info["support_point"] = np.array([float(pos[0]) - float(sn[0]) * sg,
+                                                  float(pos[1]) - float(sn[1]) * sg,
+                                                  float(pos[2]) - float(sn[2]) * sg])
         else:
             F["min_gap"][0] = NO_CONTACT_GAP
-        if len(fric):
-            partner = int(fric["partner"][int(np.argmin(fric["gap"]))])
+        if n_fric:
+            if n_fric == 1:
+                partner = int(fric["partner"][0])
+            else:
+                partner = int(fric["partner"][int(np.argmin(fric["gap"]))])
         info["partner"] = partner
         slot = "none"
         if partner is not None:
             cid = lvl.contact_id(partner)
             slot = {1: "stone", 2: "wood", 3: "metal"}.get(cid, "other")
             moving = not lvl.is_fixed(partner)
-            F["partner_moving"][0] = float(moving)
-            F["partner_rail"][0] = float(lvl.in_group(partner, G_RAILS))
+            F["partner_moving"][0] = 1.0 if moving else 0.0
+            F["partner_rail"][0] = 1.0 if lvl.in_group(partner, G_RAILS) else 0.0
             if moving:
+                vs = self.cfg.vel_scale
                 for b in obs.body:
                     if int(b["ckid"]) == partner:
-                        rel = vel - np.asarray(b["speed"], np.float64)
-                        F["rel_vel_partner"][:] = to_frame(rel, right, fwd) / self.cfg.vel_scale
+                        bs = b["speed"]
+                        rv0 = float(vel[0]) - float(bs[0])
+                        rv1 = float(vel[1]) - float(bs[1])
+                        rv2 = float(vel[2]) - float(bs[2])
+                        rvp = F["rel_vel_partner"]
+                        rvp[0] = (rv0 * r0 + rv2 * r2) / vs
+                        rvp[1] = rv1 / vs
+                        rvp[2] = (rv0 * f0 + rv2 * f2) / vs
                         break
-        F["surface"][SURFACE_SLOTS.index(slot)] = 1
+        F["surface"][_SURFACE_IDX[slot]] = 1.0
         info["surface"] = slot
 
     def _terrain(self, tracker, F, info, pos, radius, right, fwd):
         c = self.cfg
         geo = level_geometry(tracker)
-        bottom = pos[1] - radius
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+        bottom = py - radius
         contact = info.get("contact_point")
-        # edge-fan reference (f5): the floor support (a floor-facing mindist within SUPPORT_GAP: base = its contact
-        # point, the same as f4 whenever the nearest contact faces up); otherwise (airborne, or only side / overhead
-        # contacts: walls, pushable boxes, prop balls) the floor under the ball centre (base = the first hit of a
-        # vertical ray at the centre, from fan_up above it), or no reference when there is none (over the void)
         support = info.get("support_point")
-        # every ray of this frame first (centre, height grid, fan), so that moving bodies are culled to the footprint
-        Pg = Pf = None
-        if c.height_grid:
-            g = c.height_grid
-            o = (np.arange(g) - (g - 1) / 2) * c.height_spacing
-            gx, gz = np.meshgrid(o, o, indexing="ij")  # gx: right, gz: forward
-            off = gx[..., None] * right + gz[..., None] * fwd
-            Pg = (pos + off).reshape(-1, 3)
-            Pg[:, 1] = pos[1] + c.height_up
-        if c.fan_dirs:
-            ang = np.arange(c.fan_dirs) * (2 * math.pi / c.fan_dirs)
-            dirs = np.cos(ang)[:, None] * fwd + np.sin(ang)[:, None] * right  # 0 = forward, then clockwise
-            steps = np.arange(c.fan_step, c.fan_max + 1e-9, c.fan_step)
-            base = support if support is not None else pos
-            Pf = (base + steps[None, :, None] * dirs[:, None, :]).reshape(-1, 3)
-            Pf[:, 1] = pos[1] + c.fan_up
-        dyn = None
-        allp = [q for q in (Pg, Pf) if q is not None] + [pos[None, :]]  # pos: the centre ray of the fan reference
-        if c.dynamic_geometry and allp:
-            xz = np.concatenate(allp)[:, [0, 2]]
-            dyn = dynamic_triangles(tracker, pos, c.body_radius, (xz.min(0), xz.max(0)))
-
-        def rays(P):
-            y, t = geo.tris.ray_down(P)
-            if dyn is not None and len(dyn):
-                y2, t2 = dyn.ray_down(P)
-                y, _, _ = G.merge_ray(y, t, y2, t2)
-            return y
-
-        if Pg is not None:
-            y = rays(Pg)
-            hit = ~np.isnan(y)
-            F["heights"][:] = np.where(hit, np.clip(y - bottom, -c.height_clip, c.height_clip), -c.height_clip) / c.height_clip
-            F["height_hit"][:] = hit
-        if Pf is not None:
-            if support is not None:
-                h_ref, info["fan_ref"] = float(support[1]), "support"
+        n_hg = self._hg_n
+        n_fan = self._fan_n
+        need_center = bool(n_fan and support is None)
+        n_tot = n_hg + n_fan + (1 if need_center else 0)
+        P_all = self._P_rays[:n_tot]
+        if n_tot:
+            if self._is_world and G.HAVE_NUMBA:
+                bx, bz = (float(support[0]), float(support[2])) if support is not None else (px, pz)
+                hg_off = self._hg_world_off if n_hg else self._P_rays[:0]
+                fan_off = self._fan_world_off if n_fan else self._P_rays[:0]
+                _fill_rays_world_nb(P_all, n_hg, hg_off, px, py + c.height_up, pz,
+                                    n_fan, fan_off, bx, py + c.fan_up, bz, need_center, py + c.fan_up)
             else:
-                yc = rays(np.array([[pos[0], pos[1] + c.fan_up, pos[2]]]))[0]
-                h_ref, info["fan_ref"] = (float(yc), "below") if not np.isnan(yc) else (float("nan"), "none")
-            y = rays(Pf).reshape(c.fan_dirs, len(steps))
-            first = fan_edges(y, h_ref, steps, c)
-            F["edge_fan"][:] = first / c.fan_max
-            info["edge_fan"] = first
+                off = 0
+                if n_hg:
+                    if self._is_world:
+                        P_all[:n_hg] = pos + self._hg_world_off
+                    else:
+                        P_all[:n_hg] = (pos + (self._hg_gx[..., None] * right + self._hg_gz[..., None] * fwd)).reshape(-1, 3)
+                    P_all[:n_hg, 1] = py + c.height_up
+                    off = n_hg
+                if n_fan:
+                    base = support if support is not None else pos
+                    if self._is_world:
+                        P_all[off:off + n_fan] = base + self._fan_world_off
+                    else:
+                        dirs = self._fan_cos[:, None] * fwd + self._fan_sin[:, None] * right
+                        P_all[off:off + n_fan] = (base + self._fan_steps[None, :, None] * dirs[:, None, :]).reshape(-1, 3)
+                    P_all[off:off + n_fan, 1] = py + c.fan_up
+                    off += n_fan
+                if need_center:
+                    P_all[off, 0] = px
+                    P_all[off, 1] = py + c.fan_up
+                    P_all[off, 2] = pz
+            dyn = None
+            obs = tracker.obs
+            if c.dynamic_geometry and obs is not None and len(obs.body):
+                xcol = P_all[:, 0]
+                zcol = P_all[:, 2]
+                lo_x = min(float(xcol.min()), px)
+                hi_x = max(float(xcol.max()), px)
+                lo_z = min(float(zcol.min()), pz)
+                hi_z = max(float(zcol.max()), pz)
+                dyn = dynamic_triangles(tracker, pos, c.body_radius, ((lo_x, lo_z), (hi_x, hi_z)))
+            y_all, t_all = geo.tris.ray_down(P_all)
+            if dyn is not None and len(dyn):
+                y2, t2 = dyn.ray_down(P_all)
+                y_all, _, _ = G.merge_ray(y_all, t_all, y2, t2)
+            if n_hg:
+                y_hg = y_all[:n_hg]
+                if G.HAVE_NUMBA:
+                    _height_grid_fill_nb(y_hg, bottom, c.height_clip, F["heights"], F["height_hit"])
+                else:
+                    hit = ~np.isnan(y_hg)
+                    F["heights"][:] = np.where(hit, np.clip(y_hg - bottom, -c.height_clip, c.height_clip),
+                                               -c.height_clip) / c.height_clip
+                    F["height_hit"][:] = hit
+            if n_fan:
+                if support is not None:
+                    h_ref, info["fan_ref"] = float(support[1]), "support"
+                else:
+                    yc = float(y_all[n_hg + n_fan])
+                    h_ref, info["fan_ref"] = (yc, "below") if yc == yc else (float("nan"), "none")
+                y_fan = y_all[n_hg:n_hg + n_fan].reshape(c.fan_dirs, self._fan_n_steps)
+                first = fan_edges(y_fan, h_ref, self._fan_steps, c)
+                F["edge_fan"][:] = first / c.fan_max
+                info["edge_fan"] = first
         if c.mesh_edge:
-            q = contact if contact is not None else pos - np.array([0, radius, 0])
+            q = contact if contact is not None else np.array([px, py - radius, pz], np.float64)
             d = geo.edges.distance(q, 12.0)
-            F["edge_mesh"][0] = min(d, 12.0) / 12.0
+            F["edge_mesh"][0] = (d if d < 12.0 else 12.0) / 12.0
             info["edge_mesh"] = d
         if c.contacts:  # f8: one rail query for rail_dist and rails_lr (the same nearest point as rails.closest)
             rq = info["rail_query"] = rail_query(geo.rails, pos, c.rail_radius)
@@ -799,10 +1083,14 @@ class FeatureExtractor:
             rc = geo.rails.closest(pos, c.rail_radius) if len(geo.rails) else None
         if rc is not None:
             F["rail_dist"][0] = (rc["d"] - radius) / c.rail_radius
-            dv = to_frame(rc["q"] - pos, right, fwd)
-            h = math.hypot(dv[0], dv[2])
+            rq_p = rc["q"]
+            dx, dz = float(rq_p[0]) - px, float(rq_p[2]) - pz
+            dv0 = dx * float(right[0]) + dz * float(right[2])
+            dv2 = dx * float(fwd[0]) + dz * float(fwd[2])
+            h = math.hypot(dv0, dv2)
             if h > 1e-9:
-                F["rail_dir"][:] = (dv[0] / h, dv[2] / h)
+                rd = F["rail_dir"]
+                rd[0], rd[1] = dv0 / h, dv2 / h
         else:
             F["rail_dist"][0] = 1.0
 
@@ -824,32 +1112,67 @@ class FeatureExtractor:
         lat = info["lateral_axis"] if "lateral_axis" in info else self._lateral_axis(info, right)
         out = F["pressure"].reshape(PRESSURE_SLOTS, len(PRESSURE_SLOT_FIELDS))
         agg = F["pressure_agg"]
+        n_fric = len(frcp)
+        if n_fric == 0:
+            info["pressure_contacts"], info["pressure_no_normal"] = [], []
+            return
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+        r0, r2 = float(right[0]), float(right[2])
+        f0, f2 = float(fwd[0]), float(fwd[2])
+        lx, ly, lz = float(lat[0]), float(lat[1]), float(lat[2])
         items, no_normal = [], []
-        for it, fc in zip(frcp, fric):
-            p = max(float(it["pressure"]), 0.0)
-            n = np.asarray(fc["lt_normal"], np.float64)
-            h = float(np.linalg.norm(n))
-            if not fc["lt_valid"] or h < 1e-6:
+        fx_sum = fy_sum = fz_sum = p_tot = 0.0
+        for j in range(n_fric):
+            it = frcp[j]
+            fc = fric[j]
+            p = float(it["pressure"])
+            if p < 0.0:
+                p = 0.0
+            p_tot += p
+            if not fc["lt_valid"]:
                 no_normal.append((p, int(fc["partner"])))
                 continue
-            n = n / h
-            if float(n @ (pos - np.asarray(fc["lt_point"], np.float64))) < 0:  # towards the ball centre
-                n = -n
-            items.append((p, n, float(lvl.in_group(int(it["partner"]), G_RAILS))))
+            ltn = fc["lt_normal"]
+            nx, ny, nz = float(ltn[0]), float(ltn[1]), float(ltn[2])
+            h = math.sqrt(nx * nx + ny * ny + nz * nz)
+            if h < 1e-6:
+                no_normal.append((p, int(fc["partner"])))
+                continue
+            nx /= h
+            ny /= h
+            nz /= h
+            ltp = fc["lt_point"]
+            if nx * (px - float(ltp[0])) + ny * (py - float(ltp[1])) + nz * (pz - float(ltp[2])) < 0.0:
+                nx, ny, nz = -nx, -ny, -nz
+            fx_sum += p * nx
+            fy_sum += p * ny
+            fz_sum += p * nz
+            items.append((p, np.array([nx, ny, nz], np.float64), 1.0 if lvl.in_group(int(it["partner"]), G_RAILS) else 0.0))
         info["pressure_contacts"], info["pressure_no_normal"] = items, no_normal
-        items.sort(key=lambda e: -e[0])
-        sq = lambda v: v / (v + c.pressure_scale)
+        if len(items) > 1:
+            items.sort(key=lambda e: -e[0])
+        pscale = c.pressure_scale
         for i, (p, n, rail) in enumerate(items[:PRESSURE_SLOTS]):
-            nf = to_frame(n, right, fwd)
-            out[i] = (1.0, sq(p), nf[0], nf[1], nf[2], float(n @ lat), rail)
+            nx, ny, nz = float(n[0]), float(n[1]), float(n[2])
+            row = out[i]
+            row[0] = 1.0
+            row[1] = p / (p + pscale)
+            row[2] = nx * r0 + nz * r2
+            row[3] = ny
+            row[4] = nx * f0 + nz * f2
+            row[5] = nx * lx + ny * ly + nz * lz
+            row[6] = rail
         if items:
-            f = np.sum([p * n for p, n, _ in items], axis=0)
-            m = float(np.linalg.norm(f))
+            m = math.sqrt(fx_sum * fx_sum + fy_sum * fy_sum + fz_sum * fz_sum)
             if m > 1e-9:
-                agg[1:4] = to_frame(f / m, right, fwd) * sq(m)
+                sc = (m / (m + pscale)) / m
+                agg[1] = (fx_sum * r0 + fz_sum * r2) * sc
+                agg[2] = fy_sum * sc
+                agg[3] = (fx_sum * f0 + fz_sum * f2) * sc
         if items or no_normal:
-            agg[0] = sq(sum(p for p, _, _ in items) + sum(p for p, _ in no_normal))
-            agg[4] = min(len(items) + len(no_normal), 4) / 4
+            agg[0] = p_tot / (p_tot + pscale)
+            tot_n = len(items) + len(no_normal)
+            agg[4] = (tot_n if tot_n < 4 else 4) / 4.0
 
     def _lateral_axis(self, info, right) -> np.ndarray:
         """Horizontal unit vector to the right of the route (the reference line's tangent at the ball, as vel_path);
@@ -869,6 +1192,51 @@ class FeatureExtractor:
         if not pk:
             return
         sc = self.cfg.pickup_scale
+        if hasattr(pk, "items") and hasattr(pk, "collected"):
+            sec = tracker.sector
+            collected = pk.collected
+            n_all = 0
+            n_sec = 0
+            near = []
+            has_pos = pos is not None
+            if has_pos:
+                px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+            for name, kind, it_sec, it_pos in pk.items:
+                if name in collected:
+                    continue
+                n_all += 1
+                if it_sec == sec:
+                    n_sec += 1
+                    if has_pos:
+                        dx = it_pos[0] - px
+                        dy = it_pos[1] - py
+                        dz = it_pos[2] - pz
+                        near.append((math.sqrt(dx * dx + dy * dy + dz * dz), kind, it_pos))
+            F["pickups_left"][0] = n_sec / 5.0
+            F["pickups_left"][1] = n_all / 15.0
+            if not has_pos or not near:
+                return
+            if len(near) > 1:
+                near.sort()
+            out = F["pickups"].reshape(PICKUP_SLOTS, 6)
+            r0, r2 = float(right[0]), float(right[2])
+            f0, f2 = float(fwd[0]), float(fwd[2])
+            for j, (d, kind, p) in enumerate(near[:PICKUP_SLOTS]):
+                dx = p[0] - px
+                dy = p[1] - py
+                dz = p[2] - pz
+                o0 = (dx * r0 + dz * r2) / sc
+                o1 = dy / sc
+                o2 = (dx * f0 + dz * f2) / sc
+                out[j, 0] = 1.0
+                out[j, 1] = 1.0 if kind == "life" else 0.0
+                out[j, 2] = -3.0 if o0 < -3.0 else (3.0 if o0 > 3.0 else o0)
+                out[j, 3] = -3.0 if o1 < -3.0 else (3.0 if o1 > 3.0 else o1)
+                out[j, 4] = -3.0 if o2 < -3.0 else (3.0 if o2 > 3.0 else o2)
+                ds = d / sc
+                out[j, 5] = 3.0 if ds > 3.0 else ds
+            info["pickup_dist"] = near[0][0]
+            return
         F["pickups_left"][0] = len(pk.present(tracker.sector)) / 5
         F["pickups_left"][1] = len(pk.present()) / 15
         if pos is None:
@@ -921,31 +1289,54 @@ class FeatureExtractor:
         F["rails_lr"][:], info["rails_lr"] = rail_sides(rails, pos, radius, lat, right, fwd, c.rail_radius, q)
 
     def _bodies(self, tracker, F, pos, vel, right, fwd):
+        body = tracker.obs.body
+        if len(body) == 0:
+            return
         c = self.cfg
         lvl = tracker.level
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+        vx, vy, vz = float(vel[0]), float(vel[1]), float(vel[2])
+        r2 = c.body_radius * c.body_radius
         rows = []
-        for b in tracker.obs.body:
+        for b in body:
             ck = int(b["ckid"])
             if lvl.in_group(ck, G_STOPPER):
                 continue
-            d = np.asarray(b["pos"], np.float64) - pos
-            dist = float(np.linalg.norm(d))
-            if dist <= c.body_radius:
-                rows.append((dist, d, np.asarray(b["speed"], np.float64) - vel))
-        rows.sort(key=lambda r: r[0])
+            bp = b["pos"]
+            dx = float(bp[0]) - px
+            dy = float(bp[1]) - py
+            dz = float(bp[2]) - pz
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= r2:
+                bs = b["speed"]
+                rows.append((math.sqrt(d2), dx, dy, dz, float(bs[0]) - vx, float(bs[1]) - vy, float(bs[2]) - vz))
+        if not rows:
+            return
+        if len(rows) > 1:
+            rows.sort(key=lambda r: r[0])
         out = F["bodies"].reshape(c.bodies, 7)
-        for i, (dist, d, rv) in enumerate(rows[:c.bodies]):
-            out[i, 0] = 1
-            out[i, 1:4] = to_frame(d, right, fwd) / c.pos_scale
-            out[i, 4:7] = to_frame(rv, right, fwd) / c.vel_scale
+        r0, r2_ = float(right[0]), float(right[2])
+        f0, f2 = float(fwd[0]), float(fwd[2])
+        ps, vs = c.pos_scale, c.vel_scale
+        for i, (_, dx, dy, dz, rvx, rvy, rvz) in enumerate(rows[:c.bodies]):
+            row = out[i]
+            row[0] = 1.0
+            row[1] = (dx * r0 + dz * r2_) / ps
+            row[2] = dy / ps
+            row[3] = (dx * f0 + dz * f2) / ps
+            row[4] = (rvx * r0 + rvz * r2_) / vs
+            row[5] = rvy / vs
+            row[6] = (rvx * f0 + rvz * f2) / vs
 
     def _depth_margin(self, tracker, pos) -> float:
         """Height of the ball centre above the highest death box under it (state-spec.md 2.7)."""
         best = None
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
         for _ck, lo, hi in tracker.level.depth:
-            if lo[0] <= pos[0] <= hi[0] and lo[2] <= pos[2] <= hi[2]:
-                m = pos[1] - float(hi[1])
-                best = m if best is None else min(best, m)
+            if lo[0] <= px <= hi[0] and lo[2] <= pz <= hi[2]:
+                m = py - float(hi[1])
+                if best is None or m < best:
+                    best = m
         return best if best is not None else 20 * self.cfg.pos_scale
 
 
@@ -1050,12 +1441,18 @@ def fan_edges(y, h_ref: float, steps, cfg: FeatureConfig) -> np.ndarray:
     "contact" (f3): no hit, or lower than h_ref by more than fan_drop (reads long gentle descents as edges).
     Directions without an edge get fan_max."""
     y = np.asarray(y, np.float64)
-    if cfg.fan_rule == "contact":
-        drop = np.isnan(y) | (y < h_ref - cfg.fan_drop)
-    elif cfg.fan_rule == "step":
+    if cfg.fan_rule == "step":
+        if G.HAVE_NUMBA:
+            st = steps if isinstance(steps, np.ndarray) and steps.dtype == np.float64 else np.asarray(steps, np.float64)
+            return _fan_edges_nb(y, float(h_ref), st, float(cfg.fan_max), True, float(cfg.fan_step_drop))
         prev = np.concatenate([np.full((len(y), 1), h_ref), y[:, :-1]], 1)
         with np.errstate(invalid="ignore"):
             drop = np.isnan(y) | (prev - y > cfg.fan_step_drop)
+    elif cfg.fan_rule == "contact":
+        if G.HAVE_NUMBA:
+            st = steps if isinstance(steps, np.ndarray) and steps.dtype == np.float64 else np.asarray(steps, np.float64)
+            return _fan_edges_nb(y, float(h_ref), st, float(cfg.fan_max), False, float(cfg.fan_drop))
+        drop = np.isnan(y) | (y < h_ref - cfg.fan_drop)
     else:
         raise ValueError(f"unknown fan_rule {cfg.fan_rule!r}")
     return np.where(drop.any(1), np.asarray(steps)[np.argmax(drop, 1)], cfg.fan_max)

@@ -11,6 +11,7 @@ All functions use float64.
 """
 from __future__ import annotations
 
+import math
 import os
 
 import numpy as np
@@ -50,10 +51,110 @@ def body_to_world(v, pos, q, q_cfo, shift) -> np.ndarray:
     return (v @ Rc.T + np.asarray(shift, np.float64)) @ R.T + np.asarray(pos, np.float64)
 
 
+def _closest_point_triangles_nb(px, py, pz, A, B, C):
+    """Compiled Ericson 5.1.5 closest point on each of N triangles (exact float64 arithmetic and branch order)."""
+    n = A.shape[0]
+    Q = np.empty((n, 3), np.float64)
+    reg = np.empty(n, np.int64)
+    for i in range(n):
+        ax = A[i, 0]
+        ay = A[i, 1]
+        az = A[i, 2]
+        bx = B[i, 0]
+        by = B[i, 1]
+        bz = B[i, 2]
+        cx = C[i, 0]
+        cy = C[i, 1]
+        cz = C[i, 2]
+        abx = bx - ax
+        aby = by - ay
+        abz = bz - az
+        acx = cx - ax
+        acy = cy - ay
+        acz = cz - az
+        apx = px - ax
+        apy = py - ay
+        apz = pz - az
+        d1 = (abx * apx + aby * apy) + abz * apz
+        d2 = (acx * apx + acy * apy) + acz * apz
+        if d1 <= 0.0 and d2 <= 0.0:
+            Q[i, 0] = ax
+            Q[i, 1] = ay
+            Q[i, 2] = az
+            reg[i] = 0
+            continue
+        bpx = px - bx
+        bpy = py - by
+        bpz = pz - bz
+        d3 = (abx * bpx + aby * bpy) + abz * bpz
+        d4 = (acx * bpx + acy * bpy) + acz * bpz
+        if d3 >= 0.0 and d4 <= d3:
+            Q[i, 0] = bx
+            Q[i, 1] = by
+            Q[i, 2] = bz
+            reg[i] = 0
+            continue
+        cpx = px - cx
+        cpy = py - cy
+        cpz = pz - cz
+        d5 = (abx * cpx + aby * cpy) + abz * cpz
+        d6 = (acx * cpx + acy * cpy) + acz * cpz
+        if d6 >= 0.0 and d5 <= d6:
+            Q[i, 0] = cx
+            Q[i, 1] = cy
+            Q[i, 2] = cz
+            reg[i] = 0
+            continue
+        vc = d1 * d4 - d3 * d2
+        if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+            den_t = d1 - d3
+            t = d1 / (1.0 if den_t == 0.0 else den_t)
+            Q[i, 0] = ax + abx * t
+            Q[i, 1] = ay + aby * t
+            Q[i, 2] = az + abz * t
+            reg[i] = 1
+            continue
+        vb = d5 * d2 - d1 * d6
+        if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+            den_t = d2 - d6
+            t = d2 / (1.0 if den_t == 0.0 else den_t)
+            Q[i, 0] = ax + acx * t
+            Q[i, 1] = ay + acy * t
+            Q[i, 2] = az + acz * t
+            reg[i] = 1
+            continue
+        va = d3 * d6 - d5 * d4
+        d43 = d4 - d3
+        d56 = d5 - d6
+        if va <= 0.0 and d43 >= 0.0 and d56 >= 0.0:
+            den_t = d43 + d56
+            t = d43 / (1.0 if den_t == 0.0 else den_t)
+            Q[i, 0] = bx + (cx - bx) * t
+            Q[i, 1] = by + (cy - by) * t
+            Q[i, 2] = bz + (cz - bz) * t
+            reg[i] = 1
+            continue
+        den = va + vb + vc
+        if abs(den) < 1e-300:
+            den = 1e-300
+        v = vb / den
+        w = vc / den
+        Q[i, 0] = ax + abx * v + acx * w
+        Q[i, 1] = ay + aby * v + acy * w
+        Q[i, 2] = az + abz * v + acz * w
+        reg[i] = 2
+    return Q, reg
+
+
 def closest_point_triangles(p, A, B, C):
     """Closest point on each of N triangles to p (Ericson 5.1.5). Returns (Q (N,3), region) with
     region 2 = face, 1 = edge, 0 = vertex."""
     p = np.asarray(p, np.float64)
+    if HAVE_NUMBA:
+        A64 = np.asarray(A, np.float64)
+        B64 = np.asarray(B, np.float64)
+        C64 = np.asarray(C, np.float64)
+        return _closest_point_triangles_nb(float(p[0]), float(p[1]), float(p[2]), A64, B64, C64)
     ab, ac, ap = B - A, C - A, p - A
     d1, d2 = (ab * ap).sum(1), (ac * ap).sum(1)
     bp = p - B
@@ -261,9 +362,174 @@ def _ray_down_grid(P, ox, oz, cell, nx, nz, start, items, A, B, C, eps):
     return y, tri
 
 
+def _candidates_grid(px, py, pz, r, ox, oz, cell, nx, nz, start, items, lo, hi):
+    """TriangleSet.candidates over Grid2D: sorted distinct triangle indices overlapping [p - r, p + r]."""
+    c0x = max(int(math.floor((px - r - ox) / cell)), 0)
+    c0z = max(int(math.floor((pz - r - oz) / cell)), 0)
+    c1x = min(int(math.floor((px + r - ox) / cell)), nx - 1)
+    c1z = min(int(math.floor((pz + r - oz) / cell)), nz - 1)
+    if c1x < c0x or c1z < c0z:
+        return np.zeros(0, np.int64)
+    n = 0
+    for ix in range(c0x, c1x + 1):
+        for iz in range(c0z, c1z + 1):
+            c = ix * nz + iz
+            n += start[c + 1] - start[c]
+    if n == 0:
+        return np.zeros(0, np.int64)
+    ylo = py - r
+    yhi = py + r
+    out = np.empty(n, np.int64)
+    k = 0
+    for ix in range(c0x, c1x + 1):
+        for iz in range(c0z, c1z + 1):
+            c = ix * nz + iz
+            for j in range(start[c], start[c + 1]):
+                t = items[j]
+                if lo[t, 1] <= yhi and hi[t, 1] >= ylo:
+                    out[k] = t
+                    k += 1
+    if k == 0:
+        return np.zeros(0, np.int64)
+    sub = out[:k]
+    sub.sort()
+    m = 1
+    for j in range(1, k):
+        if sub[j] != sub[m - 1]:
+            sub[m] = sub[j]
+            m += 1
+    return sub[:m].copy()
+
+
+def _boundary_min_dist_grid(qx, qy, qz, r, ox, oz, cell, nx, nz, start, items, S0, S1):
+    """Minimum distance from q to any boundary segment in cells overlapping [q_xz - r, q_xz + r]."""
+    c0x = max(int(math.floor((qx - r - ox) / cell)), 0)
+    c0z = max(int(math.floor((qz - r - oz) / cell)), 0)
+    c1x = min(int(math.floor((qx + r - ox) / cell)), nx - 1)
+    c1z = min(int(math.floor((qz + r - oz) / cell)), nz - 1)
+    if c1x < c0x or c1z < c0z:
+        return math.inf
+    best2 = math.inf
+    found = False
+    for ix in range(c0x, c1x + 1):
+        for iz in range(c0z, c1z + 1):
+            c = ix * nz + iz
+            for j in range(start[c], start[c + 1]):
+                t = items[j]
+                s0x = S0[t, 0]
+                s0y = S0[t, 1]
+                s0z = S0[t, 2]
+                dx = S1[t, 0] - s0x
+                dy = S1[t, 1] - s0y
+                dz = S1[t, 2] - s0z
+                L2 = (dx * dx + dy * dy) + dz * dz
+                dot = ((qx - s0x) * dx + (qy - s0y) * dy) + (qz - s0z) * dz
+                u = dot / (1.0 if L2 == 0.0 else L2)
+                if u < 0.0:
+                    u = 0.0
+                elif u > 1.0:
+                    u = 1.0
+                ex = qx - (s0x + dx * u)
+                ey = qy - (s0y + dy * u)
+                ez = qz - (s0z + dz * u)
+                d2 = (ex * ex + ey * ey) + ez * ez
+                if not found or d2 < best2:
+                    best2 = d2
+                    found = True
+    return math.sqrt(best2) if found else math.inf
+
+
+def _ray_down_grid_packed(P, ox, oz, cell, nx, nz, start, items, R):
+    """TriangleSet.ray_down using precomputed triangle edge data R and non-vertical CSR cell lists."""
+    M = P.shape[0]
+    y = np.full(M, np.nan)
+    tri = np.full(M, -1, np.int64)
+    for i in range(M):
+        x = P[i, 0]
+        z = P[i, 2]
+        cx = int(math.floor((x - ox) / cell))
+        cz = int(math.floor((z - oz) / cell))
+        if cx < 0 or cx >= nx or cz < 0 or cz >= nz:
+            continue
+        c = cx * nz + cz
+        py_lim = P[i, 1] + 1e-9
+        best = 0.0
+        bt = -1
+        for j in range(start[c], start[c + 1]):
+            t = items[j]
+            if x < R[t, 10] or x > R[t, 11] or z < R[t, 12] or z > R[t, 13]:
+                continue
+            px = x - R[t, 0]
+            pz = z - R[t, 1]
+            det = R[t, 6]
+            u = (px * R[t, 5] - R[t, 4] * pz) / det
+            if u < -1e-9:
+                continue
+            v = (R[t, 2] * pz - px * R[t, 3]) / det
+            if v < -1e-9 or u + v > 1.0 + 1e-9:
+                continue
+            hy = R[t, 7] + u * R[t, 8] + v * R[t, 9]
+            if not (hy <= py_lim):
+                continue
+            if bt < 0 or hy >= best:
+                best = hy
+                bt = t
+        if bt >= 0:
+            y[i] = best
+            tri[i] = bt
+    return y, tri
+
+
+def _ray_down_nogrid(P, A, B, C, eps):
+    """TriangleSet.ray_down without a grid (small dynamic triangle sets)."""
+    M = P.shape[0]
+    N = A.shape[0]
+    y = np.full(M, np.nan)
+    tri = np.full(M, -1, np.int64)
+    for i in range(M):
+        x = P[i, 0]
+        z = P[i, 2]
+        py_lim = P[i, 1] + 1e-9
+        best = 0.0
+        bt = -1
+        for t in range(N):
+            x0 = A[t, 0]
+            z0 = A[t, 2]
+            e1x = B[t, 0] - x0
+            e1z = B[t, 2] - z0
+            e2x = C[t, 0] - x0
+            e2z = C[t, 2] - z0
+            det = e1x * e2z - e2x * e1z
+            if not abs(det) > eps:
+                continue
+            px = x - x0
+            pz = z - z0
+            u = (px * e2z - e2x * pz) / det
+            if u < -1e-9:
+                continue
+            v = (e1x * pz - px * e1z) / det
+            if v < -1e-9 or u + v > 1.0 + 1e-9:
+                continue
+            hy = A[t, 1] + u * (B[t, 1] - A[t, 1]) + v * (C[t, 1] - A[t, 1])
+            if not (hy <= py_lim):
+                continue
+            if bt < 0 or hy >= best:
+                best = hy
+                bt = t
+        if bt >= 0:
+            y[i] = best
+            tri[i] = bt
+    return y, tri
+
+
 if HAVE_NUMBA:
+    _closest_point_triangles_nb = numba.njit(cache=True, nogil=True)(_closest_point_triangles_nb)
     _ray_down_grid = numba.njit(cache=True, nogil=True)(_ray_down_grid)
+    _ray_down_grid_packed = numba.njit(cache=True, nogil=True)(_ray_down_grid_packed)
+    _ray_down_nogrid = numba.njit(cache=True, nogil=True)(_ray_down_nogrid)
     _query_box_grid = numba.njit(cache=True, nogil=True)(_query_box_grid)
+    _candidates_grid = numba.njit(cache=True, nogil=True)(_candidates_grid)
+    _boundary_min_dist_grid = numba.njit(cache=True, nogil=True)(_boundary_min_dist_grid)
 
 
 class TriangleSet:
@@ -300,11 +566,57 @@ class TriangleSet:
             return cls(z, z, z, np.zeros(0, np.int64), grid_cell)
         return cls(np.concatenate(A), np.concatenate(B), np.concatenate(C), np.concatenate(O), grid_cell)
 
+    def _ray_cache(self):
+        c = getattr(self, "_rcache", None)
+        if c is not None:
+            return c
+        A, B, C = self.A, self.B, self.C
+        n = len(A)
+        R = np.empty((n, 14), np.float64)
+        R[:, 0] = A[:, 0]
+        R[:, 1] = A[:, 2]
+        R[:, 2] = B[:, 0] - A[:, 0]
+        R[:, 3] = B[:, 2] - A[:, 2]
+        R[:, 4] = C[:, 0] - A[:, 0]
+        R[:, 5] = C[:, 2] - A[:, 2]
+        R[:, 6] = R[:, 2] * R[:, 5] - R[:, 4] * R[:, 3]
+        R[:, 7] = A[:, 1]
+        R[:, 8] = B[:, 1] - A[:, 1]
+        R[:, 9] = C[:, 1] - A[:, 1]
+        span = np.maximum(self.hi[:, 0] - self.lo[:, 0], self.hi[:, 2] - self.lo[:, 2])
+        pad = 1e-6 * span + 1e-6
+        R[:, 10] = self.lo[:, 0] - pad
+        R[:, 11] = self.hi[:, 0] + pad
+        R[:, 12] = self.lo[:, 2] - pad
+        R[:, 13] = self.hi[:, 2] + pad
+        ok = np.abs(R[:, 6]) > 1e-9
+        g = self.grid
+        s0 = g._start64()
+        it0 = g._items64()
+        keep = ok[it0]
+        if keep.all():
+            rs, rit = s0, it0
+        else:
+            rit = np.ascontiguousarray(it0[keep], np.int64)
+            # map old CSR boundaries to filtered item indices
+            cs = np.empty(len(it0) + 1, np.int64)
+            cs[0] = 0
+            np.cumsum(keep, out=cs[1:])
+            rs = np.ascontiguousarray(cs[s0], np.int64)
+        self._rcache = (rs, rit, R)
+        return self._rcache
+
     def candidates(self, p, r) -> np.ndarray:
         p = np.asarray(p, np.float64)
         if self.grid is None:
             m = np.all((self.lo <= p + r) & (self.hi >= p - r), axis=1)
             return np.flatnonzero(m)
+        if HAVE_NUMBA:
+            g = self.grid
+            return _candidates_grid(float(p[0]), float(p[1]), float(p[2]), float(r),
+                                    float(g.origin[0]), float(g.origin[1]), g.cell,
+                                    int(g.shape[0]), int(g.shape[1]),
+                                    g._start64(), g._items64(), self.lo, self.hi)
         idx = self.grid.query_box(p[[0, 2]] - r, p[[0, 2]] + r)
         if len(idx):
             m = (self.lo[idx, 1] <= p[1] + r) & (self.hi[idx, 1] >= p[1] - r)
@@ -328,14 +640,17 @@ class TriangleSet:
         """Highest hit at or below each P (vertical rays). Returns (y (M,), tri (M,)); nan / -1 = miss."""
         P = np.asarray(P, np.float64).reshape(-1, 3)
         M = len(P)
+        if len(self.A) == 0 or M == 0:
+            return np.full(M, np.nan), np.full(M, -1, np.int64)
+        if HAVE_NUMBA and owner_mask is None:
+            if self.grid is not None:
+                g = self.grid
+                rs, rit, R = self._ray_cache()
+                return _ray_down_grid_packed(P, float(g.origin[0]), float(g.origin[1]), g.cell,
+                                             int(g.shape[0]), int(g.shape[1]), rs, rit, R)
+            return _ray_down_nogrid(P, self.A, self.B, self.C, 1e-9)
         y = np.full(M, np.nan)
         tri = np.full(M, -1, np.int64)
-        if len(self.A) == 0 or M == 0:
-            return y, tri
-        if HAVE_NUMBA and owner_mask is None and self.grid is not None:
-            g = self.grid
-            return _ray_down_grid(P, float(g.origin[0]), float(g.origin[1]), g.cell, int(g.shape[0]), int(g.shape[1]),
-                                  g._start64(), g._items64(), self.A, self.B, self.C, 1e-9)
         if self.grid is None:
             pi = np.repeat(np.arange(M), len(self.A))
             ti = np.tile(np.arange(len(self.A)), M)
@@ -395,6 +710,12 @@ class BoundaryEdges:
         if self.grid is None:
             return float("inf")
         q = np.asarray(q, np.float64)
+        if HAVE_NUMBA:
+            g = self.grid
+            return float(_boundary_min_dist_grid(float(q[0]), float(q[1]), float(q[2]), float(r),
+                                                 float(g.origin[0]), float(g.origin[1]), g.cell,
+                                                 int(g.shape[0]), int(g.shape[1]),
+                                                 g._start64(), g._items64(), self.S0, self.S1))
         idx = self.grid.query_box(q[[0, 2]] - r, q[[0, 2]] + r)
         if len(idx) == 0:
             return float("inf")

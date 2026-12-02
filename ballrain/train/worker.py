@@ -25,7 +25,10 @@ directory is about 1.8 MB, mostly level.msg); prune="none" keeps everything (eva
 """
 from __future__ import annotations
 
+import ctypes
 import json
+import math
+import os
 import queue
 import shutil
 import time
@@ -40,6 +43,76 @@ from ..branch_rules import DEFAULT_RULES
 
 KEEP_FILES_SUFFIX = (".json", ".tas")
 KEEP_FILES = ("events.txt", "trace.txt")
+
+try:
+    if os.environ.get("BALLRAIN_NO_NUMBA"):
+        raise ImportError("disabled")
+    import numba as _numba
+    _HAVE_NUMBA = True
+except ImportError:  # pragma: no cover
+    _numba = None
+    _HAVE_NUMBA = False
+
+
+def _norm_1d_nb(x32, mean32, inv32, m64, i64, k, clip, out):
+    c32 = np.float32(clip)
+    nc32 = np.float32(-clip)
+    for j in range(k):
+        v = (float(x32[j]) - m64[j]) * i64[j]
+        if v < -clip:
+            v = -clip
+        elif v > clip:
+            v = clip
+        out[j] = np.float32(v)
+    for j in range(k, x32.shape[0]):
+        v32 = (x32[j] - mean32[j]) * inv32[j]
+        if v32 < nc32:
+            v32 = nc32
+        elif v32 > c32:
+            v32 = c32
+        out[j] = v32
+
+
+if _HAVE_NUMBA:
+    _norm_1d_nb = _numba.njit(cache=True, nogil=True)(_norm_1d_nb)
+
+
+def _limit_blas_threads(n: int = 1) -> None:
+    """Best-effort cap on OpenBLAS/MKL worker threads inside rollout worker processes.
+    Prevents 12-58 worker processes from spawning N_cores BLAS threads each on batch=1 matmuls."""
+    for env_k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(env_k, str(n))
+    try:
+        import threadpoolctl  # type: ignore
+        threadpoolctl.threadpool_limits(limits=n)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        np_dir = Path(np.__file__).parent
+        cands = []
+        for d in (np_dir.parent / "numpy.libs", np_dir / ".dylibs", np_dir):
+            if d.is_dir():
+                cands.extend(d.glob("*openblas*"))
+                cands.extend(d.glob("*mkl_rt*"))
+        for p in cands:
+            if p.suffix.lower() not in (".dll", ".so", ".dylib") and ".so." not in p.name:
+                continue
+            try:
+                lib = ctypes.CDLL(str(p))
+            except OSError:
+                continue
+            for fn in ("scipy_openblas_set_num_threads64_", "scipy_openblas_set_num_threads",
+                       "openblas_set_num_threads", "MKL_Set_Num_Threads"):
+                setter = getattr(lib, fn, None)
+                if setter is not None:
+                    try:
+                        setter.argtypes = [ctypes.c_int]
+                        setter(int(n))
+                    except Exception:  # noqa: BLE001
+                        pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 @dataclass
@@ -431,6 +504,7 @@ class Worker:
         import torch
         from .ppo import ActorCritic
         torch.set_num_threads(1)
+        _limit_blas_threads(1)
         self.torch = torch
         self.spec = spec
         self.ctrl_q, self.data_q = ctrl_q, data_q
@@ -449,13 +523,14 @@ class Worker:
         self.model = ActorCritic(self.env.observation_space.shape[0], self.env.action_space.n, spec.hidden,
                                  spec.activation, spec.actor_heads)
         self.model.eval()
-        # the per-step policy in numpy (ppo.NumpyPolicy; BALLRAIN_TORCH_POLICY=1 keeps torch), refreshed with the weights
-        import os as _os
+        # the per-step policy in numpy (ppo.NumpyPolicy; BALLRAIN_TORCH_POLICY=1 keeps torch), refreshed with weights
         from .ppo import NumpyPolicy
-        self.np_policy = None if _os.environ.get("BALLRAIN_TORCH_POLICY") else NumpyPolicy(self.model)
+        self.np_policy = None if os.environ.get("BALLRAIN_TORCH_POLICY") else NumpyPolicy(self.model)
         self._act_rng = np.random.default_rng(spec.seed + 7919)
         self.version = -1
         self.rms = None
+        self._rms_cache = None  # (rms_ref, count, mean32, inv32, mean64_k, inv64_k, k)
+        self._x_buf = np.empty(self.env.observation_space.shape[0], np.float32)
         self.stop = False
         self._worker_uid = uuid.uuid4().hex[:16]
         self._chunk_seq = 0
@@ -923,9 +998,40 @@ class Worker:
         buf["start_ref"][t] = ref[1]
         buf["past_cp"][t] = past_cp
 
+    def _norm(self, obs: np.ndarray, clip: float = 10.0) -> np.ndarray:
+        """Cached-stats observation normalisation matching ppo.normalize(obs, self.rms, clip) bit-for-bit,
+        including exact float64 computation on prefix columns :4 (valid + ball_type[3])."""
+        rms = self.rms
+        c = self._rms_cache
+        cnt = rms.get("count")
+        if c is None or c[0] is not rms or c[1] != cnt:
+            mean64 = np.asarray(rms["mean"], np.float64)
+            inv_std64 = 1.0 / np.sqrt(np.asarray(rms["var"], np.float64) + 1e-8)
+            k = min(4, mean64.shape[-1])
+            c = (rms, cnt, mean64.astype(np.float32), inv_std64.astype(np.float32),
+                 mean64[:k].copy(), inv_std64[:k].copy(), k)
+            self._rms_cache = c
+        _, _, mean32, inv32, m64, i64, k = c
+        x32 = obs if (isinstance(obs, np.ndarray) and obs.dtype == np.float32) else np.asarray(obs, np.float32)
+        out = self._x_buf
+        if _HAVE_NUMBA and isinstance(obs, np.ndarray) and obs.dtype == np.float32:
+            _norm_1d_nb(x32, mean32, inv32, m64, i64, k, float(clip), out)
+            return out
+        np.subtract(x32, mean32, out=out)
+        np.multiply(out, inv32, out=out)
+        np.clip(out, -clip, clip, out=out)
+        if k > 0:
+            for j in range(k):
+                v = (float(obs[j]) - float(m64[j])) * float(i64[j])
+                if v < -clip:
+                    v = -clip
+                elif v > clip:
+                    v = clip
+                out[j] = np.float32(v)
+        return out
+
     # ---------------------------------------------------------------------------------------- loop
     def run(self):
-        from .ppo import normalize
         sp = self.spec
         self._drain(block=True)
         if self.stop:
@@ -938,6 +1044,12 @@ class Worker:
         stall_all = int(1000 * sp.stall_s / sp.env.delta_ms)
         stall_rsp = int(1000 * (sp.respawn_stall_s or sp.stall_s) / sp.env.delta_ms)
         stall_max = int(1000 * sp.stall_max_s / sp.env.delta_ms)
+        wd = getattr(sp, "window_death", None)
+        has_slow_fail = bool(getattr(sp, "slow_fail", None))
+        has_split = bool(sp.split_k or has_slow_fail)
+        has_zone_wall = bool(sp.zones or sp.wall_push_rate)
+        has_probes_gates = bool(sp.route_probes or sp.gates)
+        has_rail_gate = bool(getattr(sp, "rail_gate", None))
         while not self.stop:
             T = sp.chunk
             # "obs" (the normalised rows) is not sent: the learner normalises "raw" with its own statistics and only
@@ -955,7 +1067,7 @@ class Worker:
             frames = 0
             t = 0
             while t < T:
-                x = normalize(obs, self.rms)
+                x = self._norm(obs)
                 if self.np_policy is not None:
                     a, logp, v = self.np_policy.act(x, self._act_rng)
                 else:
@@ -987,7 +1099,6 @@ class Worker:
                     continue
                 frames += int(info2.get("frames_done", f0)) - f0
                 past_cp = ep.max_sector > ep.d["start_sector"]  # before this step: the sector the row was observed in
-                wd = getattr(sp, "window_death", None)
                 wd_hit = False
                 if wd:
                     r, wterms, wd_hit = window_death_adjust(wd, term, info2.get("episode_end"), s_before, r,
@@ -996,7 +1107,7 @@ class Worker:
                         info2["reward_terms"] = wterms
                         ep.d["window_death"] = 1
                 ep.step(a, r, info2, self.fx_info)
-                if (sp.zones or sp.wall_push_rate) and not term and self.env.session is not None:
+                if has_zone_wall and not term and self.env.session is not None:
                     sh = self._zone_wall(ep, a, s_before, int(info2.get("frames_done", f0)) - f0)
                     if sh:
                         r += sh
@@ -1005,8 +1116,8 @@ class Worker:
                 if zone_failed:  # a "terminal" zone fired: the life ends here as a failure
                     term, trunc = True, False
                 slow_failed = False
-                if (sp.split_k or getattr(sp, "slow_fail", None)) and (int(info2.get("sector") or 0) > ep.max_sector_seen
-                                                                       or info2.get("episode_end") == "LevelFinish"):
+                if has_split and (int(info2.get("sector") or 0) > ep.max_sector_seen
+                                  or info2.get("episode_end") == "LevelFinish"):
                     sb = self._split_bonus(ep, info2, info2.get("episode_end") == "LevelFinish")
                     if sb:
                         r += sb
@@ -1020,7 +1131,7 @@ class Worker:
                         slow_failed = True
                         term, trunc = True, False
                 ep.max_sector_seen = max(ep.max_sector_seen, int(info2.get("sector") or 0))
-                if (sp.route_probes or sp.gates) and self.env.session is not None:
+                if has_probes_gates and self.env.session is not None:
                     o = self.env.session.tracker.obs
                     if o is not None and o.ball is not None and bool(o.ball["found"]):
                         bpos = np.asarray(o.ball["pos"], np.float64)
@@ -1057,7 +1168,7 @@ class Worker:
                     win = stall_rsp if ep.d["kind"] == "respawn" else stall_all
                     since = stall_age(ep, ef, odometer, branch, speed, sp.stall_progress,
                                       sp.stall_speed, stall_max, win, self.env.branch_rules)
-                    if self._gate_hit(ep, s, info2):
+                    if has_rail_gate and self._gate_hit(ep, s, info2):
                         trunc, end = True, "gate_truncate"
                     elif ep.d["cap_frames"] is not None and ef >= ep.d["cap_frames"]:
                         trunc, end = True, "cap"
@@ -1077,7 +1188,7 @@ class Worker:
                         if wb is not None and wb not in ep.wd_bins:
                             ep.wd_bins.add(wb)
                             self._wd_boot[wb] = window_death_ema(self._wd_boot.get(wb), (self.np_policy or self.model).value(
-                                normalize(obs2, self.rms)), float(wd.get("ema", 0.05)))
+                                self._norm(obs2)), float(wd.get("ema", 0.05)))
                 buf["raw"][t] = obs
                 buf["episode_id"][t] = ep.id
                 if sp.start_tags:
@@ -1089,7 +1200,7 @@ class Worker:
                     if wd_hit:
                         buf["trunc_values"][t] = window_death_boot(self._wd_boot, window_death_bin(wd, s_before), float(v))
                     else:
-                        buf["trunc_values"][t] = (self.np_policy or self.model).value(normalize(obs2, self.rms))
+                        buf["trunc_values"][t] = (self.np_policy or self.model).value(self._norm(obs2))
                 if term or trunc:
                     buf["end_reasons"][t] = end or "truncated"
                 t += 1
@@ -1105,7 +1216,7 @@ class Worker:
                     self._split_start(ep, info)
                 else:
                     obs, info = obs2, info2
-            buf["last_value"] = (self.np_policy or self.model).value(normalize(obs, self.rms))
+            buf["last_value"] = (self.np_policy or self.model).value(self._norm(obs))
             buf.update(wid=sp.wid, copy=sp.copy, version=version, episodes=episodes, runs=self.pending_runs,
                        backend=getattr(sp.env, "backend", "retail"),
                        worker_uid=self._worker_uid, chunk_seq=self._chunk_seq,

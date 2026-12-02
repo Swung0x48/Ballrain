@@ -30,6 +30,7 @@ is silent, and the C++ side must match them (they are also listed in docs/observ
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import struct
 from dataclasses import dataclass, field
 
@@ -102,6 +103,7 @@ for _c, _n in EVENT_NAMES.items():
     setattr(Ev, _n, _c)
 
 
+@lru_cache(maxsize=64)
 def event_mask(*events) -> int:
     """64-bit stop mask from event codes or names."""
     m = 0
@@ -348,8 +350,51 @@ class Observation:
         return [int(c) for c in self.events["code"]]
 
     def has_event(self, *names_or_codes) -> bool:
+        if len(self.events) == 0:
+            return False
         want = {EVENT_CODES[e] if isinstance(e, str) else int(e) for e in names_or_codes}
         return any(int(c) in want for c in self.events["code"])
+
+
+_TAG_TIME = fourcc("TIME")
+_TAG_BALL = fourcc("BALL")
+_TAG_CAMS = fourcc("CAMS")
+_TAG_GLCT = fourcc("GLCT")
+_TAG_SCOR = fourcc("SCOR")
+_TAG_SREN = fourcc("SREN")
+_TAG_HASH = fourcc("HASH")
+_TAG_FRIC = fourcc("FRIC")
+_TAG_FRCP = fourcc("FRCP")
+_TAG_MIND = fourcc("MIND")
+_TAG_BODY = fourcc("BODY")
+_TAG_EVTS = fourcc("EVTS")
+_TAG_WTCH = fourcc("WTCH")
+_TAG_TRAC = fourcc("TRAC")
+_TAG_ARRS = fourcc("ARRS")
+_TAG_PHYS = fourcc("PHYS")
+
+_U16 = struct.Struct("<H")
+_U32 = struct.Struct("<I")
+
+_EMPTY_FRIC = np.zeros(0, FRIC_DT)
+_EMPTY_FRCP = np.zeros(0, FRCP_DT)
+_EMPTY_MIND = np.zeros(0, MIND_DT)
+_EMPTY_BODY = np.zeros(0, BODY_DT)
+_EMPTY_EVTS = np.zeros(0, EVT_DT)
+_EMPTY_WTCH = np.zeros(0, WTCH_DT)
+_EMPTY_PHYS = np.zeros(0, "<u4")
+_EMPTY_TRAC = np.zeros(0, TRAC_DT)
+
+_TIME_SZ = TIME_DT.itemsize
+_TIME_EXT_MIN = _TIME_SZ + TIME_EXT_DT.itemsize
+_BALL_SZ = BALL_DT.itemsize
+_CAMS_SZ = CAMS_DT.itemsize
+_GLCT_SZ = GLCT_DT.itemsize
+_SCOR_SZ = SCOR_DT.itemsize
+_SCOR_EXT_MIN = _SCOR_SZ + SCOR_EXT_DT.itemsize
+_SREN_SZ = SREN_DT.itemsize
+_SREN_EXT_MIN = _SREN_SZ + SREN_EXT_DT.itemsize
+_HASH_SZ = HASH_DT.itemsize
 
 
 def _parse_fixed(sec: Section, dt: np.dtype):
@@ -377,47 +422,160 @@ def _parse_list(sec: Section, cfmt: str, dt: np.dtype) -> np.ndarray:
     return np.ascontiguousarray(raw[:, :dt.itemsize]).view(dt).reshape(n).copy()
 
 
+def _parse_list_fast(ba, pos: int, plen: int, sv: int, cstruct: struct.Struct, dt: np.dtype, empty: np.ndarray,
+                     tag: int) -> np.ndarray:
+    csz = cstruct.size
+    if plen < csz:
+        raise ProtocolError(f"{tag_str(tag)}: no count")
+    (n,) = cstruct.unpack_from(ba, pos)
+    if n == 0:
+        return empty
+    body = plen - csz
+    item_sz = dt.itemsize
+    stride = item_sz
+    if sv > 1:
+        stride = body // n
+        if stride < item_sz:
+            raise ProtocolError(f"{tag_str(tag)} v{sv}: item stride {stride} < {item_sz}")
+    if n * stride > body:
+        raise ProtocolError(f"{tag_str(tag)}: {n} items of {stride} bytes exceed payload {body}")
+    if stride == item_sz:
+        return np.frombuffer(ba, dt, count=n, offset=pos + csz)
+    raw = np.frombuffer(ba, np.uint8, count=n * stride, offset=pos + csz).reshape(n, stride)
+    return np.ascontiguousarray(raw[:, :item_sz]).view(dt).reshape(n)
+
+
 def parse_arrs(payload: bytes) -> list[ArrayCell]:
-    (n,) = struct.unpack_from("<H", payload, 0)
-    pos = 2
+    return _parse_arrs_slice(payload, 0, len(payload))
+
+
+def _parse_arrs_slice(buf, base: int, plen: int) -> list[ArrayCell]:
+    (n,) = _U16.unpack_from(buf, base)
+    if n == 0:
+        return []
+    pos = base + 2
+    end = base + plen
     out = []
+    hdr_sz = ARRS_ITEM_HDR.size
+    unpack = ARRS_ITEM_HDR.unpack_from
     for _ in range(n):
-        arr, row, col, ctype, ln = ARRS_ITEM_HDR.unpack_from(payload, pos)
-        pos += ARRS_ITEM_HDR.size
-        if pos + ln > len(payload):
+        arr, row, col, ctype, ln = unpack(buf, pos)
+        pos += hdr_sz
+        if pos + ln > end:
             raise ProtocolError("ARRS cell beyond payload")
-        out.append(ArrayCell(arr, row, col, ctype, bytes(payload[pos:pos + ln])))
+        out.append(ArrayCell(arr, row, col, ctype, bytes(buf[pos:pos + ln])))
         pos += ln
     return out
 
 
 def parse_observation(buf, offset: int = 0) -> Observation:
-    msg = split_message(buf, offset, OBS_MAGIC)
-    if msg.version != OBS_VERSION:
-        raise ProtocolError(f"OBS version {msg.version} unsupported")
-    o = Observation(frames_done=msg.frames_done, flags=msg.flags,
-                    raw=bytes(memoryview(buf)[offset:offset + msg.byte_len]))
-    for sec in msg.sections:
-        t = sec.tag
-        if t in FIXED_SECTIONS:
-            setattr(o, t.lower(), _parse_fixed(sec, FIXED_SECTIONS[t]))
-            if t == "TIME" and len(sec.payload) >= TIME_DT.itemsize + TIME_EXT_DT.itemsize:
-                o.time_ext = np.frombuffer(sec.payload, TIME_EXT_DT, count=1, offset=TIME_DT.itemsize)[0].copy()
-            elif t in _EXTENSIONS:
-                ext_dt, attr = _EXTENSIONS[t]
-                base = FIXED_SECTIONS[t].itemsize
-                if len(sec.payload) >= base + ext_dt.itemsize:
-                    setattr(o, attr, np.frombuffer(sec.payload, ext_dt, count=1, offset=base)[0].copy())
-        elif t in LIST_SECTIONS:
-            arr = _parse_list(sec, *LIST_SECTIONS[t])
-            setattr(o, {"EVTS": "events"}.get(t, t.lower()), arr)
-        elif t == "ARRS":
-            o.arrs = parse_arrs(sec.payload)
-        elif t == "PHYS":
-            (n,) = struct.unpack_from("<H", sec.payload, 0)
-            o.phys = np.frombuffer(sec.payload, "<u4", count=n, offset=2).copy()
+    n_buf = len(buf)
+    if n_buf - offset < 24:
+        raise ProtocolError("message shorter than its header")
+    magic, version, flags, byte_len, frames_done, count, _ = MSG_HDR.unpack_from(buf, offset)
+    if magic != OBS_MAGIC:
+        raise ProtocolError(f"bad magic {tag_str(magic)!r}, expected 'OBS1'")
+    if byte_len < 24 or offset + byte_len > n_buf:
+        raise ProtocolError(f"byte_len {byte_len} outside buffer of {n_buf - offset}")
+    if version != OBS_VERSION:
+        raise ProtocolError(f"OBS version {version} unsupported")
+    if isinstance(buf, bytes) and offset == 0 and byte_len == n_buf:
+        raw = buf
+    else:
+        raw = bytes(memoryview(buf)[offset:offset + byte_len])
+    ba = bytearray(raw)
+
+    o = Observation.__new__(Observation)
+    o.frames_done = frames_done
+    o.flags = flags
+    o.time = None
+    o.ball = None
+    o.fric = _EMPTY_FRIC
+    o.frcp = None
+    o.mind = _EMPTY_MIND
+    o.body = _EMPTY_BODY
+    o.cams = None
+    o.glct = None
+    o.time_ext = None
+    o.scor = None
+    o.sren = None
+    o.scor_ext = None
+    o.sren_ext = None
+    o.hash = None
+    o.arrs = []
+    o.events = _EMPTY_EVTS
+    o.wtch = _EMPTY_WTCH
+    o.phys = _EMPTY_PHYS
+    o.trac = None
+    o.unknown = []
+    o.raw = raw
+
+    pos = 24
+    sec_unpack = SEC_HDR.unpack_from
+    frombuf = np.frombuffer
+    for _ in range(count):
+        if pos + 12 > byte_len:
+            raise ProtocolError("section header beyond message end")
+        tag, sv, _sf, plen = sec_unpack(ba, pos)
+        pos += 12
+        if pos + plen > byte_len:
+            raise ProtocolError(f"section {tag_str(tag)} payload beyond message end")
+        if tag == _TAG_BALL:
+            if plen < _BALL_SZ:
+                raise ProtocolError(f"BALL: payload {plen} < {_BALL_SZ}")
+            o.ball = frombuf(ba, BALL_DT, count=1, offset=pos)[0]
+        elif tag == _TAG_MIND:
+            o.mind = _parse_list_fast(ba, pos, plen, sv, _U16, MIND_DT, _EMPTY_MIND, tag)
+        elif tag == _TAG_FRIC:
+            o.fric = _parse_list_fast(ba, pos, plen, sv, _U16, FRIC_DT, _EMPTY_FRIC, tag)
+        elif tag == _TAG_FRCP:
+            o.frcp = _parse_list_fast(ba, pos, plen, sv, _U16, FRCP_DT, _EMPTY_FRCP, tag)
+        elif tag == _TAG_CAMS:
+            if plen < _CAMS_SZ:
+                raise ProtocolError(f"CAMS: payload {plen} < {_CAMS_SZ}")
+            o.cams = frombuf(ba, CAMS_DT, count=1, offset=pos)[0]
+        elif tag == _TAG_TIME:
+            if plen < _TIME_SZ:
+                raise ProtocolError(f"TIME: payload {plen} < {_TIME_SZ}")
+            o.time = frombuf(ba, TIME_DT, count=1, offset=pos)[0]
+            if plen >= _TIME_EXT_MIN:
+                o.time_ext = frombuf(ba, TIME_EXT_DT, count=1, offset=pos + _TIME_SZ)[0]
+        elif tag == _TAG_BODY:
+            o.body = _parse_list_fast(ba, pos, plen, sv, _U16, BODY_DT, _EMPTY_BODY, tag)
+        elif tag == _TAG_EVTS:
+            o.events = _parse_list_fast(ba, pos, plen, sv, _U16, EVT_DT, _EMPTY_EVTS, tag)
+        elif tag == _TAG_WTCH:
+            o.wtch = _parse_list_fast(ba, pos, plen, sv, _U16, WTCH_DT, _EMPTY_WTCH, tag)
+        elif tag == _TAG_ARRS:
+            o.arrs = _parse_arrs_slice(raw, pos, plen)
+        elif tag == _TAG_PHYS:
+            (n,) = _U16.unpack_from(ba, pos)
+            o.phys = frombuf(ba, "<u4", count=n, offset=pos + 2) if n else _EMPTY_PHYS
+        elif tag == _TAG_SCOR:
+            if plen < _SCOR_SZ:
+                raise ProtocolError(f"SCOR: payload {plen} < {_SCOR_SZ}")
+            o.scor = frombuf(ba, SCOR_DT, count=1, offset=pos)[0]
+            if plen >= _SCOR_EXT_MIN:
+                o.scor_ext = frombuf(ba, SCOR_EXT_DT, count=1, offset=pos + _SCOR_SZ)[0]
+        elif tag == _TAG_GLCT:
+            if plen < _GLCT_SZ:
+                raise ProtocolError(f"GLCT: payload {plen} < {_GLCT_SZ}")
+            o.glct = frombuf(ba, GLCT_DT, count=1, offset=pos)[0]
+        elif tag == _TAG_SREN:
+            if plen < _SREN_SZ:
+                raise ProtocolError(f"SREN: payload {plen} < {_SREN_SZ}")
+            o.sren = frombuf(ba, SREN_DT, count=1, offset=pos)[0]
+            if plen >= _SREN_EXT_MIN:
+                o.sren_ext = frombuf(ba, SREN_EXT_DT, count=1, offset=pos + _SREN_SZ)[0]
+        elif tag == _TAG_HASH:
+            if plen < _HASH_SZ:
+                raise ProtocolError(f"HASH: payload {plen} < {_HASH_SZ}")
+            o.hash = frombuf(ba, HASH_DT, count=1, offset=pos)[0]
+        elif tag == _TAG_TRAC:
+            o.trac = _parse_list_fast(ba, pos, plen, sv, _U32, TRAC_DT, _EMPTY_TRAC, tag)
         else:
-            o.unknown.append(t)
+            o.unknown.append(tag_str(tag))
+        pos += (plen + 3) & ~3
     return o
 
 
@@ -469,7 +627,9 @@ class Action:
 
 
 def encode_action(a: Action, py_seq: int) -> bytes:
-    frames = np.asarray(a.frames)
+    frames = a.frames
+    if not isinstance(frames, np.ndarray):
+        frames = np.asarray(frames)
     if frames.dtype != FRAME_ACT_DT:
         raise TypeError(f"frames must have dtype {FRAME_ACT_DT}")
     if a.repeat < 1:

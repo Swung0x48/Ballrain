@@ -138,6 +138,7 @@ class AgentSession:
         self.trace_hash = None  # headless backend: FNV-1a over the exported frames' ball matrices (final observation)
         self.log_chunks: list = []
         self.n_logged = 0
+        self._log_repeat_cache: dict = {}
         self._level_loaded = False
         self._inc_pos = 0
         self.prefix_frames = None
@@ -242,7 +243,9 @@ class AgentSession:
                 self.sr_at_levelfinish = float(obs.sren["sr_double_at_finish"])
             elif obs.time is not None:
                 self.sr_at_levelfinish = float(obs.time["sr_double"])
-        h = self.chan.header()
+        h = getattr(self.chan, "_hdr", None)
+        if h is None:
+            h = self.chan.header()
         if h["mod_state"] in (P.ModState.ENDED, P.ModState.ERROR) or obs.has_event(Ev.RunEnd) or obs.final:
             self._mark_ended(h)
         return evs
@@ -295,7 +298,18 @@ class AgentSession:
         if executed > total:
             raise SessionError(f"mod reports {executed} executed frames for a block of {total}")
         if executed:
-            self._log(action.expanded()[:executed])
+            fr = action.frames
+            if len(fr) == 1 and executed <= 16:
+                f0 = fr[0]
+                key = (float(f0["delta"]), int(f0["keys"]), executed)
+                chunk = self._log_repeat_cache.get(key)
+                if chunk is None:
+                    chunk = np.repeat(fr, executed)
+                    self._log_repeat_cache[key] = chunk
+                self.log_chunks.append(chunk)
+                self.n_logged += executed
+            else:
+                self._log(action.expanded()[:executed])
         return obs
 
     def _log(self, frames) -> None:
@@ -311,7 +325,8 @@ class AgentSession:
         return self.log_chunks[0]
 
     def act(self, frames, repeat: int = 1, stop=(), flags: int = 0, obs_mask: int = 0) -> P.Observation | None:
-        frames = np.asarray(frames, tas.FRAME_DTYPE).reshape(-1)
+        if not (isinstance(frames, np.ndarray) and frames.dtype == tas.FRAME_DTYPE and frames.ndim == 1):
+            frames = np.asarray(frames, tas.FRAME_DTYPE).reshape(-1)
         return self.step(Action(frames, repeat, P.event_mask(*stop), flags, obs_mask))
 
     def run_until(self, keys: int, stop, delta=DEFAULT_DELTA, chunk: int = 4096, limit: int = 200000):
