@@ -261,17 +261,8 @@ namespace {
             const unsigned char *lt = nullptr;
             std::memcpy(&lt, cp + 0x40, sizeof(lt));
             if (!lt) return false;
-            const auto *n32 = reinterpret_cast<const uint32_t *>(lt + 0x00);
-            const auto *p32 = reinterpret_cast<const uint32_t *>(lt + 0x20);
-            nbits[0] = n32[0];
-            nbits[1] = n32[1];
-            nbits[2] = n32[2];
-            pbits[0] = p32[0];
-            pbits[1] = p32[1];
-            pbits[2] = p32[2];
-            pbits[3] = p32[3];
-            pbits[4] = p32[4];
-            pbits[5] = p32[5];
+            std::memcpy(nbits, lt + 0x00, 3 * sizeof(uint32_t));
+            std::memcpy(pbits, lt + 0x20, 6 * sizeof(uint32_t));
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
@@ -334,9 +325,7 @@ extern "C" void __cdecl ballrain_phys2002_record_lt(const unsigned char *cp) noe
         ballrain_phys2002_clear_lt(cp);
         return;
     }
-    if ((g_contact_lt_count + 1) * 2 > g_contact_lt.size())
-        contact_lt_rehash(g_contact_lt.size() * 2);
-    const size_t mask = g_contact_lt.size() - 1;
+    size_t mask = g_contact_lt.size() - 1;
     size_t i = contact_lt_hash(cp, mask);
     while (g_contact_lt[i].cp != nullptr) {
         if (g_contact_lt[i].cp == cp) {
@@ -345,6 +334,13 @@ extern "C" void __cdecl ballrain_phys2002_record_lt(const unsigned char *cp) noe
             return;
         }
         i = (i + 1) & mask;
+    }
+    // New entry: grow table before inserting if load would exceed 50%.
+    if ((g_contact_lt_count + 1) * 2 > g_contact_lt.size() && contact_lt_rehash(g_contact_lt.size() * 2)) {
+        mask = g_contact_lt.size() - 1;
+        i = contact_lt_hash(cp, mask);
+        while (g_contact_lt[i].cp != nullptr)
+            i = (i + 1) & mask;
     }
     if (g_contact_lt_count + 1 >= g_contact_lt.size()) return;   // guard against OOM full table
     g_contact_lt[i].cp = cp;
@@ -373,21 +369,22 @@ namespace {
         }
     }
 
-    void restore_code_bytes_best_effort(unsigned char *site, const unsigned char *orig, size_t n) {
+    bool restore_code_bytes(unsigned char *site, const unsigned char *orig, size_t n) noexcept {
         DWORD old = 0;
-        if (VirtualProtect(site, n, PAGE_EXECUTE_READWRITE, &old)) {
-            std::memcpy(site, orig, n);
-            DWORD tmp = 0;
-            VirtualProtect(site, n, old, &tmp);
-            FlushInstructionCache(GetCurrentProcess(), site, n);
-        }
+        if (!VirtualProtect(site, n, PAGE_EXECUTE_READWRITE, &old))
+            return false;
+        std::memcpy(site, orig, n);
+        DWORD tmp = 0;
+        const bool prot_ok = VirtualProtect(site, n, old, &tmp) != FALSE;
+        const bool flush_ok = FlushInstructionCache(GetCurrentProcess(), site, n) != FALSE;
+        return prot_ok && flush_ok;
     }
 
     bool write_code_bytes(unsigned char *site, const unsigned char *orig, const unsigned char *bytes, size_t n,
-                          const char *label, std::string &error) {
+                          const char *&err_stage) noexcept {
         DWORD old = 0;
         if (!VirtualProtect(site, n, PAGE_EXECUTE_READWRITE, &old)) {
-            error = std::string("phys2002: VirtualProtect(RWX) failed at ") + label;
+            err_stage = "VirtualProtect(RWX) failed";
             return false;
         }
         std::memcpy(site, bytes, n);
@@ -395,39 +392,40 @@ namespace {
         if (!VirtualProtect(site, n, old, &restore_tmp)) {
             std::memcpy(site, orig, n);   // still RWX: restore original bytes before returning error
             FlushInstructionCache(GetCurrentProcess(), site, n);
-            error = std::string("phys2002: VirtualProtect(restore) failed at ") + label;
+            err_stage = "VirtualProtect(restore) failed";
             return false;
         }
         if (!FlushInstructionCache(GetCurrentProcess(), site, n)) {
-            restore_code_bytes_best_effort(site, orig, n);
-            error = std::string("phys2002: FlushInstructionCache failed at ") + label;
+            restore_code_bytes(site, orig, n);
+            err_stage = "FlushInstructionCache failed";
             return false;
         }
         return true;
     }
 
-    bool install_ball_hook(unsigned char *base, std::string &error) {
+    bool validate_ball_hook(const unsigned char *base) noexcept {
+        return std::memcmp(base + kHookRva, kHookOriginal, sizeof(kHookOriginal)) == 0;
+    }
+
+    bool install_ball_hook_noexcept(unsigned char *base, const char *&err_stage) noexcept {
         unsigned char *site = base + kHookRva;
-        if (std::memcmp(site, kHookOriginal, sizeof(kHookOriginal)) != 0) {
-            error = "phys2002: unexpected code at the ball-pair compare (RVA 0x164C1)";
-            return false;
-        }
         unsigned char code[14];
         code[0] = 0xE8;
         const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(&ball_compare_thunk) -
                                                  reinterpret_cast<intptr_t>(site + 5));
         std::memcpy(code + 1, &rel, 4);
         std::memset(code + 5, 0x90, sizeof(code) - 5);
-        if (!write_code_bytes(site, kHookOriginal, code, sizeof(code), "the ball-pair compare (RVA 0x164C1)", error))
+        if (!write_code_bytes(site, kHookOriginal, code, sizeof(code), err_stage))
             return false;
         g_hooked = true;
         return true;
     }
 
-    void uninstall_ball_hook(unsigned char *base) {
-        if (!g_hooked) return;
-        restore_code_bytes_best_effort(base + kHookRva, kHookOriginal, 14);
-        g_hooked = false;
+    bool uninstall_ball_hook(unsigned char *base, bool unloaded = false) noexcept {
+        if (!g_hooked) return true;
+        const bool ok = unloaded || (base && restore_code_bytes(base + kHookRva, kHookOriginal, 14));
+        if (ok) g_hooked = false;
+        return ok;
     }
 
     __declspec(naked) void cp_recalc_exit_thunk() {
@@ -569,31 +567,58 @@ namespace {
          reinterpret_cast<void *>(&cp_dtor_entry_thunk), "IVP_Contact_Point dtor entry (RVA 0x1C230)"},
     };
 
-    void uninstall_contact_lt_hooks(unsigned char *base, size_t count = 3) {
-        for (size_t i = 0; i < count; ++i)
-            restore_code_bytes_best_effort(base + kContactLtPatches[i].rva, kContactLtPatches[i].expected, kContactLtPatches[i].len);
-        g_contact_lt.clear();
-        g_contact_lt_count = 0;
-        g_cp_dtor_resume = nullptr;
-        g_contact_lt_hooked = false;
-    }
-
-    bool install_contact_lt_hooks(unsigned char *base, std::string &error) {
-        // Phase 1: validate all 3 patch sites before modifying any byte.
+    bool validate_contact_lt_hooks(const unsigned char *base, const char *&err_stage, const char *&err_label) noexcept {
         for (const auto &spec : kContactLtPatches) {
             if (spec.len < 5 || spec.len > 16) {
-                error = std::string("phys2002: invalid patch length at ") + spec.label;
+                err_stage = "invalid patch length";
+                err_label = spec.label;
                 return false;
             }
             if (std::memcmp(base + spec.rva, spec.expected, spec.len) != 0) {
-                error = std::string("phys2002: unexpected code at ") + spec.label;
+                err_stage = "unexpected code";
+                err_label = spec.label;
                 return false;
             }
         }
-        g_contact_lt.assign(kContactLtInitialCap, ContactLtSlot{});
-        g_contact_lt_count = 0;
+        return true;
+    }
+
+    bool prepare_contact_lt_table() noexcept {
+        try {
+            g_contact_lt.assign(kContactLtInitialCap, ContactLtSlot{});
+            g_contact_lt_count = 0;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // Never nulls g_cp_dtor_resume or clears g_contact_lt_hooked while any patched jump could still execute
+    // in a resident image: only clears them once every patched site is cleanly restored OR the DLL is unloaded.
+    bool uninstall_contact_lt_hooks(unsigned char *base, size_t count = 3, bool unloaded = false) noexcept {
+        bool all_restored = unloaded;
+        if (!unloaded && base) {
+            all_restored = true;
+            for (size_t i = 0; i < count; ++i) {
+                if (!restore_code_bytes(base + kContactLtPatches[i].rva, kContactLtPatches[i].expected, kContactLtPatches[i].len))
+                    all_restored = false;
+            }
+        }
+        if (all_restored) {
+            g_contact_lt.clear();
+            g_contact_lt_count = 0;
+            g_cp_dtor_resume = nullptr;
+            g_contact_lt_hooked = false;
+        }
+        return all_restored;
+    }
+
+    // Assumes validate_contact_lt_hooks() and prepare_contact_lt_table() already succeeded; 100% noexcept.
+    // Sets lt_applied to the number of sites actually patched so caller's fail_cleanup rolls back exactly those.
+    bool install_contact_lt_hooks_noexcept(unsigned char *base, size_t &lt_applied,
+                                           const char *&err_stage, const char *&err_label) noexcept {
+        lt_applied = 0;
         g_cp_dtor_resume = base + kCpDtorEntryRva + sizeof(kCpDtorEntryOrig);
-        // Phase 2: patch sites with full rollback if any VirtualProtect / FlushInstructionCache fails.
         for (size_t i = 0; i < 3; ++i) {
             const auto &spec = kContactLtPatches[i];
             unsigned char *site = base + spec.rva;
@@ -603,10 +628,11 @@ namespace {
                                                      reinterpret_cast<intptr_t>(site + 5));
             std::memcpy(code + 1, &rel, 4);
             std::memset(code + 5, 0x90, spec.len - 5);
-            if (!write_code_bytes(site, spec.expected, code, spec.len, spec.label, error)) {
-                uninstall_contact_lt_hooks(base, i);
+            if (!write_code_bytes(site, spec.expected, code, spec.len, err_stage)) {
+                err_label = spec.label;
                 return false;
             }
+            lt_applied = i + 1;
         }
         g_contact_lt_hooked = true;
         return true;
@@ -738,12 +764,19 @@ namespace ballrain::phys2002 {
                 ++filled;
             }
         }
-        auto fail_cleanup = [&](HMODULE mod, unsigned char *b) {
+        auto fail_cleanup = [&](HMODULE mod, unsigned char *b, size_t lt_applied) noexcept {
+            bool lt_done = (lt_applied == 0);
+            bool ball_done = !g_hooked;
             if (b) {
-                if (g_contact_lt_hooked) uninstall_contact_lt_hooks(b);
-                if (g_hooked) uninstall_ball_hook(b);
+                if (lt_applied > 0) lt_done = uninstall_contact_lt_hooks(b, lt_applied, /*unloaded=*/false);
+                if (g_hooked) ball_done = uninstall_ball_hook(b, /*unloaded=*/false);
             }
-            if (mod) FreeLibrary(mod);
+            const bool unloaded = (mod != nullptr) && (FreeLibrary(mod) != FALSE);
+            if (unloaded || lt_applied == 0) {
+                if (!lt_done || lt_applied == 0) uninstall_contact_lt_hooks(nullptr, 0, /*unloaded=*/true);
+            }
+            if (unloaded && !ball_done)
+                uninstall_ball_hook(nullptr, /*unloaded=*/true);
             if (g_retail_vxmath) {
                 FreeLibrary(g_retail_vxmath);
                 g_retail_vxmath = nullptr;
@@ -752,19 +785,46 @@ namespace ballrain::phys2002 {
             return false;
         };
         const char *hook = std::getenv("BALLRAIN_HL_PHYS2002_HOOK");
-        if (!(hook && std::strcmp(hook, "0") == 0) && !install_ball_hook(base, error))
-            return fail_cleanup(module, base);
-        if (!install_contact_lt_hooks(base, error))
-            return fail_cleanup(module, base);
+        const bool want_ball_hook = !(hook && std::strcmp(hook, "0") == 0);
+        // Phase 1 (preflight): validate ALL enabled hook sites and pre-allocate contact-LT table BEFORE
+        // modifying a single code byte in the mapped DLL.
+        if (want_ball_hook && !validate_ball_hook(base)) {
+            error = "phys2002: unexpected code at the ball-pair compare (RVA 0x164C1)";
+            return fail_cleanup(module, base, 0);
+        }
+        const char *err_stage = nullptr;
+        const char *err_label = nullptr;
+        if (!validate_contact_lt_hooks(base, err_stage, err_label)) {
+            error = std::string("phys2002: ") + err_stage + " at " + err_label;
+            return fail_cleanup(module, base, 0);
+        }
+        if (!prepare_contact_lt_table()) {
+            error = "phys2002: failed to allocate contact-LT table";
+            return fail_cleanup(module, base, 0);
+        }
+        // Phase 2 (noexcept patching): zero heap allocations / exceptions while modifying code bytes.
+        if (want_ball_hook && !install_ball_hook_noexcept(base, err_stage)) {
+            fail_cleanup(module, base, 0);
+            error = std::string("phys2002: ") + err_stage + " at the ball-pair compare (RVA 0x164C1)";
+            return false;
+        }
+        size_t lt_applied = 0;
+        if (!install_contact_lt_hooks_noexcept(base, lt_applied, err_stage, err_label)) {
+            fail_cleanup(module, base, lt_applied);
+            error = std::string("phys2002: ") + err_stage + " at " + err_label;
+            return false;
+        }
         if (!FlushInstructionCache(GetCurrentProcess(), base, nt->OptionalHeader.SizeOfImage)) {
+            fail_cleanup(module, base, lt_applied);
             error = "phys2002: FlushInstructionCache failed for mapped image";
-            return fail_cleanup(module, base);
+            return false;
         }
         using dll_main = BOOL(WINAPI *)(HINSTANCE, DWORD, LPVOID);
         auto entry = reinterpret_cast<dll_main>(base + nt->OptionalHeader.AddressOfEntryPoint);
         if (!entry(module, DLL_PROCESS_ATTACH, nullptr)) {
+            fail_cleanup(module, base, lt_applied);
             error = "phys2002: DllMain failed";
-            return fail_cleanup(module, base);
+            return false;
         }
         g_module = module;
         std::fprintf(stderr, "phys2002: %s (sha256 %.16s) mapped at %p, %d imports filled, FromMatrix from %s, "
