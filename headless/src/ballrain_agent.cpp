@@ -1466,9 +1466,11 @@ void Agent::WriteIvp2002(Wire &w, CK3dEntity *ball) {
             fi.partner = CkidOf2002(pclient);
             Rd(cp, CP_PRESSURE, fi.pressure);
             frcpN = n + 1;
-            u8 *lt = nullptr;
-            const bool ltOk = Rd(cp, CP_LT, lt) && lt && SafeRead(lt + LT_NORMAL, normal, sizeof(normal)) &&
-                              SafeRead(lt + LT_POINT, point, sizeof(point));
+            // Read persistent (surf_normal, contact_point_ws) captured at the exit of
+            // IVP_Contact_Point::recalc_friction_s_vals while tmp_contact_info is still live:
+            // 2002 physics_RT.dll sizeof(IVP_Contact_Point)==0x78 has no surf_normal_ws/last_contact_point_ws,
+            // and CP_LT (0x40, tmp_contact_info) lives in short_term_mem freed after the PSI.
+            const bool ltOk = ballrain::phys2002::lookup_contact_lt(cp, normal, point);
             if (!ltOk) {
                 std::memset(normal, 0, sizeof(normal));
                 std::memset(point, 0, sizeof(point));

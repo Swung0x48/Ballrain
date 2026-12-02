@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -210,10 +211,72 @@ namespace {
                                              0xB0, 0x00, 0x00, 0x00, 0x3B, 0xCA, 0x73, 0x06};
     ballrain::phys2002::ball_key_fn g_key = nullptr;
     bool g_hooked = false;
+
+    // ---- read-only observer hooks for IVP_Contact_Point world-space normal & contact point:
+    // The 2002 physics_RT.dll has sizeof(IVP_Contact_Point) == 0x78 (ends at l_friction_system +0x70):
+    // it predates last_contact_point_ws and surf_normal_ws, and tmp_contact_info (+0x40) lives in IVP's
+    // short_term_mem arena which is freed/reused after the PSI. Capture info->surf_normal (+0x00, 3x f32)
+    // and info->contact_point_ws (+0x20, 3x f64) at the single exit of recalc_friction_s_vals while info
+    // is still live, and clear entries on IVP_Contact_Point construction and destruction.
+    // Pure raw-byte copy + integer compare inside the callbacks: zero x87 FPU state or physics changes.
+    constexpr uint32_t kCpRecalcExitRva = 0x1FFC1;   // pop edi; pop esi; pop ebp; pop ebx; mov esp, ebp; pop ebp; ret
+    const unsigned char kCpRecalcExitOrig[8] = {0x5F, 0x5E, 0x5D, 0x5B, 0x8B, 0xE5, 0x5D, 0xC3};
+
+    constexpr uint32_t kCpCtorExitRva = 0x1AA13;     // mov eax, esi; pop edi; pop esi; pop ebp; pop ebx; add esp, 20h; ret 4
+    const unsigned char kCpCtorExitOrig[12] = {0x8B, 0xC6, 0x5F, 0x5E, 0x5D, 0x5B, 0x83, 0xC4, 0x20, 0xC2, 0x04, 0x00};
+
+    constexpr uint32_t kCpDtorEntryRva = 0x1C230;    // sub esp, 64h; push ebx; push ebp; push esi; mov esi, ecx
+    const unsigned char kCpDtorEntryOrig[8] = {0x83, 0xEC, 0x64, 0x53, 0x55, 0x56, 0x8B, 0xF1};
+
+    struct ContactLtEntry {
+        const void *cp;
+        uint32_t normal_bits[3];
+        uint64_t point_bits[3];
+    };
+    std::vector<ContactLtEntry> g_contact_lt;
+    unsigned char *g_cp_dtor_resume = nullptr;
+    bool g_contact_lt_hooked = false;
 }
 
 extern "C" unsigned int __cdecl ballrain_phys2002_key(void *client_data) {
     return g_key ? g_key(client_data) : ballrain::phys2002::ball_key_ckid(client_data);
+}
+
+extern "C" void __cdecl ballrain_phys2002_record_lt(const unsigned char *cp) noexcept {
+    if (!cp) return;
+    const unsigned char *lt = nullptr;
+    std::memcpy(&lt, cp + 0x40, sizeof(lt));
+    if (!lt) return;
+    uint32_t nbits[3];
+    uint64_t pbits[3];
+    std::memcpy(nbits, lt + 0x00, sizeof(nbits));
+    std::memcpy(pbits, lt + 0x20, sizeof(pbits));
+    for (auto &e : g_contact_lt) {
+        if (e.cp == cp) {
+            std::memcpy(e.normal_bits, nbits, sizeof(nbits));
+            std::memcpy(e.point_bits, pbits, sizeof(pbits));
+            return;
+        }
+    }
+    ContactLtEntry entry{};
+    entry.cp = cp;
+    std::memcpy(entry.normal_bits, nbits, sizeof(nbits));
+    std::memcpy(entry.point_bits, pbits, sizeof(pbits));
+    try {
+        g_contact_lt.push_back(entry);
+    } catch (...) {
+    }
+}
+
+extern "C" void __cdecl ballrain_phys2002_clear_lt(const unsigned char *cp) noexcept {
+    if (!cp) return;
+    for (size_t i = 0; i < g_contact_lt.size(); ++i) {
+        if (g_contact_lt[i].cp == cp) {
+            g_contact_lt[i] = g_contact_lt.back();
+            g_contact_lt.pop_back();
+            return;
+        }
+    }
 }
 
 namespace {
@@ -259,6 +322,94 @@ namespace {
         g_hooked = true;
         return true;
     }
+
+    __declspec(naked) void cp_recalc_exit_thunk() {
+        __asm {
+            push edi
+            call ballrain_phys2002_record_lt
+            add esp, 4
+            pop edi
+            pop esi
+            pop ebp
+            pop ebx
+            mov esp, ebp
+            pop ebp
+            ret
+        }
+    }
+
+    __declspec(naked) void cp_ctor_exit_thunk() {
+        __asm {
+            push esi
+            call ballrain_phys2002_clear_lt
+            add esp, 4
+            mov eax, esi
+            pop edi
+            pop esi
+            pop ebp
+            pop ebx
+            add esp, 20h
+            ret 4
+        }
+    }
+
+    __declspec(naked) void cp_dtor_entry_thunk() {
+        __asm {
+            push ecx
+            call ballrain_phys2002_clear_lt
+            pop ecx
+            sub esp, 64h
+            push ebx
+            push ebp
+            push esi
+            mov esi, ecx
+            jmp dword ptr [g_cp_dtor_resume]
+        }
+    }
+
+    bool patch_jmp(unsigned char *site, const unsigned char *expected, size_t n, void *target,
+                   const char *label, std::string &error) {
+        unsigned char code[16];
+        if (n < 5 || n > sizeof(code)) {
+            error = std::string("phys2002: invalid patch length at ") + label;
+            return false;
+        }
+        if (std::memcmp(site, expected, n) != 0) {
+            error = std::string("phys2002: unexpected code at ") + label;
+            return false;
+        }
+        code[0] = 0xE9;   // jmp rel32
+        const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(target) -
+                                                 reinterpret_cast<intptr_t>(site + 5));
+        std::memcpy(code + 1, &rel, 4);
+        std::memset(code + 5, 0x90, n - 5);
+        DWORD old = 0;
+        if (!VirtualProtect(site, n, PAGE_EXECUTE_READWRITE, &old)) {
+            error = std::string("phys2002: VirtualProtect failed at ") + label;
+            return false;
+        }
+        std::memcpy(site, code, n);
+        VirtualProtect(site, n, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), site, n);
+        return true;
+    }
+
+    bool install_contact_lt_hooks(unsigned char *base, std::string &error) {
+        g_contact_lt.clear();
+        g_contact_lt.reserve(64);
+        g_cp_dtor_resume = base + kCpDtorEntryRva + sizeof(kCpDtorEntryOrig);
+        if (!patch_jmp(base + kCpRecalcExitRva, kCpRecalcExitOrig, sizeof(kCpRecalcExitOrig),
+                       reinterpret_cast<void *>(&cp_recalc_exit_thunk), "recalc_friction_s_vals exit (RVA 0x1FFC1)", error))
+            return false;
+        if (!patch_jmp(base + kCpCtorExitRva, kCpCtorExitOrig, sizeof(kCpCtorExitOrig),
+                       reinterpret_cast<void *>(&cp_ctor_exit_thunk), "IVP_Contact_Point ctor exit (RVA 0x1AA13)", error))
+            return false;
+        if (!patch_jmp(base + kCpDtorEntryRva, kCpDtorEntryOrig, sizeof(kCpDtorEntryOrig),
+                       reinterpret_cast<void *>(&cp_dtor_entry_thunk), "IVP_Contact_Point dtor entry (RVA 0x1C230)", error))
+            return false;
+        g_contact_lt_hooked = true;
+        return true;
+    }
 }
 
 extern "C" int g_ballrain_phys2002_active = 0;   // CKIpionManager::GetManager returns NULL while set
@@ -282,6 +433,27 @@ namespace ballrain::phys2002 {
     unsigned char *module_base() { return reinterpret_cast<unsigned char *>(g_module); }
     void set_ball_key(ball_key_fn key) { g_key = key; }
     bool ball_hook_installed() { return g_hooked; }
+    bool contact_lt_hook_installed() { return g_contact_lt_hooked; }
+    bool lookup_contact_lt(const void *cp, float normal[3], double point[3]) {
+        if (!cp || !normal || !point) return false;
+        for (const auto &e : g_contact_lt) {
+            if (e.cp == cp) {
+                float n[3];
+                double p[3];
+                std::memcpy(n, e.normal_bits, sizeof(n));
+                std::memcpy(p, e.point_bits, sizeof(p));
+                if (!std::isfinite(n[0]) || !std::isfinite(n[1]) || !std::isfinite(n[2]) ||
+                    !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+                    return false;
+                if (n[0] == 0.0f && n[1] == 0.0f && n[2] == 0.0f)
+                    return false;
+                std::memcpy(normal, n, sizeof(n));
+                std::memcpy(point, p, sizeof(p));
+                return true;
+            }
+        }
+        return false;
+    }
     unsigned int ball_key_ckid(void *client_data) {
         return client_data ? static_cast<unsigned int>(static_cast<CKObject *>(client_data)->GetID()) : 0u;
     }
@@ -363,14 +535,17 @@ namespace ballrain::phys2002 {
         const char *hook = std::getenv("BALLRAIN_HL_PHYS2002_HOOK");
         if (!(hook && std::strcmp(hook, "0") == 0) && !install_ball_hook(base, error))
             return false;
+        if (!install_contact_lt_hooks(base, error))
+            return false;
         FlushInstructionCache(GetCurrentProcess(), base, nt->OptionalHeader.SizeOfImage);
         using dll_main = BOOL(WINAPI *)(HINSTANCE, DWORD, LPVOID);
         auto entry = reinterpret_cast<dll_main>(base + nt->OptionalHeader.AddressOfEntryPoint);
         if (!entry(module, DLL_PROCESS_ATTACH, nullptr)) { error = "phys2002: DllMain failed"; return false; }
         g_module = module;
         std::fprintf(stderr, "phys2002: %s (sha256 %.16s) mapped at %p, %d imports filled, FromMatrix from %s, "
-                     "ball-pair compare %s\n", path.c_str(), hash.c_str(), base, filled, vx.c_str(),
-                     g_hooked ? "hooked (key: CK id unless the host sets one)" : "original (heap address order)");
+                     "ball-pair compare %s, contact-lt %s\n", path.c_str(), hash.c_str(), base, filled, vx.c_str(),
+                     g_hooked ? "hooked (key: CK id unless the host sets one)" : "original (heap address order)",
+                     g_contact_lt_hooked ? "hooked (recalc/ctor/dtor)" : "off");
         return load(out, error);
     }
 

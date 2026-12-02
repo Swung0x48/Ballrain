@@ -53,6 +53,13 @@ namespace ballrain::phys2002 {
     bool ball_hook_installed();
     unsigned int ball_key_ckid(void *client_data);
 
+    // Persistent world-space (surf_normal, contact_point_ws) captured at the exit of
+    // IVP_Contact_Point::recalc_friction_s_vals while tmp_contact_info is still live (2002 physics_RT.dll
+    // sizeof(IVP_Contact_Point) == 0x78 has no surf_normal_ws / last_contact_point_ws members, and
+    // tmp_contact_info lives in short_term_mem freed after the PSI). Cleared on contact ctor/dtor.
+    bool contact_lt_hook_installed();
+    bool lookup_contact_lt(const void *cp, float normal[3], double point[3]);
+
     // Raw state of the 2002 DLL (BallrainIO Ivp2002.h, TASSupport offsets).
     unsigned char *manager(CKContext *context);     // the DLL's CKIpionManager (TT_PHYSICS_MANAGER_GUID)
     unsigned char *environment(CKContext *context); // *(mgr + 0xC0)
