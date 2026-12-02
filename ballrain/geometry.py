@@ -243,6 +243,18 @@ class Grid2D:
         self.items = item[order]
         self.start = np.searchsorted(cid[order], np.arange(nx * nz + 1))
 
+    @classmethod
+    def from_arrays(cls, origin, cell: float, shape: tuple[int, int], start, items) -> "Grid2D":
+        g = cls.__new__(cls)
+        g.origin = origin
+        g.cell = float(cell)
+        g.shape = (int(shape[0]), int(shape[1]))
+        g.start = start
+        g.items = items
+        g._s64 = start if (start.dtype == np.int64 and start.flags.c_contiguous) else np.ascontiguousarray(start, np.int64)
+        g._i64 = items if (items.dtype == np.int64 and items.flags.c_contiguous) else np.ascontiguousarray(items, np.int64)
+        return g
+
     def cells_of(self, xz_lo, xz_hi):
         c0 = np.floor((np.asarray(xz_lo) - self.origin) / self.cell).astype(np.int64)
         c1 = np.floor((np.asarray(xz_hi) - self.origin) / self.cell).astype(np.int64)
@@ -551,6 +563,21 @@ class TriangleSet:
         return len(self.A)
 
     @classmethod
+    def from_arrays(cls, A, B, C, owner, N, lo, hi, grid=None, rcache=None) -> "TriangleSet":
+        ts = cls.__new__(cls)
+        ts.A = A
+        ts.B = B
+        ts.C = C
+        ts.owner = owner
+        ts.N = N
+        ts.lo = lo
+        ts.hi = hi
+        ts.grid = grid
+        if rcache is not None:
+            ts._rcache = rcache
+        return ts
+
+    @classmethod
     def from_meshes(cls, items, grid_cell: float | None = 4.0):
         """items: iterable of (owner, world vertices (n,3), faces (m,3))."""
         A, B, C, O = [], [], [], []
@@ -705,6 +732,14 @@ class BoundaryEdges:
         V = uniq.astype(np.float64) * WELD
         self.S0, self.S1 = V[bnd[:, 0]], V[bnd[:, 1]]
         self.grid = Grid2D(np.minimum(self.S0, self.S1), np.maximum(self.S0, self.S1), 4.0) if len(bnd) else None
+
+    @classmethod
+    def from_arrays(cls, S0, S1, grid=None) -> "BoundaryEdges":
+        be = cls.__new__(cls)
+        be.S0 = S0
+        be.S1 = S1
+        be.grid = grid
+        return be
 
     def distance(self, q, r: float = 12.0) -> float:
         if self.grid is None:

@@ -197,7 +197,9 @@ def test_fake_road_directions_in_the_action_frame(tmp_path, monkeypatch, world):
             if term or trunc:
                 break
         files = sorted(p.name for p in (tmp_path / "rt" / "fastreach").iterdir())
-        assert len(files) == 1 and files[0].startswith("L01-") and files[0].endswith(".npz"), files
+        npz = [f for f in files if f.endswith(".npz")]
+        mmaps = [f for f in files if f.endswith(".mmap.bin")]
+        assert len(npz) == 1 and npz[0].startswith("L01-") and len(files) == len(npz) + len(mmaps), files
     finally:
         env.close()
 
@@ -255,8 +257,10 @@ def test_one_build_when_several_processes_start_at_once(tmp_path):
     assert len({o["built_by"] for o in outs}) == 1  # one builder, the others loaded its file
     assert len({o["key"] for o in outs}) == 1 and len({o["hh"] for o in outs}) == 1
     files = sorted(p.name for p in cache.iterdir())
-    assert len(files) == 1 and files[0].endswith(".npz"), files  # no lock, no temporary file left
-    fr = FR.FastReach.load(cache / files[0])
+    npz = [f for f in files if f.endswith(".npz")]
+    mmaps = [f for f in files if f.endswith(".mmap.bin")]
+    assert len(npz) == 1 and len(files) == len(npz) + len(mmaps), files  # no lock, no temporary file left
+    fr = FR.FastReach.load(cache / npz[0])
     assert fr.info["key"] == FR.FastReach.fields_key(fake_tracker())
 
 

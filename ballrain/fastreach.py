@@ -2298,10 +2298,13 @@ class FastReach:
                   "rest_field": ("Rr", "Rl", "Rn", "Rf"), "sdf": ("bidx", "bricks"),
                   "rails": ("seg", "rstart", "ritems"), "death_unknown_fans": ("boxes", "uzones", "fans", "meta")}
 
-    def __init__(self, arrays: dict, info: dict | None = None):
+    def __init__(self, arrays: dict, info: dict | None = None, _mmap=None):
+        self._mmap = _mmap
         for k in self.ARRAYS:
             setattr(self, k, arrays[k])
-        self.fans = np.ascontiguousarray(self.fans, np.float64).reshape(-1, FAN_COLS)
+        fans = self.fans
+        if not (fans.dtype == np.float64 and fans.flags.c_contiguous and fans.ndim == 2 and fans.shape[1] == FAN_COLS):
+            self.fans = np.ascontiguousarray(fans, np.float64).reshape(-1, FAN_COLS)
         m = self.meta
         self.ox, self.oz, self.sx0, self.sy0, self.sz0, self.void_y = (float(x) for x in m[:6])
         self.ntz = int(self.tiles.shape[1])
@@ -2327,6 +2330,13 @@ class FastReach:
                              self.Rl, self.Rn, self.Rf, self.bidx, self.bricks, self.seg, self.rstart, self.ritems,
                              self.ntz, self.ox, self.oz, self.sx0, self.sy0, self.sz0, self.boxes, self.void_y)
         self._fan_dvs = {}
+
+    def close(self) -> None:
+        """Release any backing shared read-only mmap handle."""
+        mm = getattr(self, "_mmap", None)
+        self._mmap = None
+        if mm is not None:
+            mm.close()
 
     # ------------------------------------------------------------------------------------------------ build
     @classmethod
@@ -2557,6 +2567,63 @@ class FastReach:
                 ub.append(bb)
         return cls.cache_key(lvl.static_key(), lvl.depth, ub, fans=fan_boxes(lvl)), ub
 
+    @staticmethod
+    def _mmap_path_for(path: Path, key: str | None = None) -> Path:
+        p = Path(path)
+        if key:
+            import hashlib
+            kh16 = hashlib.sha256(key.encode()).hexdigest()[:16]
+            if p.stem.endswith("-" + kh16):
+                return p.with_suffix(".mmap.bin")
+            return p.with_name(f"{p.stem}-{kh16[:12]}.mmap.bin")
+        return p.with_suffix(".mmap.bin")
+
+    @classmethod
+    def _from_mmap_bundle(cls, bundle) -> "FastReach | None":
+        info = bundle.meta.get("info")
+        if not isinstance(info, dict):
+            return None
+        arrays = dict(bundle.arrays)
+        if "fans" not in arrays:
+            arrays["fans"] = np.zeros((0, FAN_COLS))
+        for k in cls.ARRAYS:
+            if k not in arrays:
+                return None
+        try:
+            return cls(arrays, info, _mmap=bundle)
+        except (IndexError, TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _load_mmap(cls, mpath: Path, expected_key: str | None = None) -> "FastReach | None":
+        from .mmapcache import load_mmap, mmap_disabled
+        if mmap_disabled():
+            return None
+        bundle = load_mmap(mpath, expected_key=expected_key)
+        if bundle is None:
+            return None
+        fr = cls._from_mmap_bundle(bundle)
+        if fr is None:
+            bundle.close()
+        return fr
+
+    def _to_mmap(self, mpath: Path, key: str, npz_sig=None) -> "FastReach":
+        from .mmapcache import ensure_mmap, mmap_disabled
+        if mmap_disabled():
+            return self
+        arrays = {k: getattr(self, k) for k in self.ARRAYS}
+        meta = {"info": self.info}
+        if npz_sig is not None:
+            meta["npz_sig"] = npz_sig
+        bundle = ensure_mmap(mpath, key, arrays, meta=meta)
+        if bundle is None:
+            return self
+        fr = type(self)._from_mmap_bundle(bundle)
+        if fr is None:
+            bundle.close()
+            return self
+        return fr
+
     @classmethod
     def for_tracker(cls, tracker, cache_dir=None, name: str | None = None, rebuild: bool = False,
                     verbose: bool = False) -> "FastReach":
@@ -2573,7 +2640,7 @@ class FastReach:
         name = name or f"L{int(getattr(tracker, 'level_no', 0) or 0):02d}"
         path = cache_dir / f"{name}.npz"
         if path.is_file() and not rebuild:
-            fr = cls.load(path)
+            fr = cls.load(path, expected_key=key)
             if fr.info.get("key") == key:
                 return fr
         geo = level_geometry(tracker)
@@ -2581,7 +2648,12 @@ class FastReach:
         fr.info["key"] = key
         cache_dir.mkdir(parents=True, exist_ok=True)
         fr.save(path)
-        return fr
+        try:
+            st = path.stat()
+            npz_sig = [int(st.st_size), int(st.st_mtime_ns)]
+        except OSError:
+            npz_sig = None
+        return fr._to_mmap(cls._mmap_path_for(path, key), key, npz_sig=npz_sig)
 
     def save(self, path) -> None:
         """Atomic: written to a unique temporary file next to `path`, then renamed over it, so a reader (another
@@ -2613,13 +2685,64 @@ class FastReach:
                     pass
 
     @classmethod
-    def load(cls, path) -> "FastReach":
+    def load(cls, path, expected_key: str | None = None) -> "FastReach":
+        import hashlib
         import json
+        from .mmapcache import ensure_mmap, load_mmap, mmap_disabled
+        path = Path(path)
+        npz_sig = None
+        if not mmap_disabled():
+            try:
+                st = path.stat()
+                npz_sig = [int(st.st_size), int(st.st_mtime_ns)]
+            except OSError:
+                pass
+            if expected_key is not None:
+                fr = cls._load_mmap(cls._mmap_path_for(path, expected_key), expected_key=expected_key)
+                if fr is not None and fr.info.get("key") == expected_key:
+                    return fr
+            elif npz_sig is not None:
+                bundle = load_mmap(path.with_suffix(".mmap.bin"))
+                if bundle is not None:
+                    sig_ok = bundle.meta.get("npz_sig") == npz_sig
+                    if not sig_ok and bundle.key:
+                        kh16 = hashlib.sha256(bundle.key.encode()).hexdigest()[:16]
+                        sig_ok = path.stem.endswith("-" + kh16)
+                    if sig_ok:
+                        fr = cls._from_mmap_bundle(bundle)
+                        if fr is not None:
+                            return fr
+                    bundle.close()
         with np.load(path) as z:  # closed here: an open handle would block another process's rename on Windows
             info = json.loads(str(z["info"])) if "info" in z.files else {}
             arrays = {k: z[k] for k in cls.ARRAYS if k in z.files}
         if "fans" not in arrays:  # a file from before BUILD_VERSION 5 (its key never matches a current one)
             arrays["fans"] = np.zeros((0, FAN_COLS))
+        if not mmap_disabled():
+            info_key = info.get("key")
+            if expected_key is None or info_key == expected_key:
+                mmap_key = info_key if isinstance(info_key, str) and info_key else (
+                    f"npz:{npz_sig[0]}:{npz_sig[1]}" if npz_sig is not None else None
+                )
+                if mmap_key is not None:
+                    meta = {"info": info}
+                    if npz_sig is not None:
+                        meta["npz_sig"] = npz_sig
+                    if expected_key is not None:
+                        mpath = cls._mmap_path_for(path, mmap_key)
+                        bundle = ensure_mmap(mpath, mmap_key, arrays, meta=meta)
+                    else:
+                        mpath = path.with_suffix(".mmap.bin")
+                        bundle = ensure_mmap(mpath, mmap_key, arrays, meta=meta)
+                        if bundle is None:
+                            alt = cls._mmap_path_for(path, mmap_key)
+                            if alt != mpath:
+                                bundle = ensure_mmap(alt, mmap_key, arrays, meta=meta)
+                    if bundle is not None:
+                        fr = cls._from_mmap_bundle(bundle)
+                        if fr is not None:
+                            return fr
+                        bundle.close()
         return cls(arrays, info)
 
     # ------------------------------------------------------------------------------- fields keyed by static geometry
@@ -2747,12 +2870,16 @@ class FastReach:
         cache_dir = Path(cache_dir)
         name = f"L{int(getattr(tracker, 'level_no', 0) or 0):02d}-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
         path = cache_dir / f"{name}.npz"
+        mpath = cache_dir / f"{name}.mmap.bin"
 
         def try_load():
             if not path.is_file():
                 return None
+            fr = cls._load_mmap(mpath, expected_key=key)
+            if fr is not None and fr.info.get("key") == key:
+                return fr
             try:
-                fr = cls.load(path)
+                fr = cls.load(path, expected_key=key)
             except Exception:  # noqa: BLE001 - unreadable (should not happen with atomic writes): rebuild
                 return None
             return fr if fr.info.get("key") == key else None
@@ -2799,6 +2926,8 @@ class FastReach:
                     fr.info["key"] = key
                     fr.info["wait_s"] = time.time() - t0
                     fr.info["built_by"] = os.getpid()
+                    # Publish shared mmap before .npz so waiting workers hit mmap directly with zero .npz read.
+                    fr = fr._to_mmap(mpath, key)
                     fr.save(path)
                 return fr
             finally:
