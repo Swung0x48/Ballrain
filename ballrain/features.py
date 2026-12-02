@@ -329,6 +329,30 @@ GEOM_CACHE_VERSION = 1
 _GEOM_MMAP_MIN_TRIS = 256
 
 
+def _geom_cache_key(tracker: GameTracker) -> str:
+    """Exact content key for LevelGeometry: hashes GEOM_CACHE_VERSION, walkable/weld/grid constants,
+    and every static entity's owner CK ID, rail membership, and float64 meshes in builder order."""
+    import hashlib
+    import struct
+    lvl = tracker.level
+    h = hashlib.sha256()
+    h.update(f"geom-v{GEOM_CACHE_VERSION}|up={G.UP_WALKABLE!r}|weld={G.WELD!r}|cell=4.0|".encode())
+    for ck in lvl.static_entities():
+        is_rail = 1 if lvl.in_group(ck, G_RAILS) else 0
+        meshes = lvl.meshes_of(ck)
+        h.update(struct.pack("<qBI", int(ck), is_rail, len(meshes)))
+        for m in meshes:
+            v64 = np.ascontiguousarray(m.vertices, dtype="<f8")
+            m64 = np.ascontiguousarray(m.matrix, dtype="<f8")
+            f64 = np.ascontiguousarray(m.faces, dtype="<i8").reshape(-1, 3)
+            h.update(struct.pack("<IIIII", v64.shape[0], v64.shape[1] if v64.ndim > 1 else 0,
+                                 f64.shape[0], m64.shape[0], m64.shape[1] if m64.ndim > 1 else 0))
+            h.update(m64.tobytes())
+            h.update(v64.tobytes())
+            h.update(f64.tobytes())
+    return f"geom-v{GEOM_CACHE_VERSION}:{h.hexdigest()}"
+
+
 class LevelGeometry:
     """Static collision triangles (stoppers excluded), walkable boundary edges, rail triangles."""
 
@@ -349,7 +373,7 @@ class LevelGeometry:
         self._mmap = None
 
     def close(self) -> None:
-        """Release any backing shared read-only mmap handle."""
+        """Drop references to any backing shared read-only mmap bundle."""
         mm = getattr(self, "_mmap", None)
         self._mmap = None
         if mm is not None:
@@ -406,12 +430,97 @@ class LevelGeometry:
         return arrays, meta
 
     @classmethod
-    def from_mmap_bundle(cls, bundle, key: str) -> "LevelGeometry | None":
-        """Reconstruct a zero-copy read-only LevelGeometry from an MmapBundle, or None if invalid."""
+    def _validate_mmap_bundle(cls, bundle) -> bool:
+        """O(1) structural check on a mapped LevelGeometry bundle before exposing arrays to Numba."""
         meta = bundle.meta
         arrs = bundle.arrays
-        if not isinstance(meta, dict) or meta.get("geom_version") != GEOM_CACHE_VERSION:
+        if not isinstance(meta, dict):
+            return False
+        gv = meta.get("geom_version")
+        if isinstance(gv, bool) or gv != GEOM_CACHE_VERSION:
+            return False
+
+        def _valid_grid(pfx: str, n_objs: int) -> tuple[bool, int]:
+            gm = meta.get(f"{pfx}_grid")
+            if gm is None:
+                return n_objs == 0, 0
+            if not isinstance(gm, dict):
+                return False, 0
+            cell = gm.get("cell")
+            shape = gm.get("shape")
+            if (isinstance(cell, bool) or not isinstance(cell, (int, float))
+                    or not math.isfinite(cell) or cell <= 0.0
+                    or not isinstance(shape, list) or len(shape) != 2
+                    or any(isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in shape)):
+                return False, 0
+            ncells = shape[0] * shape[1]
+            for req in (f"{pfx}_g_origin", f"{pfx}_g_start", f"{pfx}_g_items"):
+                if req not in arrs:
+                    return False, 0
+            org, st, it = arrs[f"{pfx}_g_origin"], arrs[f"{pfx}_g_start"], arrs[f"{pfx}_g_items"]
+            if (org.dtype != np.float64 or org.shape != (2,)
+                    or st.dtype != np.int64 or st.shape != (ncells + 1,)
+                    or it.dtype != np.int64 or it.ndim != 1
+                    or int(st[0]) != 0 or int(st[-1]) != len(it)):
+                return False, 0
+            return True, ncells
+
+        def _valid_triset(pfx: str) -> bool:
+            for req in (f"{pfx}_A", f"{pfx}_B", f"{pfx}_C", f"{pfx}_owner", f"{pfx}_N", f"{pfx}_lo", f"{pfx}_hi"):
+                if req not in arrs:
+                    return False
+            A = arrs[f"{pfx}_A"]
+            if A.ndim != 2 or A.dtype != np.float64 or A.shape[1] != 3:
+                return False
+            n = int(A.shape[0])
+            for fld in ("B", "C", "N", "lo", "hi"):
+                a = arrs[f"{pfx}_{fld}"]
+                if a.dtype != np.float64 or a.shape != (n, 3):
+                    return False
+            own = arrs[f"{pfx}_owner"]
+            if own.dtype != np.int64 or own.shape != (n,):
+                return False
+            ok_g, ncells = _valid_grid(pfx, n)
+            if not ok_g:
+                return False
+            rc_mode = meta.get(f"{pfx}_rcache")
+            if rc_mode is None:
+                return True
+            if rc_mode not in ("grid", "own") or meta.get(f"{pfx}_grid") is None:
+                return False
+            if f"{pfx}_rc_R" not in arrs:
+                return False
+            R = arrs[f"{pfx}_rc_R"]
+            if R.dtype != np.float64 or R.shape != (n, 14):
+                return False
+            if rc_mode == "own":
+                if f"{pfx}_rc_start" not in arrs or f"{pfx}_rc_items" not in arrs:
+                    return False
+                rs, rit = arrs[f"{pfx}_rc_start"], arrs[f"{pfx}_rc_items"]
+                if (rs.dtype != np.int64 or rs.shape != (ncells + 1,)
+                        or rit.dtype != np.int64 or rit.ndim != 1
+                        or int(rs[0]) != 0 or int(rs[-1]) != len(rit)):
+                    return False
+            return True
+
+        if not _valid_triset("tris") or not _valid_triset("rails"):
+            return False
+        if "edges_S0" not in arrs or "edges_S1" not in arrs:
+            return False
+        S0, S1 = arrs["edges_S0"], arrs["edges_S1"]
+        if (S0.ndim != 2 or S0.dtype != np.float64 or S0.shape[1] != 3
+                or S1.dtype != np.float64 or S1.shape != S0.shape):
+            return False
+        ok_eg, _ = _valid_grid("edges", int(S0.shape[0]))
+        return ok_eg
+
+    @classmethod
+    def from_mmap_bundle(cls, bundle, key: str) -> "LevelGeometry | None":
+        """Reconstruct a zero-copy read-only LevelGeometry from an MmapBundle, or None if invalid."""
+        if not cls._validate_mmap_bundle(bundle):
             return None
+        meta = bundle.meta
+        arrs = bundle.arrays
         try:
             def _unpack_grid(pfx: str) -> G.Grid2D | None:
                 gm = meta.get(f"{pfx}_grid")
@@ -448,62 +557,65 @@ class LevelGeometry:
             return None
 
 
-_GEOM_CACHE: "OrderedDict[str, LevelGeometry]" = OrderedDict()
-_KEY_OF: dict = {}  # (id(LevelData), version) -> content key
+_GEOM_CACHE: "OrderedDict[tuple, LevelGeometry]" = OrderedDict()
+_KEY_OF: dict = {}  # (id(LevelData), version) -> (LevelData, geom_cache_key, static_key)
 
 
 def level_geometry(tracker: GameTracker, cache_size: int = 4, cache_dir=None,
                    min_tris: int = _GEOM_MMAP_MIN_TRIS) -> LevelGeometry:
+    import os
+    from pathlib import Path
+    from .mmapcache import get_or_build_mmap, mmap_disabled
+
     lvl = tracker.level
     vk = (id(lvl), lvl.version)
     hit = _KEY_OF.get(vk)
     # the entry holds the object itself: a freed LevelData's id can be reused by a new one with the same version,
     # and an id-only key would then hand back the old level's content key (and its geometry)
     if hit is not None and hit[0] is lvl:
-        key = hit[1]
+        gkey, skey = hit[1], hit[2]
     else:
-        key = lvl.static_key()
+        gkey = _geom_cache_key(tracker)
+        skey = lvl.static_key()
         if len(_KEY_OF) > 16:
             _KEY_OF.clear()
-        _KEY_OF[vk] = (lvl, key)
-    g = _GEOM_CACHE.get(key)
-    if g is None:
-        from pathlib import Path
-        import hashlib
-        from .mmapcache import ensure_mmap, load_mmap, mmap_disabled
+        _KEY_OF[vk] = (lvl, gkey, skey)
 
-        use_mmap = not mmap_disabled() and (cache_dir is not None or not is_synthetic_level(tracker))
-        mpath = None
-        mmap_key = None
+    use_mmap = not mmap_disabled() and (cache_dir is not None or not is_synthetic_level(tracker))
+    cdir_key = os.path.abspath(os.fspath(cache_dir)) if cache_dir is not None else (os.environ.get("BALLRAIN_RUNTIME") or "")
+    ck = (gkey, use_mmap, cdir_key, int(min_tris))
+    g = _GEOM_CACHE.get(ck)
+    if g is None:
         if use_mmap:
             if cache_dir is None:
                 from . import instances
                 cdir = instances.runtime_dir() / "geom-cache"
             else:
                 cdir = Path(cache_dir)
-            mmap_key = f"geom-v{GEOM_CACHE_VERSION}:{key}"
-            mpath = cdir / f"geom-v{GEOM_CACHE_VERSION}-{hashlib.sha256(key.encode()).hexdigest()[:16]}.mmap.bin"
-            bundle = load_mmap(mpath, expected_key=mmap_key)
+            mpath = cdir / f"geom-v{GEOM_CACHE_VERSION}-{gkey.rsplit(':', 1)[-1][:16]}.mmap.bin"
+            stashed: list[LevelGeometry] = []
+
+            def _builder():
+                built = LevelGeometry(tracker)
+                stashed.append(built)
+                if len(built.tris) < min_tris:
+                    return None, None  # tiny level: keep writeable in-memory, skip disk cache
+                return built.to_mmap_payload(precompute_rcache=True)
+
+            bundle = get_or_build_mmap(mpath, gkey, _builder, validator=LevelGeometry._validate_mmap_bundle)
             if bundle is not None:
-                g = LevelGeometry.from_mmap_bundle(bundle, key)
+                g = LevelGeometry.from_mmap_bundle(bundle, skey)
                 if g is None:
                     bundle.close()
-        if g is None:
+            if g is None:
+                g = stashed[-1] if stashed else LevelGeometry(tracker)
+        else:
             g = LevelGeometry(tracker)
-            if use_mmap and mpath is not None and mmap_key is not None and len(g.tris) >= min_tris:
-                arrays, meta = g.to_mmap_payload(precompute_rcache=True)
-                bundle = ensure_mmap(mpath, mmap_key, arrays, meta=meta)
-                if bundle is not None:
-                    gm = LevelGeometry.from_mmap_bundle(bundle, key)
-                    if gm is not None:
-                        g = gm
-                    else:
-                        bundle.close()
-        _GEOM_CACHE[key] = g
+        _GEOM_CACHE[ck] = g
         while len(_GEOM_CACHE) > cache_size:
             _GEOM_CACHE.popitem(last=False)
     else:
-        _GEOM_CACHE.move_to_end(key)
+        _GEOM_CACHE.move_to_end(ck)
     return g
 
 
