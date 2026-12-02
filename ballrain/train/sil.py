@@ -40,6 +40,7 @@ class SILBuffer:
         self.ret = np.zeros(0, np.float32)
         self.score = np.zeros(0, np.float32)  # (R - V) / adv_std at the last refresh
         self.added = 0  # rows taken in since the start (statistics)
+        self._rev = 0  # bumped whenever buffer rows change (for GPU-resident mirrors)
 
     def __len__(self) -> int:
         return len(self.act)
@@ -57,6 +58,7 @@ class SILBuffer:
         self.ret = np.concatenate([self.ret, np.asarray(ret[sel], np.float32)])
         self.score = np.concatenate([self.score, (np.asarray(adv[sel], np.float32) / adv_std)])
         self.added += len(sel)
+        self._rev += 1
         self._trim()
         return len(sel)
 
@@ -67,6 +69,7 @@ class SILBuffer:
         self.ret = np.concatenate([self.ret, np.asarray(ret, np.float32)])
         self.score = np.concatenate([self.score, np.asarray(score, np.float32)])
         self.added += len(act)
+        self._rev += 1
         self._trim()
 
     def _discard_rows(self, st: dict) -> None:
@@ -98,11 +101,19 @@ class SILBuffer:
         that worker key. Returns the rows confirmed by this call."""
         thr = self.adv_min * adv_std if adv_std > 0 else np.inf
         before = self.added
+        committed = []
         off = 0
         for c in chunks:
             T = len(c["actions"])
             key = (c.get("wid"), c.get("copy"))
-            st = self.pending.setdefault(key, {"n": 0, "rows": [], "worker_uid": None, "chunk_seq": None, "ep_id": None})
+            st = self.pending.get(key)
+            cand_arr = np.flatnonzero(adv[off:off + T] > thr)
+            if st is None and len(cand_arr) == 0:
+                off += T
+                continue
+            if st is None:
+                st = {"n": 0, "rows": [], "worker_uid": None, "chunk_seq": None, "ep_id": None}
+                self.pending[key] = st
             wuid = c.get("worker_uid")
             cseq = c.get("chunk_seq")
             if st["rows"]:
@@ -134,6 +145,12 @@ class SILBuffer:
                     else:
                         ep_ids = ep_arr.tolist()
 
+            rows = st["rows"]
+            if not rows and len(cand_arr) == 0:
+                self.pending.pop(key, None)
+                off += T
+                continue
+
             ends = np.flatnonzero(np.asarray(c.get("terminated", np.zeros(T, bool)))
                                   | np.asarray(c.get("truncated", np.zeros(T, bool))))
             if "end_reasons" in c and c["end_reasons"] is not None:
@@ -143,8 +160,7 @@ class SILBuffer:
                 eps = c.get("episodes") or []
                 reasons = [e.get("end") for e in eps] if len(eps) == len(ends) else [None] * len(ends)
                 end_at = dict(zip(ends.tolist(), reasons))
-            cand = set(np.flatnonzero(adv[off:off + T] > thr).tolist())
-            rows = st["rows"]
+            cand = set(cand_arr.tolist())
             for t in range(T):
                 ep_t = None if ep_ids is None else ep_ids[t]
                 if rows and ep_t is not None and st.get("ep_id") is not None and ep_t != st["ep_id"]:
@@ -161,7 +177,8 @@ class SILBuffer:
                 if t in end_at:  # the life ends at this row: its candidates are confirmed or dropped together
                     if rows:
                         if end_at[t] == "LevelFinish":
-                            self._commit(rows)
+                            self.confirmed += len(rows)
+                            committed.extend(rows)
                         else:
                             self.discarded += len(rows)
                         rows.clear()
@@ -176,7 +193,8 @@ class SILBuffer:
                     while k < len(rows) and rows[k][0] <= st["n"]:
                         k += 1
                 if k:
-                    self._commit(rows[:k])
+                    self.confirmed += k
+                    committed.extend(rows[:k])
                     del rows[:k]
                     if not rows:
                         st["ep_id"] = None
@@ -186,6 +204,9 @@ class SILBuffer:
             if not rows:
                 self.pending.pop(key, None)
             off += T
+        if committed:
+            self._append(np.stack([r[1] for r in committed]), [r[2] for r in committed], [r[3] for r in committed],
+                         [r[4] for r in committed])
         return self.added - before
 
     def _commit(self, rows):
@@ -199,6 +220,7 @@ class SILBuffer:
 
     def _take(self, idx):
         self.raw, self.act, self.ret, self.score = self.raw[idx], self.act[idx], self.ret[idx], self.score[idx]
+        self._rev += 1
 
     def refresh(self, value_fn, obs_n: np.ndarray, adv_std: float, chunk: int = 16384) -> int:
         """Re-score with the current value head (value_fn: normalised obs -> values) and drop the rows that no longer
@@ -215,8 +237,9 @@ class SILBuffer:
 
 
 def value_fn(model, device="cpu"):
-    def f(x: np.ndarray) -> np.ndarray:
+    def f(x) -> np.ndarray:
         with torch.no_grad():
-            _, v = model(torch.as_tensor(x, device=device))
+            t = torch.as_tensor(x, device=device)
+            v = model.v(t).squeeze(-1) if hasattr(model, "v") else model(t)[1]
         return v.float().cpu().numpy()
     return f

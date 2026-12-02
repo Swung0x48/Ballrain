@@ -167,11 +167,15 @@ def build_broadcast_msg(version: int, rms, cu, model=None) -> dict:
 
     On CPU, ``v.detach().cpu().numpy()`` aliases live parameter storage; copying
     prevents later in-place ``opt.step()`` writes from mutating arrays still
-    queued for ``QueueFeederThread`` or ``RemoteHub._sender``.
+    queued for ``QueueFeederThread`` or ``RemoteHub._sender``. On CUDA/MPS,
+    ``.cpu().numpy()`` already returns an owned host copy.
     """
     msg = {"version": int(version), "rms": rms.state_dict(), "curriculum": cu.state_dict()}
     if model is not None:
-        msg["model"] = {k: v.detach().cpu().numpy().copy() for k, v in model.state_dict().items()}
+        msg["model"] = {
+            k: (v.detach().cpu().numpy().copy() if v.device.type == "cpu" else v.detach().cpu().numpy())
+            for k, v in model.state_dict().items()
+        }
     return msg
 
 
@@ -691,7 +695,8 @@ def main(argv=None) -> int:
     from ballrain import instances
     from ballrain.curriculum import CurriculumConfig, ReverseCurriculum, TasStarts
     from ballrain.train.nonfinite import NonFiniteError, NonFiniteGuard, nonfinite_keys
-    from ballrain.train.ppo import ActorCritic, RunningMeanStd, explained_variance, gae, normalize, normalize_tensor, vtrace
+    from ballrain.train.ppo import (ActorCritic, RunningMeanStd, explained_variance, gae, normalize, normalize_tensor,
+                                    ppo_update, vtrace)
     from ballrain.train.worker import WorkerSpec, worker_main
 
     run_dir = instances.runtime_dir() / "m2-train" / a.run
@@ -785,8 +790,34 @@ def main(argv=None) -> int:
         raise SystemExit(f"layout says {n_obs} observation entries, the fake env has "
                          f"{probe.observation_space.shape[0]}")
     n_act = 9
-    model = ActorCritic(n_obs, n_act, hidden, a.activation, a.actor_heads).to(a.device)
-    opt = torch.optim.Adam(model.parameters(), lr=a.lr, eps=1e-5)
+    dev = torch.device(a.device)
+    is_cuda = dev.type == "cuda"
+    model = ActorCritic(n_obs, n_act, hidden, a.activation, a.actor_heads).to(dev)
+    opt_fused_ok = False
+    if is_cuda:
+        try:
+            opt = torch.optim.Adam(model.parameters(), lr=a.lr, eps=1e-5, fused=True, capturable=True)
+            opt_fused_ok = True
+        except (TypeError, RuntimeError):
+            opt = torch.optim.Adam(model.parameters(), lr=a.lr, eps=1e-5)
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=a.lr, eps=1e-5)
+
+    def sync_opt_mode():
+        """Keep Adam fused/capturable flags and step-tensor device aligned with a.device after checkpoint loads."""
+        if hasattr(opt, "_ppo_cuda_graphs"):
+            opt._ppo_cuda_graphs.clear()
+        for g in opt.param_groups:
+            g["lr"] = a.lr
+            if "fused" in g:
+                g["fused"] = opt_fused_ok
+            if "capturable" in g:
+                g["capturable"] = opt_fused_ok
+        step_dev = dev if opt_fused_ok else torch.device("cpu")
+        for st in opt.state.values():
+            if "step" in st and torch.is_tensor(st["step"]) and st["step"].device != step_dev:
+                st["step"] = st["step"].to(step_dev)
+
     rms = RunningMeanStd(n_obs)
     counters = {"update": 0, "steps": 0, "frames": 0, "episodes": 0, "runs": 0, "wall_s": 0.0, "finish_runs": 0,
                 "dropped_chunks": 0, "worker_restarts": 0, "nonfinite_skipped": 0}
@@ -800,9 +831,12 @@ def main(argv=None) -> int:
         zero Adam moments for the new columns and neutral statistics (mean 0, var 1), so the policy and value are
         unchanged at the switch (ballrain.train.grow). Returns True when it was grown."""
         try:
-            return load_grown(model, opt, rms, src, n_obs, new_features, load_opt=load_opt, log=log.msg)
+            grew = load_grown(model, opt, rms, src, n_obs, new_features, load_opt=load_opt, log=log.msg)
         except GrowError as e:
             raise SystemExit(str(e))
+        if load_opt:
+            sync_opt_mode()
+        return grew
 
     if ck is not None:
         load_policy(ck, load_opt=True)
@@ -1411,6 +1445,7 @@ def main(argv=None) -> int:
         return lt, w, st
 
     cam_view = None
+    cam_view_tensor = None
     if env_cfg.own_camera and (a.teacher or a.anchor_mastered):
         # frozen teachers (--teacher / --teacher-extra / --anchor-teacher) were trained on TAS hand-overs with the TAS
         # camera, not the agent's own camera: teachers by route s (--teacher-camera / "camera" "tas"), an explicit
@@ -1430,6 +1465,30 @@ def main(argv=None) -> int:
         def cam_view(raw):
             return OC.view(raw, _lay, _lay["path_progress"].start, _line.length, _pts)
 
+        _cv_s_col = _lay["path_progress"].start
+        _cv_len = float(_line.length)
+        _cv_yr = _lay["cam_yaw_ref"].start
+        _cv_y = _lay["cam_yaw"].start
+        _cv_rot = _lay["cam_rotating"].start
+        _cv_segs = [
+            (float(s0), float(_pts[k + 1][0]) if k + 1 < len(_pts) else float("inf"), OC.quarter_vec(q))
+            for k, (s0, q) in enumerate(_pts)
+        ]
+
+        def cam_view_tensor(raw_t: torch.Tensor) -> torch.Tensor:
+            """GPU-equivalent of own_camera.view(): writes TAS camera columns into a cloned device tensor."""
+            out = raw_t.clone()
+            s = out[:, _cv_s_col].to(torch.float64) * _cv_len
+            for s0, s1, (cv, sv) in _cv_segs:
+                m = (s >= s0) & (s < s1)
+                if bool(m.any()):
+                    out[m, _cv_yr] = cv
+                    out[m, _cv_yr + 1] = sv
+                    out[m, _cv_y] = cv
+                    out[m, _cv_y + 1] = sv
+                    out[m, _cv_rot] = 0.0
+            return out
+
         def anchor_view(raw, groups):
             """Rows of each anchored family with the TAS camera at the family's first start frame ("rehearse:lo-hi",
             "band:lo-hi"; other keys: the rows as they are): what the anchor teacher saw on those lives."""
@@ -1444,46 +1503,90 @@ def main(argv=None) -> int:
                     out[idx] = OC.write(out[idx], _lay, qk)
             return out
 
-    def teacher_terms(raw):
+    teacher_needs_tas_cam = (
+        cam_view is not None and teacher is not None
+        and (a.teacher_camera == "tas" or any(e.get("camera", "tas") == "tas" for e in (teacher.get("extra") or ())))
+    )
+
+    def teacher_terms(raw, raw_t=None):
         """Teacher log-probabilities on the batch (the teacher's own observation statistics), the route mask, the
-        coefficient of this update, per-state KL multipliers (None when every --teacher-extra weight is 1)."""
-        raw_tas = cam_view(raw) if cam_view is not None else raw
-        with torch.no_grad():
-            r0 = raw_tas if a.teacher_camera == "tas" else raw
-            x = torch.as_tensor(normalize(r0[:, :teacher["n_obs"]], teacher["rms"]), device=a.device)
-            logits, _ = teacher["model"](x)
-            lt = torch.log_softmax(logits, -1).cpu().numpy()
-        mask = raw[:, teacher["col"]] >= teacher["lo"]
+        coefficient of this update, per-state KL multipliers (None when every --teacher-extra weight is 1).
+
+        Computes the winning teacher per row (later --teacher-extra entries override earlier ones and the main teacher)
+        before running any forward pass, skips dead cam_view when no teacher uses 'tas', and keeps everything on GPU
+        when raw_t is provided.
+        """
+        n_rows = len(raw)
+        s_col = raw[:, teacher["col"]]
+        mask = s_col >= teacher["lo"]
         if teacher.get("hi") is not None:
-            mask &= raw[:, teacher["col"]] <= teacher["hi"]
+            mask &= s_col <= teacher["hi"]
+        owner = np.where(mask, 0, -1).astype(np.int32)
         w = None
-        for e in teacher.get("extra") or ():
-            m = (raw[:, teacher["col"]] >= e["lo"]) & (raw[:, teacher["col"]] <= e["hi"])
+        extras = teacher.get("extra") or ()
+        for k, e in enumerate(extras, start=1):
+            m = (s_col >= e["lo"]) & (s_col <= e["hi"])
             if e.get("weight", 1.0) != 1.0 or w is not None:
-                w = np.ones(len(raw), np.float32) if w is None else w
+                w = np.ones(n_rows, np.float32) if w is None else w
                 w[m] = e.get("weight", 1.0)
             if m.any():
-                with torch.no_grad():
-                    re_ = raw_tas if e.get("camera", "tas") == "tas" else raw
-                    xe = torch.as_tensor(normalize(re_[m, :e["n_obs"]], e["rms"]), device=a.device)
-                    le, _ = e["model"](xe)
-                    lt[m] = torch.log_softmax(le, -1).cpu().numpy()
+                owner[m] = k
                 mask = mask | m
+
         coef = a.teacher_coef
         if a.teacher_decay_updates and a.teacher_coef_floor is not None:
             f = min(1.0, (counters["update"] - teacher["u0"]) / a.teacher_decay_updates)
             coef = a.teacher_coef + (a.teacher_coef_floor - a.teacher_coef) * f
+
+        if raw_t is not None:
+            raw_tas_t = cam_view_tensor(raw_t) if teacher_needs_tas_cam else raw_t
+            lt_t = torch.zeros((n_rows, n_act), dtype=torch.float32, device=dev)
+            with torch.no_grad():
+                idx0 = np.flatnonzero(owner == 0)
+                if idx0.size:
+                    r0_t = raw_tas_t if a.teacher_camera == "tas" else raw_t
+                    i0_t = torch.as_tensor(idx0, dtype=torch.long, device=dev)
+                    x0 = normalize_tensor(r0_t.index_select(0, i0_t)[:, :teacher["n_obs"]], teacher["rms"])
+                    lt_t.index_copy_(0, i0_t, torch.log_softmax(teacher["model"].actor_logits(x0), -1))
+                for k, e in enumerate(extras, start=1):
+                    idxk = np.flatnonzero(owner == k)
+                    if idxk.size:
+                        re_t = raw_tas_t if e.get("camera", "tas") == "tas" else raw_t
+                        ik_t = torch.as_tensor(idxk, dtype=torch.long, device=dev)
+                        xe = normalize_tensor(re_t.index_select(0, ik_t)[:, :e["n_obs"]], e["rms"])
+                        lt_t.index_copy_(0, ik_t, torch.log_softmax(e["model"].actor_logits(xe), -1))
+            mask_t = torch.as_tensor(mask, dtype=torch.bool, device=dev)
+            w_t = None if w is None else torch.as_tensor(w, dtype=torch.float32, device=dev)
+            return lt_t, mask_t, coef, w_t
+
+        raw_tas = cam_view(raw) if teacher_needs_tas_cam else raw
+        lt = np.zeros((n_rows, n_act), dtype=np.float32)
+        with torch.no_grad():
+            idx0 = np.flatnonzero(owner == 0)
+            if idx0.size:
+                r0 = raw_tas if a.teacher_camera == "tas" else raw
+                x0 = torch.as_tensor(normalize(r0[idx0, :teacher["n_obs"]], teacher["rms"]), device=a.device)
+                lt[idx0] = torch.log_softmax(teacher["model"].actor_logits(x0), -1).cpu().numpy()
+            for k, e in enumerate(extras, start=1):
+                idxk = np.flatnonzero(owner == k)
+                if idxk.size:
+                    re_ = raw_tas if e.get("camera", "tas") == "tas" else raw
+                    xe = torch.as_tensor(normalize(re_[idxk, :e["n_obs"]], e["rms"]), device=a.device)
+                    lt[idxk] = torch.log_softmax(e["model"].actor_logits(xe), -1).cpu().numpy()
         return lt, mask, coef, w
 
-    def watch_entropy(obs_n, raw):
+    def watch_entropy(obs_n, raw, obs_n_t=None):
         """Entropy of the current (behaviour) policy on the batch states inside the watched route window."""
         m = (raw[:, watch[0]] >= watch[1]) & (raw[:, watch[0]] <= watch[2])
         n = int(m.sum())
         if n == 0:
             return {"watch_entropy": float("nan"), "watch_n": 0.0}
         with torch.no_grad():
-            logits, _ = model(torch.as_tensor(obs_n[m], device=a.device))
-            lp = torch.log_softmax(logits, -1)
+            if obs_n_t is not None:
+                x = obs_n_t.index_select(0, torch.as_tensor(np.flatnonzero(m), dtype=torch.long, device=dev))
+            else:
+                x = torch.as_tensor(obs_n[m], device=a.device)
+            lp = torch.log_softmax(model.actor_logits(x), -1)
             ent = float(-(lp.exp() * lp).sum(-1).mean())
         return {"watch_entropy": ent, "watch_n": float(n)}
 
@@ -1523,6 +1626,19 @@ def main(argv=None) -> int:
         first = ck is None and a.init_from is None
         drop_hist: dict = {}  # "local|remote:lag" -> dropped chunks since the last log line
         wait_hist: list = []  # seconds blocked waiting for data per batch, since the last log line
+        sil_gpu = {"rev": -1, "raw_t": None, "act_t": None, "ret_t": None}
+
+        def sync_sil_gpu():
+            """Keep GPU copies of SILBuffer arrays synced only when the buffer's revision advances."""
+            if sil._rev != sil_gpu["rev"]:
+                if len(sil):
+                    sil_gpu["raw_t"] = torch.as_tensor(sil.raw, dtype=torch.float32, device=dev)
+                    sil_gpu["act_t"] = torch.as_tensor(sil.act, dtype=torch.long, device=dev)
+                    sil_gpu["ret_t"] = torch.as_tensor(sil.ret, dtype=torch.float32, device=dev)
+                else:
+                    sil_gpu["raw_t"] = sil_gpu["act_t"] = sil_gpu["ret_t"] = None
+                sil_gpu["rev"] = sil._rev
+
         while counters["steps"] < a.total_steps and not stop:
             chunks = []
             n = 0
@@ -1625,9 +1741,19 @@ def main(argv=None) -> int:
             # still counts as an update, like the first batch (version, broadcast, log / checkpoint cadence unchanged).
             u_next = counters["update"] + 1
             rms_prev = rms.state_dict()
-            skipped = nf_guard.check(u_next, chunks, {"raw": raw}, model, opt)  # before it reaches the statistics
-            if not skipped:
-                rms.update(raw)
+            raw_t = None
+            if is_cuda:
+                raw_t = torch.as_tensor(raw, dtype=torch.float32, device=dev)
+                if bool(torch.isfinite(raw_t).all()):
+                    skipped = False
+                else:
+                    skipped = nf_guard.check(u_next, chunks, {"raw": raw}, model, opt)
+                if not skipped:
+                    rms.update_tensor(raw_t)
+            else:
+                skipped = nf_guard.check(u_next, chunks, {"raw": raw}, model, opt)  # before it reaches the statistics
+                if not skipped:
+                    rms.update(raw)
             counters["steps"] += len(raw)
             tu = time.perf_counter()
             ustats, astats = {}, {}
@@ -1638,8 +1764,15 @@ def main(argv=None) -> int:
             elif first:  # the first batch only fits the observation statistics
                 first = False
             else:
-                obs_n = normalize(raw, rms.state_dict())
-                pool_terms = pool_correction(chunks, obs_n) if a.pool_correction == "vtrace" else {}
+                rms_sd = rms.state_dict()
+                if is_cuda:
+                    obs_n_t = normalize_tensor(raw_t, rms_sd)
+                    obs_n = None
+                    pool_terms = pool_correction(chunks, obs_n_t) if a.pool_correction == "vtrace" else {}
+                else:
+                    obs_n_t = None
+                    obs_n = normalize(raw, rms_sd)
+                    pool_terms = pool_correction(chunks, obs_n) if a.pool_correction == "vtrace" else {}
                 advs, rets, logps, vals = [], [], [], []
                 for i, c in enumerate(chunks):
                     if i in pool_terms:
@@ -1648,29 +1781,50 @@ def main(argv=None) -> int:
                         adv_i, ret_i = gae(c, a.gamma, a.lam, a.reward_scale)
                         lp_i, v_i = c["logp"], c["values"]
                     advs.append(adv_i), rets.append(ret_i), logps.append(lp_i), vals.append(v_i)
-                batch = {"obs": obs_n, "actions": np.concatenate([c["actions"] for c in chunks]),
-                         "logp": np.concatenate(logps).astype(np.float32), "adv": np.concatenate(advs),
-                         "ret": np.concatenate(rets)}
+                act_np = np.concatenate([c["actions"] for c in chunks])
+                logp_np = np.concatenate(logps).astype(np.float32)
+                adv_np = np.concatenate(advs)
+                ret_np = np.concatenate(rets)
+                vals_np = np.concatenate(vals)
+                batch = {"obs": obs_n_t if is_cuda else obs_n, "actions": act_np,
+                         "logp": logp_np, "adv": adv_np, "ret": ret_np}
                 skw, sstats = {}, {}
                 if sil is not None and updates_this_process >= a.value_warmup:
-                    adv_std = float(batch["adv"].std())
-                    sstats["sil_dropped"] = sil.refresh(sil_value_fn(model, a.device),
-                                                        normalize(sil.raw, rms.state_dict()) if len(sil) else None, adv_std)
-                    sstats["sil_added"] = sil.offer(chunks, raw, batch["actions"], batch["ret"], batch["adv"], adv_std)
-                    sstats["sil_confirmed"], sstats["sil_discarded"] = sil.confirmed, sil.discarded
-                    sstats["sil_pending"] = sum(len(v["rows"]) for v in sil.pending.values())
-                    if len(sil):
-                        skw = {"sil_obs": normalize(sil.raw, rms.state_dict()), "sil_act": sil.act, "sil_ret": sil.ret,
-                               "sil_coef": a.sil_coef, "sil_scale": adv_std, "sil_batch": a.sil_batch,
-                               "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax}
+                    adv_std = float(adv_np.std())
+                    if is_cuda:
+                        sync_sil_gpu()
+                        sil_obs_t = normalize_tensor(sil_gpu["raw_t"], rms_sd) if len(sil) else None
+                        rev_before = sil._rev
+                        sstats["sil_dropped"] = sil.refresh(sil_value_fn(model, a.device), sil_obs_t, adv_std)
+                        sstats["sil_added"] = sil.offer(chunks, raw, act_np, ret_np, adv_np, adv_std)
+                        sstats["sil_confirmed"], sstats["sil_discarded"] = sil.confirmed, sil.discarded
+                        sstats["sil_pending"] = sum(len(v["rows"]) for v in sil.pending.values())
+                        if len(sil):
+                            if sil._rev != rev_before or sil_obs_t is None:
+                                sync_sil_gpu()
+                                sil_obs_t = normalize_tensor(sil_gpu["raw_t"], rms_sd)
+                            skw = {"sil_obs": sil_obs_t, "sil_act": sil_gpu["act_t"], "sil_ret": sil_gpu["ret_t"],
+                                   "sil_coef": a.sil_coef, "sil_scale": adv_std, "sil_batch": a.sil_batch,
+                                   "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax}
+                    else:
+                        sstats["sil_dropped"] = sil.refresh(sil_value_fn(model, a.device),
+                                                            normalize(sil.raw, rms_sd) if len(sil) else None, adv_std)
+                        sstats["sil_added"] = sil.offer(chunks, raw, act_np, ret_np, adv_np, adv_std)
+                        sstats["sil_confirmed"], sstats["sil_discarded"] = sil.confirmed, sil.discarded
+                        sstats["sil_pending"] = sum(len(v["rows"]) for v in sil.pending.values())
+                        if len(sil):
+                            skw = {"sil_obs": normalize(sil.raw, rms_sd), "sil_act": sil.act, "sil_ret": sil.ret,
+                                   "sil_coef": a.sil_coef, "sil_scale": adv_std, "sil_batch": a.sil_batch,
+                                   "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax}
                     sstats["sil_size"] = len(sil)
-                wstats = watch_entropy(batch["obs"], raw) if watch is not None else {}
+                wstats = watch_entropy(obs_n, raw, obs_n_t=obs_n_t) if watch is not None else {}
                 model.train()
-                tl, tm, tc, tw = teacher_terms(raw) if teacher is not None else (None, None, 0.0, None)
+                tl, tm, tc, tw = teacher_terms(raw, raw_t=raw_t) if teacher is not None else (None, None, 0.0, None)
                 akw = {}
                 if anchor is not None:
                     ta0 = time.perf_counter()
-                    al, aw, astats = anchor_terms(chunks, raw, batch["obs"], rms_prev)
+                    obs_n_anchor = obs_n_t.cpu().numpy() if is_cuda else obs_n
+                    al, aw, astats = anchor_terms(chunks, raw, obs_n_anchor, rms_prev)
                     astats["terms_s"] = time.perf_counter() - ta0
                     if al is not None:
                         akw = {"anchor_logp": al, "anchor_weight": aw, "anchor_coef": a.anchor_coef}
@@ -1679,15 +1833,69 @@ def main(argv=None) -> int:
                 dkw = {}
                 if demo is not None and not value_only:
                     if "raw_t" in demo:
-                        dkw = {"demo_obs": normalize_tensor(demo["raw_t"], rms.state_dict()),
+                        dkw = {"demo_obs": normalize_tensor(demo["raw_t"], rms_sd),
                                "demo_act": demo["act_t"], "demo_coef": demo_coef_now()}
                     else:
-                        dkw = {"demo_obs": normalize(demo["raw"], rms.state_dict()), "demo_act": demo["act"],
+                        dkw = {"demo_obs": normalize(demo["raw"], rms_sd), "demo_act": demo["act"],
                                "demo_coef": demo_coef_now()}
-                ustats = nf_guard.update(u_next, chunks, {"values": np.concatenate(vals)}, model, opt, batch, a.epochs,
-                                         a.minibatch, a.clip, a.vf_coef, a.ent_coef, a.max_grad_norm, a.device, gen,
-                                         a.target_kl, teacher_logp=tl, teacher_mask=tm, teacher_coef=tc, teacher_weight=tw,
-                                         value_only=value_only, **dkw, **akw, **skw)
+                if is_cuda:
+                    # Single GPU finiteness pre-check avoids scanning 23 MiB arrays on CPU and avoids copying obs_n_t
+                    # back to host unless a non-finite batch/update actually occurs.
+                    act_t = torch.as_tensor(act_np, dtype=torch.long, device=dev)
+                    logp_t = torch.as_tensor(logp_np, dtype=torch.float32, device=dev)
+                    adv_t = torch.as_tensor(adv_np, dtype=torch.float32, device=dev)
+                    ret_t = torch.as_tensor(ret_np, dtype=torch.float32, device=dev)
+                    vals_t = torch.as_tensor(vals_np, dtype=torch.float32, device=dev)
+                    fin_checks = [torch.isfinite(obs_n_t).all(), torch.isfinite(logp_t).all(),
+                                  torch.isfinite(adv_t).all(), torch.isfinite(ret_t).all(),
+                                  torch.isfinite(vals_t).all()]
+                    if tl is not None:
+                        fin_checks.append(torch.isfinite(tl).all())
+                    if akw:
+                        fin_checks.append(torch.isfinite(torch.as_tensor(akw["anchor_logp"], device=dev)).all())
+                        fin_checks.append(torch.isfinite(torch.as_tensor(akw["anchor_weight"], device=dev)).all())
+                    if not bool(torch.stack(fin_checks).all()):
+                        cpu_batch = {"obs": obs_n_t.cpu().numpy(), "actions": act_np,
+                                     "logp": logp_np, "adv": adv_np, "ret": ret_np}
+                        tl_cpu = tl.cpu().numpy() if torch.is_tensor(tl) else tl
+                        tm_cpu = tm.cpu().numpy() if torch.is_tensor(tm) else tm
+                        tw_cpu = tw.cpu().numpy() if torch.is_tensor(tw) else tw
+                        ustats = nf_guard.update(u_next, chunks, {"values": vals_np}, model, opt, cpu_batch, a.epochs,
+                                                 a.minibatch, a.clip, a.vf_coef, a.ent_coef, a.max_grad_norm, a.device,
+                                                 gen, a.target_kl, teacher_logp=tl_cpu, teacher_mask=tm_cpu,
+                                                 teacher_coef=tc, teacher_weight=tw_cpu, value_only=value_only,
+                                                 **dkw, **akw, **skw)
+                    else:
+                        gpu_batch = {"obs": obs_n_t, "actions": act_t, "logp": logp_t, "adv": adv_t, "ret": ret_t}
+                        ustats = ppo_update(model, opt, gpu_batch, a.epochs, a.minibatch, a.clip, a.vf_coef, a.ent_coef,
+                                            a.max_grad_norm, a.device, gen, a.target_kl, teacher_logp=tl,
+                                            teacher_mask=tm, teacher_coef=tc, teacher_weight=tw,
+                                            value_only=value_only, **dkw, **akw, **skw)
+                        nf = ustats.pop("nonfinite", None)
+                        if nf is None:
+                            nf_guard.consecutive = 0
+                        else:
+                            # Materialize CPU arrays only on rare non-finite update so NonFiniteGuard writes exact dump.
+                            cpu_arrays = {"obs": obs_n_t.cpu().numpy(), "actions": act_np, "logp": logp_np,
+                                          "adv": adv_np, "ret": ret_np, "values": vals_np}
+                            if tl is not None:
+                                cpu_arrays["teacher_logp"] = tl.cpu().numpy() if torch.is_tensor(tl) else tl
+                            if tm is not None:
+                                cpu_arrays["teacher_mask"] = tm.cpu().numpy() if torch.is_tensor(tm) else tm
+                            if akw:
+                                cpu_arrays["anchor_logp"] = akw["anchor_logp"]
+                                cpu_arrays["anchor_weight"] = akw["anchor_weight"]
+                            rows = nf.pop("rows")
+                            detail = {"epoch": nf.pop("epoch"), "minibatch": nf.pop("minibatch"),
+                                      **({} if rows is None else {"minibatch_rows": rows}),
+                                      **{f"term_{k}": v for k, v in nf.items() if k != "term"}}
+                            nf_guard._skip(u_next, "update", nf["term"], chunks, cpu_arrays, detail, model, opt)
+                            ustats = None
+                else:
+                    ustats = nf_guard.update(u_next, chunks, {"values": vals_np}, model, opt, batch, a.epochs,
+                                             a.minibatch, a.clip, a.vf_coef, a.ent_coef, a.max_grad_norm, a.device, gen,
+                                             a.target_kl, teacher_logp=tl, teacher_mask=tm, teacher_coef=tc,
+                                             teacher_weight=tw, value_only=value_only, **dkw, **akw, **skw)
                 if demo is not None and ustats is not None:
                     ustats["demo_coef"] = demo_coef_now()
                 if ustats is not None:  # TensorBoard only (a new updates.csv column would start updates.<i>.csv)
@@ -1706,11 +1914,11 @@ def main(argv=None) -> int:
                     skipped, ustats = True, {}
                     rms.load_state_dict(rms_prev)
                 else:
-                    ustats["explained_var"] = explained_variance(np.concatenate(vals), batch["ret"])
+                    ustats["explained_var"] = explained_variance(vals_np, ret_np)
                     for k, v in pool_stats(chunks).items():  # TensorBoard only: updates.csv keeps its columns
                         log.tb.add_scalar(f"pool/{k}", v, counters["steps"])
-                    ustats["adv_std"] = float(batch["adv"].std())
-                    ustats["ret_mean"] = float(batch["ret"].mean())
+                    ustats["adv_std"] = float(adv_np.std())
+                    ustats["ret_mean"] = float(ret_np.mean())
                     ustats.update(wstats)
             if skipped:  # counted in counters["nonfinite_skipped"] by the guard
                 pool_lags.clear()  # the skipped batch's pool statistics do not enter the next update's

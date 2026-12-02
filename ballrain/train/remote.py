@@ -28,6 +28,7 @@ import threading
 import time
 import traceback
 from multiprocessing.connection import Client, Listener
+from multiprocessing.reduction import ForkingPickler
 
 from ..branch_assets import uses_custom_rules, uses_entry_context
 from ..branch_move import uses_branch_move
@@ -49,6 +50,8 @@ class RemoteHub:
         import pickle
         self.template_id = hashlib.sha256(pickle.dumps(template)).hexdigest()
         self._latest = None
+        self._latest_bytes = None  # lazily serialized once per published msg across all _sender threads
+        self._ser_lock = threading.Lock()
         self._cond = threading.Condition()
         self._next_base = wid_base
         self._block = wid_block
@@ -62,6 +65,7 @@ class RemoteHub:
     def publish(self, msg: dict) -> None:
         with self._cond:
             self._latest = msg
+            self._latest_bytes = None
             self._cond.notify_all()
 
     def close(self):
@@ -177,6 +181,16 @@ class RemoteHub:
             with self._cond:
                 self._cond.notify_all()
 
+    def _serialize_params(self, msg: dict) -> bytes:
+        with self._ser_lock:
+            cached = self._latest_bytes
+            if cached is not None and cached[0] is msg:
+                return cached[1]
+            data = ForkingPickler.dumps({"type": "params", "msg": msg}).tobytes()
+            if self._latest is msg:
+                self._latest_bytes = (msg, data)
+            return data
+
     def _sender(self, conn, alive):
         sent = None
         try:
@@ -187,7 +201,12 @@ class RemoteHub:
                     msg = self._latest
                 if not alive["ok"] or self._stop or msg is None or msg is sent:
                     continue
-                conn.send({"type": "params", "msg": msg})
+                if hasattr(conn, "send_bytes"):
+                    payload = self._serialize_params(msg)
+                    conn.send_bytes(payload)
+                    self.stats["bytes_params"] += len(payload)
+                else:
+                    conn.send({"type": "params", "msg": msg})
                 sent = msg
         except (EOFError, OSError, ConnectionError):
             pass
