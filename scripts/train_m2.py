@@ -1820,7 +1820,9 @@ def main(argv=None) -> int:
                     sstats["sil_size"] = len(sil)
                 wstats = watch_entropy(obs_n, raw, obs_n_t=obs_n_t) if watch is not None else {}
                 model.train()
-                tl, tm, tc, tw = teacher_terms(raw, raw_t=raw_t) if teacher is not None else (None, None, 0.0, None)
+                value_only = updates_this_process < a.value_warmup
+                tl, tm, tc, tw = (teacher_terms(raw, raw_t=raw_t)
+                                  if (teacher is not None and not value_only) else (None, None, 0.0, None))
                 akw = {}
                 if anchor is not None:
                     ta0 = time.perf_counter()
@@ -1830,7 +1832,6 @@ def main(argv=None) -> int:
                     if al is not None:
                         akw = {"anchor_logp": al, "anchor_weight": aw, "anchor_coef": a.anchor_coef}
                 tu_ppo = time.perf_counter()
-                value_only = updates_this_process < a.value_warmup
                 dkw = {}
                 if demo is not None and not value_only:
                     if "raw_t" in demo:

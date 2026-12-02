@@ -425,8 +425,8 @@ def _opt_state_ptrs(opt, params: list[torch.Tensor]) -> tuple | None:
 def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], dev: torch.device,
                            b_obs, b_act, b_old_lp, b_adv, b_ret,
                            b_tlp, b_tmask, b_tw, c_tcoef,
-                           b_dobs, b_dact, c_dcoef,
-                           b_sobs, b_sact, b_sret, c_scoef, c_sscale,
+                           b_dobs, b_dact, b_dmask, c_dcoef,
+                           b_sobs, b_sact, b_sret, b_smask, c_scoef, c_sscale,
                            b_alp, b_aw, c_acoef, c_ascale,
                            clip: float, vf_coef: float, ent_coef: float, max_grad_norm: float,
                            sil_vcoef: float, sil_wmax: float,
@@ -492,20 +492,25 @@ def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], 
 
     ce = demo_acc = zero
     if use_demo:
-        ce = nn.functional.cross_entropy(dl, b_dact)
+        dmf = b_dmask.to(dl.dtype)
+        d_cnt = dmf.sum().clamp(min=1.0)
+        ce_all = nn.functional.cross_entropy(dl, b_dact, reduction="none")
+        ce = (ce_all * dmf).sum() / d_cnt
         loss = loss + c_dcoef * ce
-        demo_acc = (dl.argmax(-1) == b_dact).float().mean()
+        demo_acc = ((dl.argmax(-1) == b_dact).to(dl.dtype) * dmf).sum() / d_cnt
 
     s_pg = s_w = s_pos = zero
     if use_sil:
         gap = b_sret - sv
         w = (gap.detach() / c_sscale).clamp(0.0, sil_wmax)
+        smf = b_smask.to(w.dtype)
+        s_cnt = smf.sum().clamp(min=1.0)
         s_logp = torch.log_softmax(sl, -1).gather(-1, b_sact[:, None]).squeeze(-1)
-        s_pg = -(w * s_logp).mean()
-        s_vl = 0.5 * (gap.clamp(min=0.0) ** 2).mean() / (c_sscale * c_sscale)
+        s_pg = -(w * s_logp * smf).sum() / s_cnt
+        s_vl = 0.5 * ((gap.clamp(min=0.0) ** 2) * smf).sum() / s_cnt / (c_sscale * c_sscale)
         loss = loss + c_scoef * (s_pg + sil_vcoef * s_vl)
-        s_w = w.mean()
-        s_pos = (w > 0).float().mean()
+        s_w = (w * smf).sum() / s_cnt
+        s_pos = ((w > 0).to(w.dtype) * smf).sum() / s_cnt
 
     kl_a = zero
     if use_anchor and not value_only:
@@ -604,9 +609,11 @@ def _get_or_capture_graph(model: ActorCritic, opt, params: list[torch.Tensor], a
         "tw": torch.empty((M,), dtype=torch.float32, device=dev) if (use_teacher and not value_only and has_tw) else None,
         "dobs": torch.empty((DM, n_obs), dtype=torch.float32, device=dev) if use_demo else None,
         "dact": torch.empty((DM,), dtype=torch.long, device=dev) if use_demo else None,
+        "dmask": torch.empty((DM,), dtype=torch.bool, device=dev) if use_demo else None,
         "sobs": torch.empty((SM, n_obs), dtype=torch.float32, device=dev) if use_sil else None,
         "sact": torch.empty((SM,), dtype=torch.long, device=dev) if use_sil else None,
         "sret": torch.empty((SM,), dtype=torch.float32, device=dev) if use_sil else None,
+        "smask": torch.empty((SM,), dtype=torch.bool, device=dev) if use_sil else None,
         "alp": torch.empty((M, n_act), dtype=torch.float32, device=dev) if (use_anchor and not value_only) else None,
         "aw": torch.empty((M,), dtype=torch.float32, device=dev) if (use_anchor and not value_only) else None,
         "c_tcoef": torch.zeros((), dtype=torch.float32, device=dev),
@@ -631,8 +638,8 @@ def _get_or_capture_graph(model: ActorCritic, opt, params: list[torch.Tensor], a
             model, opt, params, dev,
             bufs["obs"], bufs["act"], bufs["old_lp"], bufs["adv"], bufs["ret"],
             bufs["tlp"], bufs["tmask"], bufs["tw"], bufs["c_tcoef"],
-            bufs["dobs"], bufs["dact"], bufs["c_dcoef"],
-            bufs["sobs"], bufs["sact"], bufs["sret"], bufs["c_scoef"], bufs["c_sscale"],
+            bufs["dobs"], bufs["dact"], bufs["dmask"], bufs["c_dcoef"],
+            bufs["sobs"], bufs["sact"], bufs["sret"], bufs["smask"], bufs["c_scoef"], bufs["c_sscale"],
             bufs["alp"], bufs["aw"], bufs["c_acoef"], bufs["c_ascale"],
             clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
             use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, active_heads,
@@ -717,7 +724,8 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
             stats["anchor_kl"] = []
     # imitation term (train_m2 --demo): + demo_coef * cross-entropy of the policy against a demonstration's actions on
     # its states (normalised observations), a random demo_batch of them per minibatch, beside the PPO loss
-    use_demo = demo_obs is not None and demo_act is not None and demo_coef > 0 and not value_only and len(demo_act) > 0
+    use_demo = (demo_obs is not None and demo_act is not None and demo_coef > 0 and not value_only
+                and len(demo_act) > 0 and demo_batch > 0)
     if use_demo:
         d_obs = torch.as_tensor(demo_obs, dtype=torch.float32, device=dev)
         d_act = torch.as_tensor(demo_act, dtype=torch.long, device=dev)
@@ -725,7 +733,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
     # self-imitation (ballrain.train.sil, train_m2 --sil-coef): the policy's own better-than-expected actions, weighted
     # by clamp((R - V(s)) / sil_scale, 0, sil_wmax) with V(s) detached, plus a one-sided value term
     use_sil = (sil_obs is not None and sil_act is not None and sil_ret is not None and sil_coef > 0 and not value_only
-               and len(sil_act) > 0 and sil_scale > 0)
+               and len(sil_act) > 0 and sil_scale > 0 and sil_batch > 0)
     if use_sil:
         s_obs = torch.as_tensor(sil_obs, dtype=torch.float32, device=dev)
         s_act = torch.as_tensor(sil_act, dtype=torch.long, device=dev)
@@ -845,6 +853,12 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
         sync_per_mb = not is_std_adam
         dm_sz = min(demo_batch, len(d_act)) if use_demo else 0
         sm_sz = min(sil_batch, len(s_act)) if use_sil else 0
+        # Fixed CUDAGraph capacities (demo_batch / sil_batch) with boolean masks so fluctuating
+        # len(sil) < sil_batch (e.g. r10) never thrashes the CUDAGraph cache.
+        dm_cap = int(demo_batch) if use_demo else 0
+        sm_cap = int(sil_batch) if use_sil else 0
+        d_mask_t = (torch.arange(dm_cap, device=dev) < dm_sz) if use_demo else None
+        s_mask_t = (torch.arange(sm_cap, device=dev) < sm_sz) if use_sil else None
         n_act = int(model.pi[-1].out_features)
         has_tw = bool(use_teacher and t_w is not None)
         c_tcoef_t = torch.tensor(float(teacher_coef), dtype=torch.float32, device=dev)
@@ -862,7 +876,9 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
             perm_cpu_t = torch.randperm(n, generator=gen)
             perm_cpu = perm_cpu_t.numpy()
             perm = perm_cpu_t.to(dev, non_blocking=True)
-            # Pre-draw epoch's demo/sil indices in exact alternating order and transfer once per epoch
+            # Pre-draw epoch's demo/sil indices in exact alternating order and transfer once per epoch.
+            # When dm_sz < dm_cap or sm_sz < sm_cap, duplicate slot 0 into masked-out padding slots so
+            # ball_type active_heads never changes and loss/grad/stats remain identical to unpadded.
             di_cpu_list, si_cpu_list = [], []
             if use_demo or use_sil:
                 for _ in range(n_mb):
@@ -870,8 +886,18 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                         di_cpu_list.append(torch.randint(0, len(d_act), (dm_sz,), generator=gen))
                     if use_sil:
                         si_cpu_list.append(torch.randint(0, len(s_act), (sm_sz,), generator=gen))
-            dis = torch.stack(di_cpu_list).to(dev, non_blocking=True) if use_demo else None
-            sis = torch.stack(si_cpu_list).to(dev, non_blocking=True) if use_sil else None
+            if use_demo:
+                dis = torch.stack(di_cpu_list).to(dev, non_blocking=True)
+                if dm_sz < dm_cap:
+                    dis = torch.cat([dis, dis[:, :1].expand(n_mb, dm_cap - dm_sz)], dim=1)
+            else:
+                dis = None
+            if use_sil:
+                sis = torch.stack(si_cpu_list).to(dev, non_blocking=True)
+                if sm_sz < sm_cap:
+                    sis = torch.cat([sis, sis[:, :1].expand(n_mb, sm_cap - sm_sz)], dim=1)
+            else:
+                sis = None
             mb_has_t = [False] * n_mb
             mb_has_a = [False] * n_mb
             ran_mbs = 0
@@ -901,7 +927,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                     act_p = _active_params(model, active_heads, value_only)
                     st_ptrs = _opt_state_ptrs(opt, act_p)
                     if st_ptrs is not None:
-                        g_key = (id(model), M, dm_sz, sm_sz, active_heads,
+                        g_key = (id(model), M, dm_cap, sm_cap, active_heads,
                                  use_teacher, has_tw, use_anchor, use_demo, use_sil, value_only,
                                  float(clip), float(vf_coef), float(ent_coef), float(max_grad_norm),
                                  float(sil_vcoef), float(sil_wmax), lr_tuple, param_ptrs, st_ptrs)
@@ -918,9 +944,11 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                                 "tw": t_w.index_select(0, idx) if (use_teacher and not value_only and has_tw) else None,
                                 "dobs": d_obs.index_select(0, di) if use_demo else None,
                                 "dact": d_act.index_select(0, di) if use_demo else None,
+                                "dmask": d_mask_t if use_demo else None,
                                 "sobs": s_obs.index_select(0, si) if use_sil else None,
                                 "sact": s_act.index_select(0, si) if use_sil else None,
                                 "sret": s_ret.index_select(0, si) if use_sil else None,
+                                "smask": s_mask_t if use_sil else None,
                                 "alp": a_logp.index_select(0, idx) if (use_anchor and not value_only) else None,
                                 "aw": a_w.index_select(0, idx) if (use_anchor and not value_only) else None,
                                 "c_tcoef": c_tcoef_t, "c_dcoef": c_dcoef_t, "c_scoef": c_scoef_t,
@@ -928,7 +956,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                                 "c_ascale": torch.tensor(ascale, dtype=torch.float32, device=dev),
                             }
                             graph, bufs = _get_or_capture_graph(
-                                model, opt, params, act_p, dev, g_key, n_obs, n_act, M, dm_sz, sm_sz,
+                                model, opt, params, act_p, dev, g_key, n_obs, n_act, M, dm_cap, sm_cap,
                                 clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
                                 use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, active_heads,
                                 init_t,
@@ -948,10 +976,12 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                             if use_demo:
                                 torch.index_select(d_obs, 0, di, out=bufs["dobs"])
                                 torch.index_select(d_act, 0, di, out=bufs["dact"])
+                                bufs["dmask"].copy_(d_mask_t)
                             if use_sil:
                                 torch.index_select(s_obs, 0, si, out=bufs["sobs"])
                                 torch.index_select(s_act, 0, si, out=bufs["sact"])
                                 torch.index_select(s_ret, 0, si, out=bufs["sret"])
+                                bufs["smask"].copy_(s_mask_t)
                             if use_anchor and not value_only:
                                 torch.index_select(a_logp, 0, idx, out=bufs["alp"])
                                 torch.index_select(a_w, 0, idx, out=bufs["aw"])
@@ -975,10 +1005,12 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                         c_tcoef_t,
                         d_obs[di] if use_demo else None,
                         d_act[di] if use_demo else None,
+                        d_mask_t if use_demo else None,
                         c_dcoef_t,
                         s_obs[si] if use_sil else None,
                         s_act[si] if use_sil else None,
                         s_ret[si] if use_sil else None,
+                        s_mask_t if use_sil else None,
                         c_scoef_t, c_sscale_t,
                         a_logp[idx] if (use_anchor and not value_only) else None,
                         a_w[idx] if (use_anchor and not value_only) else None,
