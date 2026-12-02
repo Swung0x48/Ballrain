@@ -45,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.21"
+VERSION = "0.1.22"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -620,6 +620,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
     from ballrain.transport import PeerGone, Timeout
     speed = float(args.speed) if args.speed is not None else 1.0  # normal speed; --speed is a debugging option
     period = (1.0 / (264.0 * speed)) if speed > 0 else 0.0
+    lead_period = (1.0 / 264.0) if period else 0.0  # countdown always runs at 1.0x normal speed, even in slow-mo
     say(f"启动游戏，回放到交接点（{comp['prefix_frames']} 帧）……")
     s, tail = start_game(comp, prefix, run_dir, args.hidden, int(LEAD_S * 264))
     # the last frames of the prefix at normal speed: the player sees the approach (and the mod's countdown), no pause
@@ -627,8 +628,8 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
         say(f"  {len(tail) / 264.0:.0f} 秒后交给你，先看着……")
     t0 = time.perf_counter()
     for i in range(len(tail)):
-        if period:
-            wait_until(t0 + i * period)
+        if lead_period:
+            wait_until(t0 + i * lead_period)
         try:
             s.act(tail[i:i + 1], repeat=1)
         except Exception as e:  # noqa: BLE001  (the game was closed during the approach)
