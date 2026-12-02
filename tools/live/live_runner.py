@@ -272,16 +272,29 @@ def main() -> int:
                     finished = (ep_end == "LevelFinish") or ("LevelFinish" in ev_names)
                     break
 
-            # Pull exact recorded run metadata & .tas frames
+            # Capture raw frames directly from session.frame_log() BEFORE reset so BallOff/stall ALSO replay cleanly!
+            fr = None
+            rmeta = {}
             mp = Path(env.finished_runs[-1]) if env.finished_runs else None
-            if mp is None or not mp.is_file():
-                print(f"[{time.strftime('%H:%M:%S')}] WARN: env wrote no finished run, retrying", flush=True)
-                continue
-            rmeta = json.loads(mp.read_text(encoding="utf-8"))
-            tas_src = mp.parent / rmeta["tas_path"]
-            fr = tas.load_any(tas_src)
-            if len(fr) < 60:
-                print(f"[{time.strftime('%H:%M:%S')}] WARN: tiny run ({len(fr)} frames), skipping", flush=True)
+            if mp is not None and mp.is_file():
+                try:
+                    rmeta = json.loads(mp.read_text(encoding="utf-8"))
+                    tas_src = mp.parent / rmeta["tas_path"]
+                    if tas_src.is_file():
+                        fr = tas.load_any(tas_src)
+                except Exception:
+                    pass
+                shutil.rmtree(mp.parent, ignore_errors=True)
+                env.finished_runs.clear()
+            if fr is None and env.session is not None:
+                try:
+                    fl = env.session.frame_log()
+                    if fl is not None and len(fl) > 0:
+                        fr = np.array(fl, copy=True)
+                except Exception:
+                    fr = None
+            if fr is None or len(fr) < 60:
+                print(f"[{time.strftime('%H:%M:%S')}] WARN: no usable frames ({0 if fr is None else len(fr)}), retrying", flush=True)
                 continue
 
             end_reason = str(rmeta.get("end_reason") or end_reason)
@@ -291,9 +304,16 @@ def main() -> int:
             hs = rmeta.get("hs")
             if hs is None and finished:
                 hs = 4920 - int((sr_final / 1000.0) * 2.0)
-            lives_end = int(hs_parts.get("lives") or rmeta.get("lives") or lives)
+            lv_raw = hs_parts.get("lives")
+            if lv_raw is None:
+                rlv = rmeta.get("lives")
+                if isinstance(rlv, list) and rlv and isinstance(rlv[-1], dict):
+                    lv_raw = rlv[-1].get("lives_end")
+                elif isinstance(rlv, (int, float)):
+                    lv_raw = rlv
+            lives_end = int(lv_raw) if isinstance(lv_raw, (int, float)) else int(lives)
             points_end = int(hs_parts.get("points") or 0)
-            splits = _parse_splits_from_events(rmeta.get("events") or [], sr_final if finished else None)
+            splits = _parse_splits_from_events(rmeta.get("events") or (info.get("events") or []), sr_final if finished else None)
 
             # Tail frames after episode end: show airship + score tally (~20s) on finish, 2.5s on fall
             last_delta = float(fr["delta"][-1]) if len(fr) else (1000.0 / 264.0)
@@ -312,8 +332,6 @@ def main() -> int:
             tmp_dir.mkdir(parents=True, exist_ok=True)
 
             tas.save_raw(tmp_dir / "frames.bin", fr)
-            # Clean up temporary run directory inside /tmp so /tmp never fills up
-            shutil.rmtree(mp.parent, ignore_errors=True)
 
             meta = {
                 "seq": seq,
