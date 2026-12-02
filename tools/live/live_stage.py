@@ -182,6 +182,23 @@ class LivePipeReceiver:
             pass
 
 
+# Exact input-block grouping from tools/dashboard/overlay.py ("全部输入（按块；橙 = 正，蓝 = 负）")
+OBS_GROUPS = [
+    ("球与运动", ("ball_type", "speed", "vel_cam", "vel_path", "ang_vel_cam", "ang_vel", "spin", "ball")),
+    ("相机", ("cam_yaw", "cam_sin_cos", "cam_pitch", "path_tangent_cam", "camera")),
+    ("接触", ("contacts", "contact_agg", "geom_contact")),
+    ("接触方向", ("contact_dir", "contact_normals")),
+    ("接触压力", ("pressure", "pressure_agg")),
+    ("边缘与轨道", ("rails_lr", "rail_lr", "fan", "edges")),
+    ("地形高度", ("heights", "height_grid", "height_hit", "depth_margin")),
+    ("路线", ("waypoints", "far_waypoints", "ref_speed", "route", "progress")),
+    ("活动物体", ("bodies", "mechanisms")),
+    ("计数", ("lives", "points", "sr_s", "sector", "cps", "followers")),
+    ("可达性", ("reach", "reach_mechanisms")),
+    ("分数球", ("pickups", "pickup")),
+]
+
+
 # ---------- Right-Side 480x1080 AI Live Telemetry Panel ----------
 class LivePanelRenderer:
     def __init__(self):
@@ -189,30 +206,80 @@ class LivePanelRenderer:
         font_bold = r"C:\Windows\Fonts\msyhbd.ttc"
         if not Path(font_bold).is_file():
             font_bold = font_reg
-        self.f = {s: ImageFont.truetype(font_reg, s) for s in (13, 15, 17, 19, 22)}
-        self.fb = {s: ImageFont.truetype(font_bold, s) for s in (15, 17, 20, 24, 30, 38)}
+        self.f = {s: ImageFont.truetype(font_reg, s) for s in (11, 12, 13, 15, 17, 19, 22)}
+        self.fb = {s: ImageFont.truetype(font_bold, s) for s in (14, 15, 17, 20, 24, 30, 38)}
 
     def _card(self, d: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int):
         d.rounded_rectangle([x0, y0, x1, y1], radius=10, fill=CARD, outline=BORDER, width=1)
 
-    def render(self, *, meta: dict | None, step: list | None, gframe: int, stats: dict, pb_info: dict, status_text: str = "") -> pygame.Surface:
+    def _draw_obs_strips(self, d: ImageDraw.ImageDraw, x0: int, y0: int, R: int, y_max: int,
+                         obs_vec: np.ndarray | None, layout: list | None):
+        n_obs = len(obs_vec) if obs_vec is not None else 349
+        d.text((x0, y0), "全部输入（按块；橙 = 正，蓝 = 负）", font=self.fb[14], fill=INK)
+        d.text((R, y0 + 1), f"每步 {n_obs} 个数", font=self.f[12], fill=MUTED, anchor="ra")
+        if obs_vec is None or not layout:
+            d.text((x0, y0 + 36), "等待模型观测流…", font=self.f[13], fill=MUTED)
+            return
+        # Slice obs_vec by layout blocks
+        B: dict[str, np.ndarray] = {}
+        off = 0
+        for nm, k in layout:
+            k = int(k)
+            if off + k <= len(obs_vec):
+                B[str(nm)] = obs_vec[off:off + k]
+            off += k
+        used: set[str] = set()
+        rows: list[tuple[str, np.ndarray]] = []
+        for lab, names in OBS_GROUPS:
+            parts = [B[nm] for nm in names if nm in B]
+            used.update(nm for nm in names if nm in B)
+            if parts:
+                rows.append((lab, np.concatenate(parts)))
+        rest = [B[nm] for nm in B if nm not in used]
+        if rest:
+            rows.append(("其他", np.concatenate(rest)))
+        if not rows:
+            return
+        y = y0 + 22
+        wmax = R - x0 - 94
+        gap = 3
+        rh = max(9, min(17, (y_max - y) // max(len(rows), 1) - gap))
+        for lab, v in rows:
+            d.text((x0, y + rh / 2), lab, font=self.f[12], fill=MUTED, anchor="lm")
+            d.text((x0 + 88, y + rh / 2), str(len(v)), font=self.f[11], fill=(110, 108, 98), anchor="rm")
+            cw = wmax / max(len(v), 1)
+            xx = x0 + 94
+            for j, q in enumerate(v):
+                qf = max(-1.0, min(1.0, float(q)))
+                base = AMBER if qf >= 0 else BLUE
+                a = abs(qf) ** 0.6
+                col = (int(16 + (base[0] - 16) * a), int(16 + (base[1] - 16) * a), int(16 + (base[2] - 16) * a))
+                x_l = xx + j * cw
+                x_r = xx + (j + 1) * cw - (1 if cw >= 3 else 0)
+                if x_r < x_l + 1:
+                    x_r = x_l + 1
+                d.rectangle([x_l, y, x_r, y + rh], fill=col)
+            y += rh + gap
+
+    def render(self, *, meta: dict | None, step: list | None, obs_vec: np.ndarray | None,
+               gframe: int, stats: dict, pb_info: dict, status_text: str = "") -> pygame.Surface:
         im = Image.new("RGB", (PANEL_W, H), BG)
         d = ImageDraw.Draw(im)
-        pad = 16
+        pad = 14
         R = PANEL_W - pad
 
         # 1. Header LIVE badge & Model version
-        self._card(d, pad, 14, R, 118)
-        d.rounded_rectangle([pad + 12, 26, pad + 88, 52], radius=6, fill=(210, 44, 54))
-        d.text((pad + 50, 39), "LIVE", font=self.fb[15], fill=(255, 255, 255), anchor="mm")
-        d.text((pad + 98, 25), "Ballrain AI · 第 1 关 HS 实跑", font=self.fb[17], fill=INK)
-        upd = (meta or {}).get("update") or pb_info.get("latest_update") or 0
+        self._card(d, pad, 12, R, 104)
+        d.rounded_rectangle([pad + 12, 22, pad + 82, 46], radius=6, fill=(210, 44, 54))
+        d.text((pad + 47, 34), "LIVE", font=self.fb[14], fill=(255, 255, 255), anchor="mm")
+        d.text((pad + 92, 22), "Ballrain AI · 第 1 关 HS 实跑", font=self.fb[17], fill=INK)
+        upd = (meta or {}).get("update") or pb_info.get("update") or 0
         seq = (meta or {}).get("seq") or 0
-        d.text((pad + 14, 62), f"当前模型: 主线最新 u{upd:,} (100% 真实随机)", font=self.f[15], fill=AMBER)
-        d.text((pad + 14, 88), f"直播场次: 第 #{seq} 局 · {status_text or '实机 1× 原速演绎中'}", font=self.f[13], fill=MUTED)
+        d.text((pad + 14, 54), f"当前模型: 主线最新 u{upd:,} (全真实随机局)", font=self.f[15], fill=AMBER)
+        d.text((pad + 14, 78), f"第 #{seq} 局 · {status_text or '实机 1× 原速演绎中'}", font=self.f[13], fill=MUTED)
 
         # 2. Live SR Timer & Ball / Sector / Speed
-        self._card(d, pad, 130, R, 266)
+        self._card(d, pad, 114, R, 236)
         sr_s = step[10] if step else 0.0
         sector = step[6] if step else 1
         speed = step[7] if step else 0.0
@@ -220,31 +287,30 @@ class LivePanelRenderer:
         s_now = step[9] if step else 0.0
         pct = min(100.0, max(0.0, s_now / 2397.7 * 100.0))
 
-        d.text((pad + 14, 142), "实时 SR 计时", font=self.f[15], fill=MUTED)
-        d.text((R - 14, 142), f"第 {sector} 小节 · {BALL_NAMES.get(btype, '木球')}", font=self.fb[15], fill=CYAN, anchor="ra")
+        d.text((pad + 14, 124), "实时 SR 计时", font=self.f[13], fill=MUTED)
+        d.text((R - 14, 124), f"第 {sector} 小节 · {BALL_NAMES.get(btype, '木球')}", font=self.fb[15], fill=CYAN, anchor="ra")
         mins = int(sr_s // 60)
         secs = sr_s - mins * 60
-        d.text((pad + 14, 166), f"{mins:02d}:{secs:06.3f}", font=self.fb[38], fill=AMBER)
-        d.text((R - 14, 182), f"速度 {speed:4.1f}", font=self.fb[20], fill=INK, anchor="ra")
+        d.text((pad + 14, 144), f"{mins:02d}:{secs:06.3f}", font=self.fb[38], fill=AMBER)
+        d.text((R - 14, 158), f"速度 {speed:4.1f}", font=self.fb[20], fill=INK, anchor="ra")
 
-        # Progress bar
-        bx0, by0, bx1, by1 = pad + 14, 224, R - 14, 240
-        d.rounded_rectangle([bx0, by0, bx1, by1], radius=6, fill=(28, 33, 48))
+        bx0, by0, bx1, by1 = pad + 14, 198, R - 14, 212
+        d.rounded_rectangle([bx0, by0, bx1, by1], radius=5, fill=(28, 33, 48))
         fill_w = max(8, int((bx1 - bx0) * pct / 100.0))
-        d.rounded_rectangle([bx0, by0, bx0 + fill_w, by1], radius=6, fill=GOOD if pct > 98 else AMBER)
-        d.text((pad + 14, 244), f"路线进度 {pct:5.1f}%  (s={s_now:.0f}/2398)", font=self.f[13], fill=MUTED)
-        d.text((R - 14, 244), f"帧 {gframe}", font=self.f[13], fill=MUTED, anchor="ra")
+        d.rounded_rectangle([bx0, by0, bx0 + fill_w, by1], radius=5, fill=GOOD if pct > 98 else AMBER)
+        d.text((pad + 14, 216), f"路线进度 {pct:5.1f}%  (s={s_now:.0f}/2398)", font=self.f[12], fill=MUTED)
+        d.text((R - 14, 216), f"帧 {gframe}", font=self.f[12], fill=MUTED, anchor="ra")
 
-        # 3. Policy Action Heatmap (3x3) + Support Force Radar side-by-side
-        self._card(d, pad, 278, R, 514)
-        d.text((pad + 14, 290), "AI 实时决策分布", font=self.fb[15], fill=INK)
-        d.text((pad + 236, 290), "3D 支持力矢量 (俯视)", font=self.fb[15], fill=INK)
+        # 3. Left: 3x3 Policy Heatmap | Right: Value & Reward Telemetry
+        self._card(d, pad, 246, R, 444)
+        d.text((pad + 14, 256), "AI 实时决策分布", font=self.fb[14], fill=INK)
+        d.text((pad + 220, 256), "奖励与价值估计", font=self.fb[14], fill=INK)
 
         probs = step[2] if step else [0.0] * 9
         act = step[1] if step else 0
-        gx0, gy0 = pad + 18, 322
-        cell = 58
-        gap = 6
+        gx0, gy0 = pad + 16, 282
+        cell = 48
+        gap = 5
         for idx, (a_id, sym) in enumerate(GRID_CELLS):
             r_i, c_i = divmod(idx, 3)
             cx0 = gx0 + c_i * (cell + gap)
@@ -258,52 +324,32 @@ class LivePanelRenderer:
             )
             d.rounded_rectangle(
                 [cx0, cy0, cx0 + cell, cy0 + cell],
-                radius=8,
+                radius=7,
                 fill=bg_c,
                 outline=(255, 240, 160) if chosen else BORDER,
                 width=3 if chosen else 1,
             )
-            d.text((cx0 + cell // 2, cy0 + 20), sym, font=self.fb[20], fill=(12, 14, 20) if p > 0.55 else INK, anchor="mm")
-            d.text((cx0 + cell // 2, cy0 + 44), f"{p*100:.0f}%", font=self.f[13], fill=(12, 14, 20) if p > 0.55 else MUTED, anchor="mm")
+            d.text((cx0 + cell // 2, cy0 + 16), sym, font=self.fb[17], fill=(12, 14, 20) if p > 0.55 else INK, anchor="mm")
+            d.text((cx0 + cell // 2, cy0 + 36), f"{p*100:.0f}%", font=self.f[11], fill=(12, 14, 20) if p > 0.55 else MUTED, anchor="mm")
 
-        # Support-force radar circle on right half
-        rcx, rcy, rad = pad + 332, 412, 74
-        d.ellipse([rcx - rad, rcy - rad, rcx + rad, rcy + rad], fill=(14, 18, 28), outline=BORDER, width=2)
-        d.ellipse([rcx - rad // 2, rcy - rad // 2, rcx + rad // 2, rcy + rad // 2], outline=(30, 36, 54), width=1)
-        d.line([(rcx - rad, rcy), (rcx + rad, rcy)], fill=(30, 36, 54), width=1)
-        d.line([(rcx, rcy - rad), (rcx, rcy + rad)], fill=(30, 36, 54), width=1)
-        if step:
-            sx, sz, smag, stilt, gtouch, rtouch = step[11], step[12], step[13], step[14], step[15], step[16]
-            if smag > 0.01:
-                vx = max(-rad, min(rad, sx * rad * 0.9))
-                vy = max(-rad, min(rad, -sz * rad * 0.9))
-                col = BLUE if rtouch else AMBER
-                d.line([(rcx, rcy), (rcx + vx, rcy + vy)], fill=col, width=4)
-                d.ellipse([rcx + vx - 5, rcy + vy - 5, rcx + vx + 5, rcy + vy + 5], fill=col)
-                st_lab, st_col = ("双轨支撑" if rtouch else "着地支撑"), (BLUE if rtouch else GOOD)
-            elif gtouch:
-                st_lab, st_col = "瞬时接触", AMBER
-            else:
-                st_lab, st_col = "腾空飞行", MUTED
-            d.text((rcx, 496), f"{st_lab} · 合力 {smag:.2f} · 倾角 {stilt:.0f}°", font=self.f[13], fill=st_col, anchor="mm")
-        else:
-            d.text((rcx, 496), "等待实机画面…", font=self.f[13], fill=MUTED, anchor="mm")
-
-        # 4. Value & Reward Telemetry
-        self._card(d, pad, 526, R, 608)
         v_est = step[3] if step else 0.0
         rew = step[4] if step else 0.0
         ret = step[5] if step else 0.0
-        d.text((pad + 14, 538), "价值估计 (Value)", font=self.f[13], fill=MUTED)
-        d.text((pad + 14, 560), f"{v_est:+.2f}", font=self.fb[24], fill=AMBER)
-        d.text((pad + 175, 538), "单步奖励", font=self.f[13], fill=MUTED)
-        d.text((pad + 175, 560), f"{rew:+.3f}", font=self.fb[24], fill=GOOD if rew >= 0 else BAD)
-        d.text((R - 14, 538), "累计回报", font=self.f[13], fill=MUTED, anchor="ra")
-        d.text((R - 14, 560), f"{ret:+.1f}", font=self.fb[24], fill=INK, anchor="ra")
+        vx = pad + 220
+        d.text((vx, 288), "价值估计 (Value)", font=self.f[12], fill=MUTED)
+        d.text((vx, 306), f"{v_est:+.2f}", font=self.fb[24], fill=AMBER)
+        d.text((vx, 344), "本步奖励", font=self.f[12], fill=MUTED)
+        d.text((vx, 362), f"{rew:+.4f}", font=self.fb[20], fill=GOOD if rew >= 0 else BAD)
+        d.text((vx, 396), "累计回报", font=self.f[12], fill=MUTED)
+        d.text((vx, 412), f"{ret:+.1f}", font=self.fb[20], fill=INK)
 
-        # 5. Live Session Scoreboard & All-Time Benchmark
-        self._card(d, pad, 620, R, 804)
-        d.text((pad + 14, 632), "本场直播实时统计（全真实随机局）", font=self.fb[15], fill=INK)
+        # 4. Full 349-dim Observation Input Strips ("全部输入（按块；橙 = 正，蓝 = 负）")
+        self._card(d, pad, 454, R, 718)
+        self._draw_obs_strips(d, pad + 14, 464, R - 14, 712, obs_vec, (meta or {}).get("layout"))
+
+        # 5. Live Session Scoreboard (NO Human WR / TAS line per user preference!)
+        self._card(d, pad, 728, R, 862)
+        d.text((pad + 14, 738), "本场直播实时统计（全真实随机局）", font=self.fb[14], fill=INK)
         n_tot = int(stats.get("runs", 0))
         n_fin = int(stats.get("finishes", 0))
         cr = (n_fin / n_tot * 100.0) if n_tot else 0.0
@@ -312,31 +358,30 @@ class LivePanelRenderer:
         all_pb_hs = pb_info.get("hs", 4723)
         all_pb_sr = (pb_info.get("sr_ms") or 98632) / 1000.0
 
-        d.text((pad + 14, 664), f"已播局数: {n_tot}   通关: {n_fin}   通关率: {cr:.1f}%", font=self.f[17], fill=INK)
+        d.text((pad + 14, 766), f"已播局数: {n_tot}   通关: {n_fin}   通关率: {cr:.1f}%", font=self.f[15], fill=INK)
         s_best = f"HS {best_hs_s} ({best_sr_s:.2f}s)" if best_hs_s else "等待本场首通…"
-        d.text((pad + 14, 696), f"本场最快: {s_best}", font=self.fb[17], fill=GOOD if best_hs_s else MUTED)
-        d.line([(pad + 14, 730), (R - 14, 730)], fill=BORDER, width=1)
-        d.text((pad + 14, 742), f"AI 历史最高 PB:  HS {all_pb_hs} ({all_pb_sr:.3f}s)", font=self.fb[15], fill=AMBER)
-        d.text((pad + 14, 770), "人类世界纪录: HS 4736 (92.290s) · TAS: HS 4741", font=self.f[13], fill=MUTED)
+        d.text((pad + 14, 794), f"本场最快: {s_best}", font=self.fb[15], fill=GOOD if best_hs_s else MUTED)
+        d.line([(pad + 14, 824), (R - 14, 824)], fill=BORDER, width=1)
+        d.text((pad + 14, 833), f"AI 历史最高 PB:  HS {all_pb_hs} ({all_pb_sr:.3f}s)", font=self.fb[15], fill=AMBER)
 
-        # 6. Recent 5 Runs Ticker + Public Dashboard Footer
-        self._card(d, pad, 816, R, 1004)
-        d.text((pad + 14, 828), "最近实跑战绩", font=self.fb[15], fill=INK)
-        recent = list(stats.get("recent") or [])[-5:][::-1]
-        yy = 858
+        # 6. Recent 4 Runs Ticker + Public Dashboard Footer
+        self._card(d, pad, 872, R, 1014)
+        d.text((pad + 14, 882), "最近实跑战绩", font=self.fb[14], fill=INK)
+        recent = list(stats.get("recent") or [])[-4:][::-1]
+        yy = 908
         if not recent:
-            d.text((pad + 14, yy), "首局进行中，完成后自动更新战绩…", font=self.f[15], fill=MUTED)
+            d.text((pad + 14, yy), "首局进行中，完成后自动更新战绩…", font=self.f[13], fill=MUTED)
         for rec in recent:
             fin = bool(rec.get("finished"))
             col = GOOD if fin else BAD
             tag = f"HS {rec.get('hs')} ({rec.get('sr_s', 0):.2f}s)" if fin else f"S{rec.get('sector', '?')} {rec.get('end', '翻车')}"
-            d.text((pad + 14, yy), f"#{rec.get('seq', 0)}  u{rec.get('update', 0)}", font=self.f[15], fill=MUTED)
-            d.text((R - 14, yy), tag, font=self.fb[15], fill=col, anchor="ra")
-            yy += 27
+            d.text((pad + 14, yy), f"#{rec.get('seq', 0)}  u{rec.get('update', 0)}", font=self.f[13], fill=MUTED)
+            d.text((R - 14, yy), tag, font=self.fb[14], fill=col, anchor="ra")
+            yy += 24
 
         # Footer banner
-        self._card(d, pad, 1016, R, 1066)
-        d.text((PANEL_W // 2, 1041), "在线实时看板 & 挑战 AI: ballrain.swung0x48.com", font=self.fb[15], fill=CYAN, anchor="mm")
+        self._card(d, pad, 1024, R, 1068)
+        d.text((PANEL_W // 2, 1046), "在线实时看板 & 挑战 AI: ballrain.swung0x48.com", font=self.fb[14], fill=CYAN, anchor="mm")
 
         return pygame.image.frombuffer(im.tobytes(), (PANEL_W, H), "RGB")
 
@@ -461,7 +506,7 @@ def main() -> int:
     def show_intermission(title: str, subtitle: str, lines: list, duration_s: float, meta: dict | None, status_txt: str) -> bool:
         pb_info = _load_json(pb_path, {"hs": 4723, "sr_ms": 98632})
         card = panel_r.render_card(title, subtitle, lines, "实时训练看板 & 试玩挑战: https://ballrain.swung0x48.com")
-        pan = panel_r.render(meta=meta, step=None, gframe=0, stats=stats, pb_info=pb_info, status_text=status_txt)
+        pan = panel_r.render(meta=meta, step=None, obs_vec=None, gframe=0, stats=stats, pb_info=pb_info, status_text=status_txt)
         t_end = time.monotonic() + duration_s
         while time.monotonic() < t_end:
             if not pump_events():
@@ -492,6 +537,13 @@ def main() -> int:
         tele = _load_json(bundle / "telemetry.json", {"steps": []})
         steps = tele.get("steps") or []
         step_frames = [int(s[0]) for s in steps]
+        obs_arr = None
+        obs_p = bundle / "obs_i8.npy"
+        if obs_p.is_file():
+            try:
+                obs_arr = np.load(obs_p).astype(np.float32) / 127.0
+            except Exception:
+                obs_arr = None
 
         pipe = None
         proc = None
@@ -503,7 +555,7 @@ def main() -> int:
         )
         last_seq = -1
         last_step_idx = -2
-        pan_surf = panel_r.render(meta=meta, step=None, gframe=0, stats=stats, pb_info=pb_info, status_text="正在启动原版游戏…")
+        pan_surf = panel_r.render(meta=meta, step=None, obs_vec=None, gframe=0, stats=stats, pb_info=pb_info, status_text="正在启动原版游戏…")
 
         try:
             pipe = LivePipeReceiver()
@@ -555,9 +607,11 @@ def main() -> int:
                     if idx != last_step_idx or now - last_panel_t >= 0.25:
                         last_step_idx = idx
                         cur_step = steps[idx] if 0 <= idx < len(steps) else None
+                        cur_obs = obs_arr[idx] if (obs_arr is not None and 0 <= idx < len(obs_arr)) else None
                         pan_surf = panel_r.render(
                             meta=meta,
                             step=cur_step,
+                            obs_vec=cur_obs,
                             gframe=gframe,
                             stats=stats,
                             pb_info=pb_info,

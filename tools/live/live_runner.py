@@ -163,9 +163,9 @@ def main() -> int:
                 time.sleep(1.5)
                 continue
 
-            # 3. Reload checkpoint if updated
+            # 3. Reload checkpoint if updated (or if env needs rebuild after an error)
             st = ckpt_path.stat()
-            if model is None or abs(st.st_mtime - loaded_mtime) > 0.01:
+            if model is None or env is None or abs(st.st_mtime - loaded_mtime) > 0.01:
                 if env is not None:
                     try:
                         env.close()
@@ -198,6 +198,7 @@ def main() -> int:
             obs, info = env.reset(options={"new_process": True})
 
             steps_out = []
+            obs_quant = []
             ret = 0.0
             end_reason = "cap"
             finished = False
@@ -210,6 +211,7 @@ def main() -> int:
 
             for step_i in range(args.max_steps):
                 f_now = int(env.session.frames_done)
+                obs_raw = np.asarray(obs, dtype=np.float32)
                 x = normalize(obs, rms)
                 with torch.no_grad():
                     logits, val = model(torch.as_tensor(x)[None])
@@ -227,7 +229,9 @@ def main() -> int:
                     spd = float(np.linalg.norm(v3))
                     btype = int(o.ball["type"])
 
-                sx, sz, smag, stilt, gtouch, rtouch = _extract_support(np.asarray(obs, np.float32), slices)
+                sx, sz, smag, stilt, gtouch, rtouch = _extract_support(obs_raw, slices)
+                # Quantize raw 349-dim obs clipped to [-1, 1] into int8 [-127, 127] for tiny ultra-fast strip rendering
+                obs_quant.append(np.rint(np.clip(obs_raw, -1.0, 1.0) * 127.0).astype(np.int8))
 
                 obs, r, term, trunc, info = env.step(act)
                 ret += float(r)
@@ -328,9 +332,12 @@ def main() -> int:
                 "post_frames": int(post_frames),
                 "sim_s": round(float(fr["delta"].sum()) / 1000.0, 2),
                 "post_s": round(post_s, 2),
+                "layout": [[str(nm), int(k)] for nm, k in env.fx._layout],
                 "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "wall_s": round(time.time() - t0, 2),
             }
+            if obs_quant:
+                np.save(tmp_dir / "obs_i8.npy", np.asarray(obs_quant, dtype=np.int8))
             (tmp_dir / "telemetry.json").write_text(
                 json.dumps({"steps": steps_out}, separators=(",", ":")),
                 encoding="utf-8",
