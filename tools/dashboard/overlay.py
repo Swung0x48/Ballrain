@@ -460,6 +460,12 @@ class Panel:
         self.lay = [tuple(e) for e in panel.get("layout") or []]
         self.lay_tas = [tuple(e) for e in panel.get("layout_tas") or []]
         self.feat = panel.get("feat") or {}
+        # Display-side anti-flicker state for support-force visualization (contact-gated hold)
+        self._sv_last_g: int | None = None
+        self._sv_hold_raw: dict | None = None
+        self._sv_hold_left: int = 0
+
+    SUPPORT_HOLD_FRAMES = 3  # max 60 fps video frames (~50 ms) to bridge IVP seam handoffs while geom_contact == 1
 
     # ------------------------------------------------------------------------------ lookups
     def source(self, tick: int) -> str:
@@ -487,7 +493,7 @@ class Panel:
         return "none", None
 
     # ------------------------------------------------------------------------------ drawing
-    def draw(self, g: int):
+    def draw(self, g: int, g_prev: int | None = None):
         from PIL import Image, ImageDraw
         im = Image.new("RGB", (PANEL_W, H), PANEL_BG)
         d = ImageDraw.Draw(im)
@@ -495,6 +501,7 @@ class Panel:
         d.line([(2, 2), (2, H - 3)], fill=(60, 44, 18), width=1)
         kind, rec = self.state_at(g)
         B = self._blocks(kind, rec)
+        sv, B_contacts = self._resolve_support(kind, rec, B, g, g_prev)
         x0, R = 12, PANEL_W - 12
         self._header(im, d, x0, R, g, kind, rec)
         self._hr(d, 112)
@@ -508,9 +515,9 @@ class Panel:
         self._hr(d, 428)
         self._motion_text(d, x0, 434, R, B)
         self._hr(d, 534)
-        self._support_viz(d, x0, 540, R, rec, B)
+        self._support_viz(d, x0, 540, R, rec, B, sv=sv)
         self._hr(d, 664, col=(64, 48, 22))
-        self._contacts(d, x0, 670, B)
+        self._contacts(d, x0, 670, B_contacts)
         self._hr(d, 770)
         self._reward(d, x0, 776, R, kind, rec, g)
         self._hr(d, 880)
@@ -825,7 +832,8 @@ class Panel:
 
     @staticmethod
     def _bar(d, x, y, w, v, col):
-        v = max(0.0, min(1.0, float(v)))
+        v = float(v)
+        v = max(0.0, min(1.0, v)) if math.isfinite(v) else 0.0
         d.rectangle([x, y, x + w, y + 9], fill=(22, 26, 40), outline=(60, 50, 30))
         if v > 0:
             d.rectangle([x + 1, y + 1, x + 1 + (w - 2) * v, y + 8], fill=col)
@@ -845,102 +853,214 @@ class Panel:
         px, py = -uy * hw, ux * hw
         d.polygon([(x1, y1), (bx + px, by + py), (bx - px, by - py)], fill=col)
 
-    def _support_vectors(self, rec, B: dict) -> dict:
-        """Extract 3D contact / support force vectors projected into:
-        - Top-down horizontal (sx right, sz up — camera-aligned, strictly +x right, +z up)
-        - Route cross-section (lat right, y up — perpendicular to path_tangent_cam, fallback sx)."""
-        if not B:
-            return {"source": None, "items": [], "resultant": None}
-        cy_, sy_ = self._rot(rec)
-        lx, lz = cy_, -sy_
-        if "path_tangent_cam" in B:
-            tx, tz = float(B["path_tangent_cam"][0]), float(B["path_tangent_cam"][1])
-            th = math.hypot(tx, tz)
-            if th > 1e-6:
-                lx, lz = tz / th, -tx / th
+    @staticmethod
+    def _clip_ray(cx: float, cy: float, x1: float, y1: float, box: tuple[float, float, float, float]):
+        """Clip segment (cx, cy) -> (x1, y1) to box (xlo, ylo, xhi, yhi) while preserving ray direction."""
+        xlo, ylo, xhi, yhi = box
+        dx, dy = x1 - cx, y1 - cy
+        t = 1.0
+        if dx > 1e-9:
+            t = min(t, (xhi - cx) / dx)
+        elif dx < -1e-9:
+            t = min(t, (xlo - cx) / dx)
+        if dy > 1e-9:
+            t = min(t, (yhi - cy) / dy)
+        elif dy < -1e-9:
+            t = min(t, (ylo - cy) / dy)
+        t = max(0.0, t)
+        return cx + dx * t, cy + dy * t
 
-        def proj(vx, vy, vz):
-            sx = vx * cy_ - vz * sy_
-            sz = vx * sy_ + vz * cy_
-            lat = vx * lx + vz * lz
-            return sx, vy, sz, lat
+    @staticmethod
+    def _finite(*vals) -> bool:
+        return all(math.isfinite(v) for v in vals)
+
+    @classmethod
+    def _support_raw(cls, B: dict) -> dict:
+        """Extract raw directional-frame 3D support/contact vectors with NaN/Inf and degenerate-normal guards."""
+        if not B:
+            return {"source": None, "items": [], "resultant": None, "geom_touch": False}
+        # Prefer explicit geom_contact when present (strict airborne gate); fall back to contact_agg touch count.
+        if "geom_contact" in B:
+            gc = float(B["geom_contact"][0])
+            geom_touch = math.isfinite(gc) and gc > 0.5
+        elif "contact_agg" in B:
+            nt = float(B["contact_agg"][3])
+            geom_touch = math.isfinite(nt) and nt > 1e-4
+        else:
+            geom_touch = False
 
         items, resultant, source = [], None, None
-        geom_touch = False
-        if "contact_agg" in B and float(B["contact_agg"][3]) > 1e-4:
-            geom_touch = True
-        elif "geom_contact" in B and float(B["geom_contact"][0]) > 0.5:
-            geom_touch = True
+        extra = {}
         if "pressure" in B or "pressure_agg" in B:
             source = "pressure"
             if "pressure" in B:
+                extra["pressure_arr"] = B["pressure"]
                 for i, c in enumerate(B["pressure"].reshape(-1, 7)):
-                    if c[0] > 0.5 and c[1] > 1e-4:
-                        p = float(c[1])
-                        nx, ny, nz = float(c[2]), float(c[3]), float(c[4])
-                        nh = math.sqrt(nx * nx + ny * ny + nz * nz)
-                        if nh > 1e-6:
-                            nx, ny, nz = nx / nh, ny / nh, nz / nh
-                        tilt = math.degrees(math.atan2(math.hypot(nx, nz), ny))
-                        items.append({
-                            "idx": i + 1, "mag": p, "rail": bool(c[6] > 0.5),
-                            "vec": proj(nx * p, ny * p, nz * p),
-                            "unit": proj(nx, ny, nz), "tilt": tilt,
-                        })
+                    pres, p, nx, ny, nz, rail_v = (float(c[0]), float(c[1]), float(c[2]), float(c[3]),
+                                                   float(c[4]), float(c[6]))
+                    if not cls._finite(pres, p, nx, ny, nz, rail_v) or pres <= 0.5 or p <= 1e-4:
+                        continue
+                    nh = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if not math.isfinite(nh) or nh <= 1e-6:
+                        continue
+                    nx, ny, nz = nx / nh, ny / nh, nz / nh
+                    items.append({
+                        "idx": i + 1, "mag": p, "rail": rail_v > 0.5,
+                        "vec3": (nx * p, ny * p, nz * p), "unit3": (nx, ny, nz),
+                        "tilt": math.degrees(math.atan2(math.hypot(nx, nz), ny)),
+                    })
             if "pressure_agg" in B:
                 pa = B["pressure_agg"]
-                fx, fy, fz = float(pa[1]), float(pa[2]), float(pa[3])
-                mag = math.sqrt(fx * fx + fy * fy + fz * fz)
-                if mag > 1e-4:
-                    horiz = math.hypot(fx, fz)
-                    resultant = {
-                        "mag": mag, "total": float(pa[0]), "vert": fy, "horiz": horiz,
-                        "tilt": math.degrees(math.atan2(horiz, fy)),
-                        "vec": proj(fx, fy, fz),
-                        "n_contacts": int(round(float(pa[4]) * 4)),
-                    }
+                extra["pressure_agg_arr"] = pa
+                tot, fx, fy, fz, nc = float(pa[0]), float(pa[1]), float(pa[2]), float(pa[3]), float(pa[4])
+                if cls._finite(tot, fx, fy, fz, nc):
+                    mag = math.sqrt(fx * fx + fy * fy + fz * fz)
+                    if math.isfinite(mag) and mag > 1e-4:
+                        horiz = math.hypot(fx, fz)
+                        resultant = {
+                            "mag": mag, "total": tot, "vert": fy, "horiz": horiz,
+                            "tilt": math.degrees(math.atan2(horiz, fy)),
+                            "vec3": (fx, fy, fz),
+                            "n_contacts": int(round(nc * 4)),
+                        }
         elif "contacts" in B or "contact_agg" in B or "normal_cam" in B:
             source = "contacts"
             if "contacts" in B:
                 for i, c in enumerate(B["contacts"].reshape(-1, 8)):
-                    if c[0] > 0.5 and c[1] >= 0.95:  # touching (CONTACT_TOUCH_GAP = 0.1 -> proximity >= 0.95)
-                        nx, ny, nz = float(c[2]), float(c[3]), float(c[4])
-                        nh = math.sqrt(nx * nx + ny * ny + nz * nz)
-                        if nh > 1e-6:
-                            nx, ny, nz = nx / nh, ny / nh, nz / nh
-                            mag = 0.72
-                            items.append({
-                                "idx": i + 1, "mag": mag, "rail": bool(c[6] > 0.5),
-                                "vec": proj(nx * mag, ny * mag, nz * mag),
-                                "unit": proj(nx, ny, nz),
-                                "tilt": math.degrees(math.atan2(math.hypot(nx, nz), ny)),
-                            })
+                    pres, prox, nx, ny, nz, rail_v = (float(c[0]), float(c[1]), float(c[2]), float(c[3]),
+                                                      float(c[4]), float(c[6]))
+                    if not cls._finite(pres, prox, nx, ny, nz, rail_v) or pres <= 0.5 or prox < 0.95:
+                        continue  # touching (CONTACT_TOUCH_GAP = 0.1 -> proximity >= 0.95)
+                    nh = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if not math.isfinite(nh) or nh <= 1e-6:
+                        continue
+                    nx, ny, nz = nx / nh, ny / nh, nz / nh
+                    mag = 0.72
+                    items.append({
+                        "idx": i + 1, "mag": mag, "rail": rail_v > 0.5,
+                        "vec3": (nx * mag, ny * mag, nz * mag), "unit3": (nx, ny, nz),
+                        "tilt": math.degrees(math.atan2(math.hypot(nx, nz), ny)),
+                    })
             rn = None
             if "contact_agg" in B:
                 ca = B["contact_agg"]
-                if math.sqrt(float(ca[0] ** 2 + ca[1] ** 2 + ca[2] ** 2)) > 1e-4:
-                    rn = (float(ca[0]), float(ca[1]), float(ca[2]))
-            elif "normal_cam" in B and ("geom_contact" not in B or B["geom_contact"][0] > 0.5):
+                cx_, cy_, cz_ = float(ca[0]), float(ca[1]), float(ca[2])
+                if cls._finite(cx_, cy_, cz_) and math.sqrt(cx_ * cx_ + cy_ * cy_ + cz_ * cz_) > 1e-4:
+                    rn = (cx_, cy_, cz_)
+            elif "normal_cam" in B and ("geom_contact" not in B or geom_touch):
                 nc = B["normal_cam"]
-                if math.sqrt(float(nc[0] ** 2 + nc[1] ** 2 + nc[2] ** 2)) > 1e-4:
-                    rn = (float(nc[0]), float(nc[1]), float(nc[2]))
+                cx_, cy_, cz_ = float(nc[0]), float(nc[1]), float(nc[2])
+                if cls._finite(cx_, cy_, cz_) and math.sqrt(cx_ * cx_ + cy_ * cy_ + cz_ * cz_) > 1e-4:
+                    rn = (cx_, cy_, cz_)
             if rn is not None:
                 nh = math.sqrt(rn[0] ** 2 + rn[1] ** 2 + rn[2] ** 2)
-                nx, ny, nz = rn[0] / nh, rn[1] / nh, rn[2] / nh
-                mag = 0.75
-                horiz = math.hypot(nx * mag, nz * mag)
-                resultant = {
-                    "mag": mag, "total": mag, "vert": ny * mag, "horiz": horiz,
-                    "tilt": math.degrees(math.atan2(math.hypot(nx, nz), ny)),
-                    "vec": proj(nx * mag, ny * mag, nz * mag),
-                    "n_contacts": len(items),
-                }
-        return {"source": source, "items": items, "resultant": resultant, "geom_touch": geom_touch}
+                if math.isfinite(nh) and nh > 1e-6:
+                    nx, ny, nz = rn[0] / nh, rn[1] / nh, rn[2] / nh
+                    mag = 0.75
+                    horiz = math.hypot(nx * mag, nz * mag)
+                    resultant = {
+                        "mag": mag, "total": mag, "vert": ny * mag, "horiz": horiz,
+                        "tilt": math.degrees(math.atan2(math.hypot(nx, nz), ny)),
+                        "vec3": (nx * mag, ny * mag, nz * mag),
+                        "n_contacts": len(items),
+                    }
+        out = {"source": source, "items": items, "resultant": resultant, "geom_touch": geom_touch}
+        out.update(extra)
+        return out
 
-    def _support_viz(self, d, x0, y0, R, rec, B):
+    def _project_support(self, raw: dict, rec, B: dict, *, held: bool = False) -> dict:
+        """Project raw directional-frame 3D vectors into Top-Down (sx right, sz up) and Cross-Section (lat, y)."""
+        cy_, sy_ = self._rot(rec)
+        if not self._finite(cy_, sy_):
+            cy_, sy_ = 1.0, 0.0
+        lx, lz = cy_, -sy_
+        if B and "path_tangent_cam" in B:
+            tx, tz = float(B["path_tangent_cam"][0]), float(B["path_tangent_cam"][1])
+            if self._finite(tx, tz):
+                th = math.hypot(tx, tz)
+                if th > 1e-6:
+                    lx, lz = tz / th, -tx / th
+
+        def proj(vx, vy, vz):
+            return vx * cy_ - vz * sy_, vy, vx * sy_ + vz * cy_, vx * lx + vz * lz
+
+        items = [{
+            "idx": it["idx"], "mag": it["mag"], "rail": it["rail"], "tilt": it["tilt"],
+            "vec": proj(*it["vec3"]), "unit": proj(*it["unit3"]),
+        } for it in raw["items"]]
+        res = None
+        if raw["resultant"] is not None:
+            r = raw["resultant"]
+            res = {
+                "mag": r["mag"], "total": r["total"], "vert": r["vert"], "horiz": r["horiz"],
+                "tilt": r["tilt"], "n_contacts": r["n_contacts"], "vec": proj(*r["vec3"]),
+            }
+        return {"source": raw["source"], "items": items, "resultant": res,
+                "geom_touch": raw["geom_touch"], "held": held}
+
+    def _support_vectors(self, rec, B: dict) -> dict:
+        """Stateless 3D contact / support force extraction + projection (Top-Down +x right/+z up, Cross-Section lat/y)."""
+        return self._project_support(self._support_raw(B), rec, B, held=False)
+
+    def _resolve_support(self, kind: str, rec, B: dict, g: int, g_prev: int | None) -> tuple[dict, dict]:
+        """Display-side anti-flicker resolution for 60 fps video frames:
+        1) Window aggregation over [g_prev+1 .. g] when touching (bridges 1-PSI IVP seam handoffs).
+        2) Contact-gated display hold up to SUPPORT_HOLD_FRAMES (~50 ms) ONLY while geom_contact == 1.
+        3) Zero-lag clear on the first airborne frame (geom_contact == 0)."""
+        eff_prev = g_prev
+        if self._sv_last_g is None or g <= self._sv_last_g or (g - self._sv_last_g) > 30:
+            self._sv_hold_raw = None
+            self._sv_hold_left = 0
+        elif eff_prev is None:
+            eff_prev = self._sv_last_g
+
+        raw = self._support_raw(B)
+        raw_disp = raw
+        held = False
+
+        # (1) Within-frame tick window aggregation [g_prev+1 .. g] (only while currently touching)
+        if (kind == "agent" and raw["source"] == "pressure" and raw["resultant"] is None
+                and raw["geom_touch"] and eff_prev is not None and 0 < g - eff_prev <= 30 and len(self.step_f)):
+            j_hi = int(np.searchsorted(self.step_f, g - 1, side="right")) - 1
+            j_prev = (int(np.searchsorted(self.step_f, eff_prev - 1, side="right")) - 1
+                      if eff_prev - 1 >= self.agent_start else -1)
+            j_lo = max(0, j_prev + 1)
+            for jj in range(j_hi - 1, j_lo - 1, -1):
+                rj = self._support_raw(self._blocks("agent", self.p["steps"][jj]))
+                if rj["resultant"] is not None:
+                    raw_disp = dict(rj, geom_touch=True)
+                    break
+
+        # (2) Contact-gated display hold (<= SUPPORT_HOLD_FRAMES) vs zero-lag airborne clear
+        if raw_disp["resultant"] is not None:
+            self._sv_hold_raw = raw_disp
+            self._sv_hold_left = self.SUPPORT_HOLD_FRAMES
+        elif (raw["source"] == "pressure" and raw["geom_touch"]
+              and self._sv_hold_raw is not None and self._sv_hold_left > 0):
+            self._sv_hold_left -= 1
+            raw_disp = dict(self._sv_hold_raw, geom_touch=True)
+            held = True
+        else:
+            self._sv_hold_raw = None
+            self._sv_hold_left = 0
+
+        self._sv_last_g = g
+        sv = self._project_support(raw_disp, rec, B, held=held)
+
+        B_contacts = B
+        if raw_disp is not raw and B:
+            B_contacts = dict(B)
+            if "pressure_arr" in raw_disp:
+                B_contacts["pressure"] = raw_disp["pressure_arr"]
+            if "pressure_agg_arr" in raw_disp:
+                B_contacts["pressure_agg"] = raw_disp["pressure_agg_arr"]
+        return sv, B_contacts
+
+    def _support_viz(self, d, x0, y0, R, rec, B, sv: dict | None = None):
         """Dual 3D support-force visualization: Top-Down horizontal (X right, Z up) + Route Cross-Section
         elevation (lateral vs vertical), plus live resultant & per-contact tilt/magnitude readout."""
-        sv = self._support_vectors(rec, B)
+        if sv is None:
+            sv = self._support_vectors(rec, B)
         is_force = sv["source"] != "contacts"
         size = 98
         top = y0 + 20
@@ -951,6 +1071,7 @@ class Panel:
         d.rectangle([x1, top, x1 + size, top + size], fill=(5, 8, 18), outline=(70, 56, 30))
         cx1, cy1 = x1 + size / 2, top + size / 2
         rad1 = 35.0
+        box1 = (x1 + 3.0, top + 3.0, x1 + size - 3.0, top + size - 3.0)
         for frac, col in ((0.5, (28, 34, 52)), (1.0, (48, 56, 80))):
             rr = rad1 * frac
             d.ellipse([cx1 - rr, cy1 - rr, cx1 + rr, cy1 + rr], outline=col)
@@ -964,6 +1085,7 @@ class Panel:
         d.rectangle([x2, top, x2 + size, top + size], fill=(5, 8, 18), outline=(70, 56, 30))
         cx2, cy2 = x2 + size / 2, top + 68
         rad2 = 41.0
+        box2 = (x2 + 3.0, top + 3.0, x2 + size - 3.0, top + size - 3.0)
         for deg in (30, 60, 120, 150):
             a = math.radians(deg)
             d.line([(cx2, cy2), (cx2 + math.cos(a) * rad2, cy2 - math.sin(a) * rad2)], fill=(24, 30, 46))
@@ -999,31 +1121,33 @@ class Panel:
         d.ellipse([cx1 - 3.5, cy1 - 3.5, cx1 + 3.5, cy1 + 3.5], fill=ball_fill, outline=ball_out)
         d.ellipse([cx2 - 3.5, cy2 - 3.5, cx2 + 3.5, cy2 + 3.5], fill=ball_fill, outline=ball_out)
 
-        # Component contact force vectors
+        # Component contact force vectors (clamped strictly inside plot boxes)
         for it in items:
             col = RAIL_COL if it["rail"] else SURF_COL
             sx, sy, sz, lat = it["vec"]
             ux, uy, uz, ulat = it["unit"]
             if math.hypot(ux, uz) > 0.15:
-                px, py = cx1 - ux * 5.5, cy1 + uz * 5.5
+                px, py = self._clip_ray(cx1, cy1, cx1 - ux * 5.5, cy1 + uz * 5.5, box1)
                 d.ellipse([px - 2.0, py - 2.0, px + 2.0, py + 2.0], fill=col)
-            self._arrow(d, cx1, cy1, cx1 + sx * rad1, cy1 - sz * rad1, col, width=2, head=6)
+            ex1, ey1 = self._clip_ray(cx1, cy1, cx1 + sx * rad1, cy1 - sz * rad1, box1)
+            self._arrow(d, cx1, cy1, ex1, ey1, col, width=2, head=6)
             if math.hypot(ulat, uy) > 0.15:
-                px, py = cx2 - ulat * 5.5, cy2 + uy * 5.5
+                px, py = self._clip_ray(cx2, cy2, cx2 - ulat * 5.5, cy2 + uy * 5.5, box2)
                 d.ellipse([px - 2.0, py - 2.0, px + 2.0, py + 2.0], fill=col)
-            self._arrow(d, cx2, cy2, cx2 + lat * rad2, cy2 - sy * rad2, col, width=2, head=6)
+            ex2, ey2 = self._clip_ray(cx2, cy2, cx2 + lat * rad2, cy2 - sy * rad2, box2)
+            self._arrow(d, cx2, cy2, ex2, ey2, col, width=2, head=6)
 
-        # Resultant support force vector (drawn on top in bold gold)
+        # Resultant support force vector (drawn on top in bold gold, clamped strictly inside plot boxes)
         if res is not None:
             sx, sy, sz, lat = res["vec"]
-            h_px = math.hypot(sx * rad1, sz * rad1)
-            if h_px >= 2.5:
-                self._arrow(d, cx1, cy1, cx1 + sx * rad1, cy1 - sz * rad1, AMBER, width=3, head=7)
+            ex1, ey1 = self._clip_ray(cx1, cy1, cx1 + sx * rad1, cy1 - sz * rad1, box1)
+            if math.hypot(ex1 - cx1, ey1 - cy1) >= 2.5:
+                self._arrow(d, cx1, cy1, ex1, ey1, AMBER, width=3, head=7)
             elif res["vert"] > 0.05:
                 d.ellipse([cx1 - 2.8, cy1 - 2.8, cx1 + 2.8, cy1 + 2.8], fill=AMBER)
-            v_px = math.hypot(lat * rad2, sy * rad2)
-            if v_px >= 2.5:
-                self._arrow(d, cx2, cy2, cx2 + lat * rad2, cy2 - sy * rad2, AMBER, width=3, head=7)
+            ex2, ey2 = self._clip_ray(cx2, cy2, cx2 + lat * rad2, cy2 - sy * rad2, box2)
+            if math.hypot(ex2 - cx2, ey2 - cy2) >= 2.5:
+                self._arrow(d, cx2, cy2, ex2, ey2, AMBER, width=3, head=7)
 
         # Numeric readout in Column 3 (5 clean rows inside height 98)
         mid = (x3 + R) / 2
@@ -1201,7 +1325,7 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
             canvas.paste(Image.frombuffer("RGB", (GAME_W, H), buf, "raw", "RGB", 0, 1), (0, 0))
             g = int(game_frame[j])
             if g != last_g:
-                last_panel = pn.draw(g)
+                last_panel = pn.draw(g, g_prev=last_g)
                 last_g = g
             canvas.paste(last_panel, (GAME_W, 0))
             enc.stdin.write(canvas.tobytes())

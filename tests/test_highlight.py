@@ -390,6 +390,118 @@ def test_support_vectors_orientation_and_modes():
     assert sv_fb["resultant"] is not None and math.isclose(sv_fb["resultant"]["tilt"], 0.0, abs_tol=1e-4)
 
 
+def test_support_anti_flicker_and_safety():
+    """Verify (a) within-frame tick window aggregation, (b) 1-3 frame contact-gated hold while
+    geom_contact=1, (c) zero-lag clear when geom_contact=0, (d) downward arrow clamping, and
+    (e) NaN/Inf/degenerate normal safety."""
+    import math
+    import overlay
+    from ballrain import tas
+
+    lay = [["geom_contact", 1], ["path_tangent_cam", 2], ["pressure", 14], ["pressure_agg", 5], ["contact_agg", 5]]
+
+    def mk_x(gc: float, p: float, n=(0.0, 1.0, 0.0), yaw_t=(0.0, 1.0)):
+        nx, ny, nz = n
+        pr = [1.0, p, nx, ny, nz, nx, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] if p > 0 else [0.0] * 14
+        pa = [p, nx * p, ny * p, nz * p, 0.25] if p > 0 else [0.0] * 5
+        ca = [nx, ny, nz, 0.25 if gc > 0.5 else 0.0, 0.0] if gc > 0.5 else [0.0] * 5
+        return [gc, yaw_t[0], yaw_t[1]] + pr + pa + ca
+
+    def mk_step(f: int, x, yaw: float = 0.0):
+        return {"f": f, "sr": f * 7.5, "sector": 1, "cps": 0, "ball": 0, "valid": True, "speed": 10.0,
+                "fan": [8.0] * 8, "heights": [0.0] * 49, "hit": [1] * 49, "yaw": yaw,
+                "cam": [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]], "x": x, "a": 0,
+                "probs": [1 / 9] * 9, "v": 1.0, "r": 0.0, "terms": {}, "ret": 0.0, "step": f // 2 + 1}
+
+    # Build a synthetic sequence (action_repeat=2, ~4 ticks per 60 fps video frame):
+    # f=0,2: steady floor (gc=1, p=0.5)
+    # f=4: steady floor (p=0.5), f=6: 1-PSI blank seam at end of video frame g=7 (window [4..7] must bridge!)
+    # f=8,10,12,14,16,18,20,22: 4 consecutive video frames (g=11,15,19,23) with gc=1, p=0 (hold lasts 3 frames, expires on 4th)
+    # f=24,26: steady floor again (g=27) -> f=28: floor, f=30: AIRBORNE (gc=0, p=0) at g=31 (must drop to None with ZERO lag!)
+    steps = [
+        mk_step(0, mk_x(1.0, 0.50)),
+        mk_step(2, mk_x(1.0, 0.50)),
+        mk_step(4, mk_x(1.0, 0.55)),
+        mk_step(6, mk_x(1.0, 0.00)),   # 1-PSI blank inside window (3..7]
+        mk_step(8, mk_x(1.0, 0.00)),
+        mk_step(10, mk_x(1.0, 0.00)),  # hold frame 1 (g=11)
+        mk_step(12, mk_x(1.0, 0.00)),
+        mk_step(14, mk_x(1.0, 0.00)),  # hold frame 2 (g=15)
+        mk_step(16, mk_x(1.0, 0.00)),
+        mk_step(18, mk_x(1.0, 0.00)),  # hold frame 3 (g=19)
+        mk_step(20, mk_x(1.0, 0.00)),
+        mk_step(22, mk_x(1.0, 0.00)),  # hold expired (g=23 -> None, geom_touch=True)
+        mk_step(24, mk_x(1.0, 0.48)),
+        mk_step(26, mk_x(1.0, 0.48)),  # live again (g=27)
+        mk_step(28, mk_x(1.0, 0.48)),
+        mk_step(30, mk_x(0.0, 0.00)),  # airborne at g=31 -> ZERO lag clear!
+    ]
+    fr = tas.make_frames([7.5] * 40, [0] * 40)
+    panel = {"k": 0, "agent_start": 0, "tas": [], "steps": steps, "sr": list(np.arange(45) * 7.5),
+             "layout": lay, "layout_tas": [], "feat": {"camera": "world"}}
+    pn = overlay.Panel(panel, fr, {"run": "r10", "update": 1, "level": 1})
+
+    def step_resolve(g, g_prev):
+        kind, rec = pn.state_at(g)
+        B = pn._blocks(kind, rec)
+        return pn._resolve_support(kind, rec, B, g, g_prev)
+
+    sv, _ = step_resolve(3, None)
+    assert sv["resultant"] is not None and math.isclose(sv["resultant"]["mag"], 0.50, abs_tol=1e-6) and not sv["held"]
+
+    # (a) Window bridges 1-PSI blank at f=6 using f=4 (p=0.55) without consuming hold
+    sv, B_c = step_resolve(7, 3)
+    assert sv["resultant"] is not None and math.isclose(sv["resultant"]["mag"], 0.55, abs_tol=1e-6) and not sv["held"]
+    assert math.isclose(float(B_c["pressure_agg"][0]), 0.55, abs_tol=1e-6)
+
+    # (b) 1-3 video frames of gc=1 & p=0 stay rock-solid via contact-gated hold
+    for g_prev, g in ((7, 11), (11, 15), (15, 19)):
+        sv, _ = step_resolve(g, g_prev)
+        assert sv["resultant"] is not None and math.isclose(sv["resultant"]["mag"], 0.55, abs_tol=1e-6) and sv["held"]
+
+    # 4th consecutive blank frame (> SUPPORT_HOLD_FRAMES) expires cleanly
+    sv, _ = step_resolve(23, 19)
+    assert sv["resultant"] is None and sv["geom_touch"] and not sv["held"]
+
+    # Live again at g=27, then IMMEDIATELY airborne at g=31 (even though f=28 in window had p=0.48!)
+    sv, _ = step_resolve(27, 23)
+    assert sv["resultant"] is not None and math.isclose(sv["resultant"]["mag"], 0.48, abs_tol=1e-6)
+    sv, _ = step_resolve(31, 27)
+    assert sv["resultant"] is None and not sv["geom_touch"] and not sv["held"]
+
+    # (c) Downward cross-section arrow clamping preserves direction and stays strictly inside plot box
+    box = (120.0, 563.0, 212.0, 655.0)
+    cx, cy = 166.0, 628.0
+    ex, ey = overlay.Panel._clip_ray(cx, cy, cx + 10.0, cy + 41.0, box)
+    assert box[0] <= ex <= box[2] and box[1] <= ey <= box[3]
+    assert math.isclose(ey, box[3], abs_tol=1e-6)
+    assert math.isclose((ex - cx) / (ey - cy), 10.0 / 41.0, abs_tol=1e-6)
+
+    # (d) NaN / Inf / degenerate zero normals never crash and produce no bogus vectors
+    B_bad = {
+        "geom_contact": np.array([1.0]),
+        "path_tangent_cam": np.array([float("nan"), float("inf")]),
+        "pressure": np.array([
+            1.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0,          # degenerate zero normal
+            1.0, 0.7, float("nan"), 1.0, 0.0, 0.0, 1.0,  # NaN normal
+        ]),
+        "pressure_agg": np.array([0.8, float("inf"), 0.5, 0.0, 0.5]),
+    }
+    sv_bad = pn._support_vectors({"yaw": float("nan")}, B_bad)
+    assert sv_bad["items"] == [] and sv_bad["resultant"] is None
+
+    # Full draw check with ceiling downward force & NaN obs
+    if Path(r"C:\Windows\Fonts\msyh.ttc").is_file():
+        steps_edge = [
+            mk_step(0, mk_x(1.0, 0.95, n=(0.0, -1.0, 0.0))),  # full downward ceiling force
+            mk_step(2, [1.0, float("nan"), 0.0] + [1.0, 0.8, float("nan"), 0.0, 0.0, 0.0, 0.0] + [0.0] * 7
+                    + [0.8, float("nan"), 0.0, 0.0, 0.25] + [0.0] * 5),
+        ]
+        pn2 = overlay.Panel(dict(panel, steps=steps_edge), fr, {"run": "r10", "update": 1, "level": 1})
+        assert pn2.draw(1).size == (overlay.PANEL_W, overlay.H)
+        assert pn2.draw(3, g_prev=1).size == (overlay.PANEL_W, overlay.H)
+
+
 def test_public_meta_is_public_safe():
     import report
     run = D.Run("r6", Path("."), True)
