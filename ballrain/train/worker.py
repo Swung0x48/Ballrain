@@ -1014,6 +1014,10 @@ class Worker:
         _, _, mean32, inv32, m64, i64, k = c
         x32 = obs if (isinstance(obs, np.ndarray) and obs.dtype == np.float32) else np.asarray(obs, np.float32)
         out = self._x_buf
+        if x32.shape != mean32.shape or x32.shape != out.shape:
+            raise ValueError(
+                f"Worker._norm shape mismatch: obs={x32.shape}, rms={mean32.shape}, buf={out.shape}"
+            )
         if _HAVE_NUMBA and isinstance(obs, np.ndarray) and obs.dtype == np.float32:
             _norm_1d_nb(x32, mean32, inv32, m64, i64, k, float(clip), out)
             return out

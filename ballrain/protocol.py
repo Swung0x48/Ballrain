@@ -450,6 +450,8 @@ def parse_arrs(payload: bytes) -> list[ArrayCell]:
 
 
 def _parse_arrs_slice(buf, base: int, plen: int) -> list[ArrayCell]:
+    if plen < 2:
+        raise ProtocolError("ARRS: no count")
     (n,) = _U16.unpack_from(buf, base)
     if n == 0:
         return []
@@ -459,6 +461,8 @@ def _parse_arrs_slice(buf, base: int, plen: int) -> list[ArrayCell]:
     hdr_sz = ARRS_ITEM_HDR.size
     unpack = ARRS_ITEM_HDR.unpack_from
     for _ in range(n):
+        if pos + hdr_sz > end:
+            raise ProtocolError("ARRS header beyond payload")
         arr, row, col, ctype, ln = unpack(buf, pos)
         pos += hdr_sz
         if pos + ln > end:
@@ -549,7 +553,11 @@ def parse_observation(buf, offset: int = 0) -> Observation:
         elif tag == _TAG_ARRS:
             o.arrs = _parse_arrs_slice(raw, pos, plen)
         elif tag == _TAG_PHYS:
+            if plen < 2:
+                raise ProtocolError("PHYS: no count")
             (n,) = _U16.unpack_from(ba, pos)
+            if 2 + 4 * n > plen:
+                raise ProtocolError(f"PHYS: {n} items exceed payload {plen - 2}")
             o.phys = frombuf(ba, "<u4", count=n, offset=pos + 2) if n else _EMPTY_PHYS
         elif tag == _TAG_SCOR:
             if plen < _SCOR_SZ:

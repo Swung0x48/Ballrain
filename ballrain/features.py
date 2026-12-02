@@ -76,7 +76,6 @@ def _fan_edges_nb(y, h_ref, steps, fan_max, is_step, thresh):
 
 
 def _height_grid_fill_nb(y, bottom, h_clip, out_h, out_hit):
-    inv = 1.0 / h_clip
     neg = -h_clip
     for i in range(y.shape[0]):
         v = y[i]
@@ -86,7 +85,7 @@ def _height_grid_fill_nb(y, bottom, h_clip, out_h, out_hit):
                 d = neg
             elif d > h_clip:
                 d = h_clip
-            out_h[i] = d * inv
+            out_h[i] = d / h_clip
             out_hit[i] = 1.0
         else:
             out_h[i] = -1.0
@@ -817,13 +816,8 @@ class FeatureExtractor:
             vc[1] = vy / vs
             vc[2] = (vx * f0 + vz * f2) / vs
             F["speed"][0] = math.sqrt(vx * vx + vy * vy + vz * vz) / vs
-            rs = ball["rot_speed"]
-            rc = ball["rot_speed_change"]
             avs = c.angvel_scale
-            av = F["angvel"]
-            av[0] = (float(rs[0]) + float(rc[0])) / avs
-            av[1] = (float(rs[1]) + float(rc[1])) / avs
-            av[2] = (float(rs[2]) + float(rc[2])) / avs
+            F["angvel"][:] = (np.asarray(ball["rot_speed"]) + np.asarray(ball["rot_speed_change"])) / avs
             if c.spin:
                 w_world = spin_world(ball)
                 F["spin"][:] = to_frame(w_world, right, fwd) / avs

@@ -1,11 +1,13 @@
 """Parity tests for CPU worker/env/feature/geometry/path/protocol optimizations."""
 import math
 import queue
+import socket
+import struct
 import numpy as np
 import pytest
 import torch
 
-from ballrain import env as E, features as FX, geometry as G, path as RP, protocol as P, tas
+from ballrain import env as E, features as FX, geometry as G, path as RP, protocol as P, tas, transport as T
 from ballrain.fakegame import FakeLauncher
 from ballrain.train.ppo import ActorCritic, NumpyPolicy, RunningMeanStd, normalize
 from ballrain.train.worker import Worker, WorkerSpec, _limit_blas_threads
@@ -168,6 +170,180 @@ def test_worker_cached_norm_bit_exact_including_float64_prefix():
                 # Verify NumpyPolicy routes to head h
                 k = int(np.argmax(got[1:4]))
                 assert (k if got[1 + k] > 0 else 0) == h
+    finally:
+        if w.env is not None:
+            w.env.close()
+
+
+def test_angvel_and_height_grid_bit_exact_with_legacy():
+    """angvel must preserve legacy float32 addition/division and heights must use exact division."""
+    from ballrain.state import GameTracker
+
+    rng = np.random.default_rng(101)
+    cfg = FX.FeatureConfig(fan_dirs=0, height_grid=0, bodies=0, pickups=False, path_source="checkpoints")
+    fx = FX.FeatureExtractor(cfg)
+    angvel_sl = fx.slices()["angvel"]
+
+    tracker = GameTracker(1)
+    obs = P.Observation(frames_done=1)
+    ball = np.zeros(1, P.BALL_DT)[0]
+    ball["found"] = 1
+    ball["extra_radius"] = 2.0
+    obs.ball = ball
+    tracker.obs = obs
+
+    for _ in range(50):
+        rs = rng.normal(0.0, 25.0, 3).astype(np.float32)
+        rc = rng.normal(0.0, 5.0, 3).astype(np.float32)
+        ball["rot_speed"][:] = rs
+        ball["rot_speed_change"][:] = rc
+        vec, _ = fx.compute(tracker)
+        legacy = np.clip((np.asarray(ball["rot_speed"]) + np.asarray(ball["rot_speed_change"])) / cfg.angvel_scale,
+                         -cfg.clip, cfg.clip).astype(np.float32)
+        assert np.array_equal(vec[angvel_sl], legacy), f"angvel mismatch: {vec[angvel_sl]} vs {legacy}"
+
+    # Height grid division bit-exact parity
+    for h_clip in (3.0, 5.0, 7.0):
+        y = rng.uniform(-10.0, 10.0, 49)
+        y[::7] = np.nan
+        bottom = 1.25
+        out_h = np.empty_like(y)
+        out_hit = np.empty_like(y)
+        FX._height_grid_fill_nb(y, bottom, h_clip, out_h, out_hit)
+        hit = ~np.isnan(y)
+        want_h = np.where(hit, np.clip(y - bottom, -h_clip, h_clip), -h_clip) / h_clip
+        assert np.array_equal(out_h, want_h)
+        assert np.array_equal(out_hit, hit.astype(np.float64))
+
+
+def test_protocol_malformed_phys_and_arrs_raise_protocol_error():
+    def _wrap(tag: str, payload: bytes) -> bytes:
+        pad = (-len(payload)) & 3
+        body = P.SEC_HDR.pack(P.fourcc(tag), 1, 0, len(payload)) + payload + b"\0" * pad
+        hdr = P.MSG_HDR.pack(P.OBS_MAGIC, P.OBS_VERSION, 0, 24 + len(body), 1, 1, 0)
+        return hdr + body
+
+    # PHYS truncated count and count exceeding payload
+    for bad in (b"", b"\x01", struct.pack("<H", 5) + b"\x00" * 8):
+        with pytest.raises(P.ProtocolError):
+            P.parse_observation(_wrap("PHYS", bad))
+
+    # ARRS truncated count, truncated item header, truncated cell body
+    for bad in (
+        b"",
+        b"\x01",
+        struct.pack("<H", 1) + b"\x00" * (P.ARRS_ITEM_HDR.size - 1),
+        struct.pack("<H", 1) + P.ARRS_ITEM_HDR.pack(0, 0, 0, 1, 10) + b"short",
+    ):
+        with pytest.raises(P.ProtocolError):
+            P.parse_observation(_wrap("ARRS", bad))
+        with pytest.raises(P.ProtocolError):
+            P.parse_arrs(bad)
+
+
+def _connect_raw_tcp(ch: T.SocketChannel) -> socket.socket:
+    _, host, port = ch.name.split(":")
+    cli = socket.create_connection((host, int(port)), timeout=2.0)
+    cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return cli
+
+
+def test_socket_channel_short_and_oversized_frames_raise_transport_error():
+    # Short BR_OBS
+    ch = T.SocketChannel("tcp")
+    cli = _connect_raw_tcp(ch)
+    try:
+        cli.sendall(T.FRAME_HDR.pack(T.BR_OBS, T.OBS_HDR.size - 1) + b"\x00" * (T.OBS_HDR.size - 1))
+        with pytest.raises(T.TransportError, match="short BR_OBS"):
+            ch.wait_obs(1.0)
+    finally:
+        cli.close()
+        ch.close()
+
+    # Short BR_STATE
+    ch = T.SocketChannel("tcp")
+    cli = _connect_raw_tcp(ch)
+    try:
+        cli.sendall(T.FRAME_HDR.pack(T.BR_STATE, T.STATE_HDR.size - 1) + b"\x00" * (T.STATE_HDR.size - 1))
+        with pytest.raises(T.TransportError, match="short BR_STATE"):
+            ch.wait_obs(1.0)
+    finally:
+        cli.close()
+        ch.close()
+
+    # Short BR_PONG
+    ch = T.SocketChannel("tcp")
+    cli = _connect_raw_tcp(ch)
+    try:
+        cli.sendall(T.FRAME_HDR.pack(T.BR_PONG, 4) + b"\x00" * 4)
+        with pytest.raises(T.TransportError, match="short BR_PONG"):
+            ch.wait_hello(1.0)
+    finally:
+        cli.close()
+        ch.close()
+
+    # Oversized frame header rejected without giant allocation
+    ch = T.SocketChannel("tcp")
+    cli = _connect_raw_tcp(ch)
+    try:
+        cli.sendall(T.FRAME_HDR.pack(T.BR_OBS, T.SOCKET_MAX_FRAME_BYTES + 1))
+        with pytest.raises(T.TransportError, match="exceeds limit"):
+            ch.wait_obs(1.0)
+    finally:
+        cli.close()
+        ch.close()
+
+
+def test_socket_channel_mid_frame_timeout_resumes_without_desync():
+    ch = T.SocketChannel("tcp")
+    cli = _connect_raw_tcp(ch)
+    try:
+        payload1 = b"obs-payload-1-mid-header"
+        obs1 = T.OBS_HDR.pack(P.ModState.RUNNING, 0, 1, 0, 1) + payload1
+        frame1 = T.FRAME_HDR.pack(T.BR_OBS, len(obs1)) + obs1
+
+        # 1) Split inside the 8-byte frame header
+        cli.sendall(frame1[:3])
+        with pytest.raises(T.Timeout):
+            ch.wait_obs(0.05)
+        cli.sendall(frame1[3:])
+        assert ch.wait_obs(1.0) == payload1
+
+        # 2) Split inside the frame body, followed by a second normal frame
+        payload2 = b"obs-payload-2-mid-body-check"
+        obs2 = T.OBS_HDR.pack(P.ModState.RUNNING, 0, 2, 0, 2) + payload2
+        frame2 = T.FRAME_HDR.pack(T.BR_OBS, len(obs2)) + obs2
+        payload3 = b"obs-payload-3-clean-after-resume"
+        obs3 = T.OBS_HDR.pack(P.ModState.RUNNING, 0, 3, 0, 3) + payload3
+        frame3 = T.FRAME_HDR.pack(T.BR_OBS, len(obs3)) + obs3
+
+        split = T.FRAME_HDR.size + 10
+        cli.sendall(frame2[:split])
+        with pytest.raises(T.Timeout):
+            ch.wait_obs(0.05)
+        cli.sendall(frame2[split:] + frame3)
+        assert ch.wait_obs(1.0) == payload2
+        assert ch.wait_obs(1.0) == payload3
+    finally:
+        cli.close()
+        ch.close()
+
+
+def test_worker_norm_shape_mismatch_raises_value_error():
+    spec = WorkerSpec(
+        wid=0, copy="test", seed=7,
+        env=E.EnvConfig(level=1, action_repeat=2, features=FX.FeatureConfig(fan_dirs=0, height_grid=0, bodies=0)),
+        launcher_factory=FakeLauncher,
+    )
+    w = Worker(spec, queue.Queue(), queue.Queue())
+    try:
+        n_obs = w.env.observation_space.shape[0]
+        w.rms = RunningMeanStd(n_obs).state_dict()
+        with pytest.raises(ValueError, match="shape mismatch"):
+            w._norm(np.zeros(n_obs + 1, np.float32))
+        w.rms = RunningMeanStd(n_obs + 1).state_dict()
+        with pytest.raises(ValueError, match="shape mismatch"):
+            w._norm(np.zeros(n_obs, np.float32))
     finally:
         if w.env is not None:
             w.env.close()

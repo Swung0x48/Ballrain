@@ -346,6 +346,7 @@ STATE_HDR = struct.Struct("<IIII")  # mod_state, end_reason, frames_done, last_e
 PONG = struct.Struct("<III180s")  # pid, obs version bitmap, mod_state, version string
 DEFAULT_TCP_PORT = 27787  # the legacy TCP prototype's port (legacy/comm_protocol.md); 0 = any free port
 SOCKET_MAX_ACTION_FRAMES = 1 << 20
+SOCKET_MAX_FRAME_BYTES = 64 << 20
 _SOCK_COUNTER = iter(range(1 << 62))
 
 
@@ -361,16 +362,6 @@ def _recv_exact(sock, n: int) -> bytes | None:
             return None
         buf += chunk
     return bytes(buf)
-
-
-def _recv_into_exact(sock, mv: memoryview, n: int) -> bool:
-    got = 0
-    while got < n:
-        r = sock.recv_into(mv[got:n])
-        if r == 0:
-            return False
-        got += r
-    return True
 
 
 _SOCK_ACT_HDR = struct.Struct("<IIIHHIIIIIII")  # FRAME_HDR (typ, len) + ACT_HDR
@@ -414,6 +405,10 @@ class SocketChannel:
         self._rhdr_mv = memoryview(self._rhdr)
         self._rbuf = bytearray(65536)
         self._rmv = memoryview(self._rbuf)
+        self._hdr_got = 0
+        self._body_got = 0
+        self._frame_typ = 0
+        self._frame_len = -1
         self._sock_timeout = -1.0  # sentinel (not equal to None or any non-negative float)
 
     @property
@@ -438,44 +433,79 @@ class SocketChannel:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.conn = conn
 
-    def _recv_frame(self, timeout_s: float | None):
-        """Read next frame into self._rmv[:n]. Returns (typ, n), or None on EOF. Raises Timeout."""
+    def _set_deadline_timeout(self, deadline: float | None) -> None:
+        if deadline is None:
+            if self._sock_timeout is not None:
+                self.conn.settimeout(None)
+                self._sock_timeout = None
+            return
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Timeout("no message from the game")
+        self.conn.settimeout(left)
+        self._sock_timeout = left
+
+    def _recv_frame(self, deadline: float | None):
+        """Read next frame into self._rmv[:n]. Returns (typ, n), or None on EOF. Raises Timeout / TransportError.
+        Partial header/body progress is preserved across Timeout so callers can retry without stream desync."""
         if self._closed_peer:
             return None
-        if timeout_s is not None and timeout_s <= 0:
-            raise Timeout("no message from the game")
-        if timeout_s != self._sock_timeout:
-            self.conn.settimeout(timeout_s)
-            self._sock_timeout = timeout_s
         try:
-            if not _recv_into_exact(self.conn, self._rhdr_mv, FRAME_HDR.size):
-                self._closed_peer = True
-                return None
-            typ, n = FRAME_HDR.unpack_from(self._rhdr, 0)
-            if n > len(self._rbuf):
-                self._rmv.release()
-                self._rbuf = bytearray(max(n, len(self._rbuf) * 2))
-                self._rmv = memoryview(self._rbuf)
-            if n and not _recv_into_exact(self.conn, self._rmv, n):
-                self._closed_peer = True
-                return None
+            if self._frame_len < 0:
+                hdr_sz = FRAME_HDR.size
+                while self._hdr_got < hdr_sz:
+                    self._set_deadline_timeout(deadline)
+                    r = self.conn.recv_into(self._rhdr_mv[self._hdr_got:hdr_sz])
+                    if r == 0:
+                        self._closed_peer = True
+                        return None
+                    self._hdr_got += r
+                typ, n = FRAME_HDR.unpack_from(self._rhdr, 0)
+                if n > SOCKET_MAX_FRAME_BYTES:
+                    self._closed_peer = True
+                    raise TransportError(f"frame length {n} exceeds limit {SOCKET_MAX_FRAME_BYTES}")
+                if n > len(self._rbuf):
+                    self._rmv.release()
+                    self._rbuf = bytearray(min(SOCKET_MAX_FRAME_BYTES, max(n, len(self._rbuf) * 2)))
+                    self._rmv = memoryview(self._rbuf)
+                self._frame_typ = typ
+                self._frame_len = n
+                self._body_got = 0
+            n = self._frame_len
+            while self._body_got < n:
+                self._set_deadline_timeout(deadline)
+                r = self.conn.recv_into(self._rmv[self._body_got:n])
+                if r == 0:
+                    self._closed_peer = True
+                    return None
+                self._body_got += r
+        except Timeout:
+            raise
         except (socket.timeout, TimeoutError):
             raise Timeout("no message from the game") from None
+        except TransportError:
+            raise
         except OSError:
             self._closed_peer = True
             return None
+        typ = self._frame_typ
+        self._hdr_got = 0
+        self._body_got = 0
+        self._frame_len = -1
         return typ, n
 
     def _recv(self, deadline: float | None):
         """(type, payload), or None on EOF. Raises Timeout."""
-        left = None if deadline is None else deadline - time.monotonic()
-        m = self._recv_frame(left)
+        m = self._recv_frame(deadline)
         if m is None:
             return None
         typ, n = m
         return typ, bytes(self._rmv[:n]) if n else b""
 
-    def _apply_state(self, payload) -> None:
+    def _apply_state(self, payload, n: int | None = None) -> None:
+        plen = len(payload) if n is None else n
+        if plen < STATE_HDR.size:
+            raise TransportError(f"short BR_STATE frame ({plen} < {STATE_HDR.size})")
         st, end, frames, err = STATE_HDR.unpack_from(payload, 0)
         h = self._hdr
         h["mod_state"] = st
@@ -497,6 +527,8 @@ class SocketChannel:
                 if self._hdr["mod_state"] == P.ModState.ERROR:
                     raise TransportError(f"game refused to run (last_error {self._hdr['last_error']}, see its log)")
             elif typ == BR_PONG:
+                if len(payload) < PONG.size:
+                    raise TransportError(f"short BR_PONG frame ({len(payload)} < {PONG.size})")
                 pid, vers, st, ver = PONG.unpack_from(payload, 0)
                 self._hdr.update(mod_pid=pid, obs_versions=vers, mod_state=st,
                                  mod_version=ver.split(b"\0", 1)[0].decode("latin-1"))
@@ -505,26 +537,19 @@ class SocketChannel:
     def wait_obs(self, timeout_s: float | None, process_handle=None, poll_s: float = 0.25,
                  final_grace_s: float = 2.0) -> bytes | None:
         """Next observation's bytes; None when the game ended (or failed) without a new one."""
-        deadline = None
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
         if self.conn is None:
-            deadline = None if timeout_s is None else time.monotonic() + timeout_s
             self._accept(deadline)
-        first = True
         while True:
-            if first:
-                left = timeout_s
-                first = False
-            else:
-                if deadline is None and timeout_s is not None:
-                    deadline = time.monotonic() + timeout_s
-                left = None if deadline is None else deadline - time.monotonic()
-            m = self._recv_frame(left)
+            m = self._recv_frame(deadline)
             if m is None:
                 if self._hdr["mod_state"] in (P.ModState.ENDED, P.ModState.ERROR):
                     return None
                 raise PeerGone("game process closed the connection")
             typ, n = m
             if typ == BR_OBS:
+                if n < OBS_HDR.size:
+                    raise TransportError(f"short BR_OBS frame ({n} < {OBS_HDR.size})")
                 st, end, frames, err, seq = OBS_HDR.unpack_from(self._rbuf, 0)
                 h = self._hdr
                 h["mod_state"] = st
@@ -535,9 +560,7 @@ class SocketChannel:
                 self.last_mod_seq = seq
                 return bytes(self._rmv[OBS_HDR.size:n])
             if typ == BR_STATE:
-                self._apply_state(self._rbuf)
-                if deadline is None and timeout_s is not None:
-                    deadline = time.monotonic() + timeout_s
+                self._apply_state(self._rbuf, n)
 
     def _send(self, typ: int, payload: bytes) -> None:
         try:
