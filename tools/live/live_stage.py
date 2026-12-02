@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import bisect
 import ctypes
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -536,11 +537,24 @@ class LivePanelRenderer:
         self._card(d, pad, 864, R, 1002)
         d.text((pad + 14, 872), "最新进展（同步网页看板）", font=self.fb[14], fill=INK)
         rep = latest_report or {}
-        at_str = str(rep.get("at") or "")
-        if len(at_str) >= 11:
-            at_str = at_str[5:]  # MM-DD HH:MM
+        at_str = ""
+        if rep.get("ts"):
+            try:
+                dt8 = datetime.fromtimestamp(float(rep["ts"]), tz=timezone(timedelta(hours=8)))
+                at_str = dt8.strftime("%m-%d %H:%M UTC+8")
+            except Exception:
+                at_str = ""
+        if not at_str and rep.get("at"):
+            try:
+                dt_raw = datetime.strptime(str(rep["at"])[:16], "%Y-%m-%d %H:%M")
+                # Fallback: dashboard report.py writes UTC-4 -> shift +12h to UTC+8
+                if str(rep.get("tz") or "").upper() == "UTC-4":
+                    dt_raw = dt_raw + timedelta(hours=12)
+                at_str = dt_raw.strftime("%m-%d %H:%M UTC+8")
+            except Exception:
+                at_str = str(rep.get("at"))[5:]
         if at_str:
-            d.text((R - 14, 873), f"{at_str} UTC-4", font=self.f[11], fill=CYAN, anchor="ra")
+            d.text((R - 14, 873), at_str, font=self.f[11], fill=CYAN, anchor="ra")
         max_w = R - pad - 28
         if rep.get("title"):
             t_lines = self._wrap_text(d, rep["title"], self.fb[13], max_w, 2)
