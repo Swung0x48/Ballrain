@@ -1056,6 +1056,19 @@ class Panel:
                 B_contacts["pressure_agg"] = raw_disp["pressure_agg_arr"]
         return sv, B_contacts
 
+    @staticmethod
+    def _support_status(sv: dict) -> tuple[str, tuple[int, int, int]]:
+        """Permanent header-row status badge (never swaps with numeric rows)."""
+        if sv["source"] is None:
+            return "—", MUTED
+        if sv["resultant"] is not None:
+            if any(it["rail"] for it in sv["items"]):
+                return "轨道", RAIL_COL
+            return "着地", GOOD
+        if sv.get("geom_touch"):
+            return "接触", AMBER
+        return "悬空", MUTED
+
     def _support_viz(self, d, x0, y0, R, rec, B, sv: dict | None = None):
         """Dual 3D support-force visualization: Top-Down horizontal (X right, Z up) + Route Cross-Section
         elevation (lateral vs vertical), plus live resultant & per-contact tilt/magnitude readout."""
@@ -1100,8 +1113,10 @@ class Panel:
         d.text((x2 + 4, cy2 + 13), "左", font=self.f[11], fill=(128, 122, 106), anchor="lm")
         d.text((x2 + size - 4, cy2 + 13), "右", font=self.f[11], fill=(128, 122, 106), anchor="rm")
 
-        # ---- Column 3: Live Force Telemetry ----
+        # ---- Column 3: Live Force Telemetry (permanent header status; fixed metric rows) ----
         self._title(d, x3, y0, "合力与分量" if is_force else "接触法向")
+        st_lab, st_col = self._support_status(sv)
+        d.text((R, y0 + 1), st_lab, font=self.fb[12], fill=st_col, anchor="ra")
         if sv["source"] is None:
             d.text((cx1, cy1), "—", font=self.f[14], fill=MUTED, anchor="mm")
             d.text((cx2, cy2 - 14), "—", font=self.f[14], fill=MUTED, anchor="mm")
@@ -1149,27 +1164,24 @@ class Panel:
             if math.hypot(ex2 - cx2, ey2 - cy2) >= 2.5:
                 self._arrow(d, cx2, cy2, ex2, ey2, AMBER, width=3, head=7)
 
-        # Numeric readout in Column 3 (5 clean rows inside height 98)
+        # Numeric readout in Column 3 (5 fixed rows inside height 98; labels never swap)
         mid = (x3 + R) / 2
         y = top
+        d.text((x3, y), "合力" if is_force else "法向", font=self.f[12], fill=MUTED)
+        d.text((mid + 6, y), "倾角", font=self.f[12], fill=MUTED)
+        d.text((x3, y + 19), "竖直", font=self.f[12], fill=MUTED)
+        d.text((mid + 6, y + 19), "水平", font=self.f[12], fill=MUTED)
         if res is None:
-            st_lab = "瞬时接触（无压力）" if (is_force and sv.get("geom_touch")) else "悬空（无支持力）"
-            d.text((x3, y), "状态", font=self.f[12], fill=MUTED)
-            d.text((R, y), st_lab, font=self.fb[12], fill=MUTED, anchor="ra")
-            d.text((x3, y + 19), "竖直", font=self.f[12], fill=MUTED)
-            d.text((mid - 6, y + 19), "+0.00", font=self.f[12], fill=MUTED, anchor="ra")
-            d.text((mid + 6, y + 19), "水平", font=self.f[12], fill=MUTED)
-            d.text((R, y + 19), "0.00", font=self.f[12], fill=MUTED, anchor="ra")
+            d.text((mid - 6, y), "0.00", font=self.fb[13], fill=MUTED, anchor="ra")
+            d.text((R, y), "—", font=self.fb[13], fill=MUTED, anchor="ra")
+            d.text((mid - 6, y + 19), "+0.00", font=self.fb[12], fill=MUTED, anchor="ra")
+            d.text((R, y + 19), "0.00", font=self.fb[12], fill=MUTED, anchor="ra")
         else:
             tcol = GOOD if res["tilt"] < 20 else (AMBER if res["tilt"] < 55 else BAD)
-            d.text((x3, y), "合力" if is_force else "法向", font=self.f[12], fill=MUTED)
             d.text((mid - 6, y), f"{res['mag']:.2f}", font=self.fb[13], fill=AMBER, anchor="ra")
-            d.text((mid + 6, y), "倾角", font=self.f[12], fill=MUTED)
             d.text((R, y), f"{res['tilt']:.0f}°", font=self.fb[13], fill=tcol, anchor="ra")
-            d.text((x3, y + 19), "竖直", font=self.f[12], fill=MUTED)
             d.text((mid - 6, y + 19), f"{res['vert']:+.2f}", font=self.fb[12],
                    fill=GOOD if res["vert"] > 0.1 else INK, anchor="ra")
-            d.text((mid + 6, y + 19), "水平", font=self.f[12], fill=MUTED)
             d.text((R, y + 19), f"{res['horiz']:.2f}", font=self.fb[12], fill=INK, anchor="ra")
 
         for slot_i in range(2):

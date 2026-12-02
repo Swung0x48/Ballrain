@@ -459,15 +459,21 @@ def test_support_anti_flicker_and_safety():
         sv, _ = step_resolve(g, g_prev)
         assert sv["resultant"] is not None and math.isclose(sv["resultant"]["mag"], 0.55, abs_tol=1e-6) and sv["held"]
 
-    # 4th consecutive blank frame (> SUPPORT_HOLD_FRAMES) expires cleanly
+    # 4th consecutive blank frame (> SUPPORT_HOLD_FRAMES) expires cleanly -> "接触" status
     sv, _ = step_resolve(23, 19)
     assert sv["resultant"] is None and sv["geom_touch"] and not sv["held"]
+    assert overlay.Panel._support_status(sv) == ("接触", overlay.AMBER)
 
-    # Live again at g=27, then IMMEDIATELY airborne at g=31 (even though f=28 in window had p=0.48!)
+    # Live again at g=27 ("着地"), then IMMEDIATELY airborne at g=31 ("悬空", ZERO lag!)
     sv, _ = step_resolve(27, 23)
     assert sv["resultant"] is not None and math.isclose(sv["resultant"]["mag"], 0.48, abs_tol=1e-6)
+    assert overlay.Panel._support_status(sv) == ("着地", overlay.GOOD)
     sv, _ = step_resolve(31, 27)
     assert sv["resultant"] is None and not sv["geom_touch"] and not sv["held"]
+    assert overlay.Panel._support_status(sv) == ("悬空", overlay.MUTED)
+    assert overlay.Panel._support_status({"source": "pressure", "resultant": {"mag": 0.5},
+                                          "items": [{"rail": True}], "geom_touch": True}) == ("轨道", overlay.RAIL_COL)
+    assert overlay.Panel._support_status({"source": None, "resultant": None, "items": []}) == ("—", overlay.MUTED)
 
     # (c) Downward cross-section arrow clamping preserves direction and stays strictly inside plot box
     box = (120.0, 563.0, 212.0, 655.0)
