@@ -44,6 +44,12 @@ GOOD = (76, 214, 132)
 BAD = (238, 92, 92)
 BLUE = (92, 168, 248)
 CYAN = (68, 206, 218)
+PURPLE = (206, 120, 255)
+PURPLE_BG = (36, 20, 52)
+GREEN_BG = (16, 36, 26)
+
+# Reference PB splits (HS 4723: 33.947 / 23.212 / 14.833 / 26.636) for green-split comparison
+PB_SPLITS = [33.947, 23.212, 14.833, 26.636]
 
 # World-action 9-way layout (matches ballrain.env.ARROWS9: 0=none, 1=U, 2=D, 3=L, 4=R, 5=UL, 6=UR, 7=DL, 8=DR)
 # Wait: verify exact ARROWS9 ordering: [0, U, D, L, R, UL, UR, DL, DR] -> 3x3 grid cells:
@@ -295,46 +301,72 @@ class LivePanelRenderer:
         d.text((pad + 14, 136), f"{mins:02d}:{secs:06.3f}", font=self.fb[38], fill=AMBER)
         d.text((R - 14, 150), f"速度 {speed:4.1f}", font=self.fb[20], fill=INK, anchor="ra")
 
-        # Live S1-S4 per-sector split pills (spoiler-free: ticks live in current sector, locks green when crossed!)
+        # Live S1-S4 per-sector split pills (LiveSplit-style: Purple=session best, Green<=PB, Red=slow)
         cps = cp_times or []
         t_cp1 = cps[0] if len(cps) >= 1 else None
         t_cp2 = cps[1] if len(cps) >= 2 else None
         t_cp3 = cps[2] if len(cps) >= 3 else None
-        sec_vals: list[tuple[str, str, tuple[int, int, int]]] = []
+        best_sp = list(stats.get("best_splits") or [None, None, None, None])
+        while len(best_sp) < 4:
+            best_sp.append(None)
+
+        def _split_style(idx_i: int, val_s: float) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
+            """Returns (text_col, bg_col, border_col) for a completed sector split."""
+            b_prev = best_sp[idx_i]
+            if b_prev is not None and val_s < float(b_prev) - 1e-4:
+                return PURPLE, PURPLE_BG, PURPLE  # 刷紫：刷新本场单节最佳！
+            if val_s <= PB_SPLITS[idx_i]:
+                return GOOD, GREEN_BG, GOOD       # 刷绿：快于历史 PB 分段！
+            if val_s <= PB_SPLITS[idx_i] + 0.8:
+                return INK, (14, 18, 28), BORDER
+            return BAD, (34, 16, 20), (140, 56, 56)
+
+        # (label, text, val_col, bg_col, border_col)
+        sec_vals: list[tuple[str, str, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = []
         if step is None:
-            sec_vals = [(f"S{i}", "—", MUTED) for i in range(1, 5)]
+            sec_vals = [(f"S{i}", "—", MUTED, (14, 18, 28), BORDER) for i in range(1, 5)]
         else:
             # S1
             if sector > 1 and t_cp1 is not None:
-                sec_vals.append(("S1", f"{t_cp1:.2f}s", GOOD))
+                c, bg, bd = _split_style(0, t_cp1)
+                sec_vals.append(("S1", f"{t_cp1:.2f}s", c, bg, bd))
             else:
-                sec_vals.append(("S1", f"{sr_s:.2f}s", AMBER))
+                sec_vals.append(("S1", f"{sr_s:.2f}s", AMBER, (14, 18, 28), AMBER2))
             # S2
             if sector < 2 or t_cp1 is None:
-                sec_vals.append(("S2", "—", MUTED))
+                sec_vals.append(("S2", "—", MUTED, (14, 18, 28), BORDER))
             elif sector > 2 and t_cp2 is not None:
-                sec_vals.append(("S2", f"{max(0.0, t_cp2 - t_cp1):.2f}s", GOOD))
+                v2 = max(0.0, t_cp2 - t_cp1)
+                c, bg, bd = _split_style(1, v2)
+                sec_vals.append(("S2", f"{v2:.2f}s", c, bg, bd))
             else:
-                sec_vals.append(("S2", f"{max(0.0, sr_s - t_cp1):.2f}s", AMBER))
+                sec_vals.append(("S2", f"{max(0.0, sr_s - t_cp1):.2f}s", AMBER, (14, 18, 28), AMBER2))
             # S3
             if sector < 3 or t_cp2 is None:
-                sec_vals.append(("S3", "—", MUTED))
+                sec_vals.append(("S3", "—", MUTED, (14, 18, 28), BORDER))
             elif sector > 3 and t_cp3 is not None:
-                sec_vals.append(("S3", f"{max(0.0, t_cp3 - t_cp2):.2f}s", GOOD))
+                v3 = max(0.0, t_cp3 - t_cp2)
+                c, bg, bd = _split_style(2, v3)
+                sec_vals.append(("S3", f"{v3:.2f}s", c, bg, bd))
             else:
-                sec_vals.append(("S3", f"{max(0.0, sr_s - t_cp2):.2f}s", AMBER))
+                sec_vals.append(("S3", f"{max(0.0, sr_s - t_cp2):.2f}s", AMBER, (14, 18, 28), AMBER2))
             # S4
             if sector < 4 or t_cp3 is None:
-                sec_vals.append(("S4", "—", MUTED))
+                sec_vals.append(("S4", "—", MUTED, (14, 18, 28), BORDER))
             else:
-                sec_vals.append(("S4", f"{max(0.0, sr_s - t_cp3):.2f}s", AMBER))
+                v4 = max(0.0, sr_s - t_cp3)
+                if meta and meta.get("finished") and step[9] >= 2394.0:
+                    c, bg, bd = _split_style(3, v4)
+                    sec_vals.append(("S4", f"{v4:.2f}s", c, bg, bd))
+                else:
+                    sec_vals.append(("S4", f"{v4:.2f}s", AMBER, (14, 18, 28), AMBER2))
 
         pill_w = (R - pad - 28 - 18) // 4
         py0, py1 = 188, 214
-        for idx, (sl, sv, scol) in enumerate(sec_vals):
+        for idx, (sl, sv, scol, sbg, sbd) in enumerate(sec_vals):
             px0 = pad + 14 + idx * (pill_w + 6)
-            d.rounded_rectangle([px0, py0, px0 + pill_w, py1], radius=5, fill=(14, 18, 28), outline=BORDER, width=1)
-            d.text((px0 + 6, py0 + 13), sl, font=self.f[12], fill=MUTED, anchor="lm")
+            d.rounded_rectangle([px0, py0, px0 + pill_w, py1], radius=5, fill=sbg, outline=sbd, width=1)
+            d.text((px0 + 6, py0 + 13), sl, font=self.f[12], fill=scol if scol in (PURPLE, GOOD) else MUTED, anchor="lm")
             d.text((px0 + pill_w - 6, py0 + 13), sv, font=self.fb[14], fill=scol, anchor="rm")
 
         bx0, by0, bx1, by1 = pad + 14, 222, R - 14, 232
@@ -732,6 +764,24 @@ def main() -> int:
                 "hs": hs,
                 "sr_s": round(sr_s, 3),
             })
+            # Update persistent per-sector session best splits (for Purple split highlighting!)
+            best_sp = list(stats.get("best_splits") or [None, None, None, None])
+            while len(best_sp) < 4:
+                best_sp.append(None)
+            run_splits = []
+            if len(cp_times) >= 1:
+                run_splits.append(cp_times[0])
+            if len(cp_times) >= 2:
+                run_splits.append(max(0.0, cp_times[1] - cp_times[0]))
+            if len(cp_times) >= 3:
+                run_splits.append(max(0.0, cp_times[2] - cp_times[1]))
+            if fin and len(cp_times) >= 3 and sr_s > cp_times[2]:
+                run_splits.append(max(0.0, sr_s - cp_times[2]))
+            for i_sp, v_sp in enumerate(run_splits[:4]):
+                if v_sp > 5.0 and (best_sp[i_sp] is None or v_sp < float(best_sp[i_sp])):
+                    best_sp[i_sp] = round(float(v_sp), 3)
+            stats["best_splits"] = best_sp
+
             stats["recent"] = rec[-20:]
             _save_json(stats_path, stats)
 
