@@ -178,6 +178,7 @@ private:
     uint32_t m_CaptureTail = 0;              // BALLRAIN_CAPTURE_TAIL: idle frames after the run's final observation
     uint32_t m_CaptureTailLeft = 0;
     bool m_CaptureTailActive = false;
+    bool m_CaptureTailTickPending = false;
     void CaptureProcess();
     void BannerInit();   // Banner.cpp: the play tool's hand-over countdown
     void BannerDraw();

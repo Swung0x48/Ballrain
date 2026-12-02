@@ -591,6 +591,8 @@ def test_maxrate_for_audio_budget():
         vid_k = int(mr[:-1])
         total_mib = (vid_k + 128 + 16) * 1000.0 * dur_s / 8.0 / (1024.0 * 1024.0)
         assert total_mib < 60.0, f"dur={dur_s}s exceeded budget: {total_mib:.2f} MiB"
+    with pytest.raises(ValueError, match="cannot fit"):
+        capture.maxrate_for(2500.0, limit_mb=59.0, audio_bitrate_k=128)
 
 
 def test_instances_managed_audio_env_isolation(tmp_path, monkeypatch):
@@ -641,6 +643,19 @@ def test_capture_audio_pass_cleans_player_on_popen_failure(tmp_path, monkeypatch
     assert seen["stopped"] and seen["stopped"][0][0] == 42424
     assert Path(seen["env"]["BALLRAIN_AUDIO_SYNC"]).is_absolute()
     assert Path(seen["env"]["BALLRAIN_FRAMES"]).is_absolute()
+
+    # Also test fallback cleanup if ProcessHandle construction itself fails after launch
+    term_pids = []
+    monkeypatch.setattr(instances, "ProcessHandle", lambda pid, exe: (_ for _ in ()).throw(instances.InstanceError("bad")))
+    monkeypatch.setattr(instances, "process_path", lambda pid: str(instances.GameCopy(tmp_path).exe))
+    monkeypatch.setattr(capture._k32, "OpenProcess", lambda *a: 12345)
+    monkeypatch.setattr(capture._k32, "TerminateProcess", lambda h, code: (term_pids.append(h), 1)[1])
+    monkeypatch.setattr(capture._k32, "WaitForSingleObject", lambda h, ms: 0)
+    monkeypatch.setattr(capture._k32, "CloseHandle", lambda h: 1)
+    instances._LAUNCHED[42424] = object()
+    with pytest.raises(instances.InstanceError, match="bad"):
+        capture.capture_audio_pass(fr, Path("rel_out2"), audiocap_exe=fake_exe, log=lambda *a: None)
+    assert term_pids == [12345] and 42424 not in instances._LAUNCHED
 
 
 @pytest.mark.skipif(not Path(r"C:\Windows\Fonts\msyh.ttc").is_file(), reason="needs the Microsoft YaHei font")

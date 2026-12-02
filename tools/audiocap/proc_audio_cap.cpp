@@ -195,8 +195,10 @@ struct ScopedRouteGuard {
                 if (!valid)
                     return;
                 HSTRING hs = nullptr;
-                if (!val.empty())
-                    WindowsCreateString(val.c_str(), (UINT32)val.size(), &hs);
+                if (!val.empty()) {
+                    if (FAILED(WindowsCreateString(val.c_str(), (UINT32)val.size(), &hs)))
+                        return;
+                }
                 factory->SetPersistedDefaultAudioEndpoint(pid, eRender, role, hs);
                 if (hs)
                     WindowsDeleteString(hs);
@@ -238,7 +240,8 @@ static bool RouteProcessToEndpoint(DWORD pid, const std::wstring &endpointId, bo
         return false;
     }
 
-    // Inspect existing persisted per-app overrides BEFORE checking the system default shortcut
+    // Inspect existing persisted per-app overrides BEFORE checking the system default shortcut.
+    // Never treat a failed query as "no override" or mutate unknown persisted state.
     HSTRING hPrevC = nullptr, hPrevM = nullptr;
     const HRESULT ghrC = factory->GetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, &hPrevC);
     const HRESULT ghrM = factory->GetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, &hPrevM);
@@ -248,6 +251,14 @@ static bool RouteProcessToEndpoint(DWORD pid, const std::wstring &endpointId, bo
         WindowsDeleteString(hPrevC);
     if (hPrevM)
         WindowsDeleteString(hPrevM);
+    if (FAILED(ghrC) || FAILED(ghrM)) {
+        factory->Release();
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "GetPersistedDefaultAudioEndpoint failed (0x%08lX, 0x%08lX)",
+                      (unsigned long)ghrC, (unsigned long)ghrM);
+        errOut = buf;
+        return false;
+    }
 
     auto matchesTarget = [&](const std::wstring &s) {
         return _wcsicmp(s.c_str(), ifacePath.c_str()) == 0 || _wcsicmp(s.c_str(), endpointId.c_str()) == 0;
@@ -459,6 +470,36 @@ static std::string JsonEscape(const std::string &s) {
             out += (char)c;
     }
     return out;
+}
+
+static bool QpcFrom100ns(uint64_t qpc100ns, int64_t qpcFreq, int64_t &outTicks) {
+    if (qpcFreq <= 0)
+        return false;
+    if (qpcFreq == 10000000LL) {
+        if (qpc100ns > (uint64_t)INT64_MAX)
+            return false;
+        outTicks = (int64_t)qpc100ns;
+        return true;
+    }
+    const uint64_t fq = (uint64_t)qpcFreq;
+    const uint64_t sec = qpc100ns / 10000000ULL;
+    const uint64_t rem = qpc100ns % 10000000ULL;
+    if (sec > (uint64_t)INT64_MAX / fq)
+        return false;
+    const uint64_t hi = sec * fq;
+    uint64_t lo = 0;
+    if (fq <= UINT64_MAX / 10000000ULL) {
+        lo = (rem * fq + 5000000ULL) / 10000000ULL;
+    } else {
+        const long double scaled = ((long double)rem * (long double)fq) / 1e7L;
+        if (!(scaled >= 0.0L) || scaled > (long double)INT64_MAX)
+            return false;
+        lo = (uint64_t)std::llround(scaled);
+    }
+    if (hi > (uint64_t)INT64_MAX - lo)
+        return false;
+    outTicks = (int64_t)(hi + lo);
+    return true;
 }
 
 static bool WriteAll(HANDLE h, const void *buf, size_t n) {
@@ -678,6 +719,7 @@ int wmain(int argc, wchar_t **argv) {
     QueryPerformanceCounter(&qpcStartLi);
     const int64_t qpcStart = qpcStartLi.QuadPart;
     int64_t qpcFirstSample = 0;
+    bool hasExactQpc0 = false;
     uint64_t wasapiQpc0 = 0;
     uint64_t totalFrames = 0;
     uint64_t silentFrames = 0;
@@ -748,36 +790,40 @@ int wmain(int argc, wchar_t **argv) {
                 break;
             }
             if (nFrames > 0) {
-                if (qpcFirstSample == 0) {
-                    if (!(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && qpcPos > 0) {
-                        // WASAPI pu64QPCPosition is in 100-ns units; convert exactly to raw QPC ticks.
-                        if (qpcFreq == 10000000LL) {
-                            qpcFirstSample = (int64_t)qpcPos;
-                        } else {
-                            const uint64_t fq = (uint64_t)qpcFreq;
-                            qpcFirstSample = (int64_t)((qpcPos / 10000000ULL) * fq +
-                                                       ((qpcPos % 10000000ULL) * fq + 5000000ULL) / 10000000ULL);
-                        }
-                        wasapiQpc0 = qpcPos;
-                    } else {
-                        LARGE_INTEGER nowLi = {};
-                        QueryPerformanceCounter(&nowLi);
-                        const int64_t pktTicks =
-                            (int64_t)std::llround((double)nFrames * (double)qpcFreq / (double)wfx.nSamplesPerSec);
-                        qpcFirstSample = nowLi.QuadPart - pktTicks;
-                    }
-                }
+                const bool tsValid = !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && qpcPos > 0;
                 if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
                     ++discontCount;
-                // Bridge dropped packets on discontinuity using device position delta (bounded to <= 10s).
-                if (hasLastDevPos && devPos > expectedDevPos) {
+                // Bridge dropped packets on valid device position delta; fail loudly on >10s unbridgeable gaps.
+                if (tsValid && hasLastDevPos && devPos > expectedDevPos) {
                     const uint64_t gap = devPos - expectedDevPos;
-                    if (gap <= (uint64_t)wfx.nSamplesPerSec * 10ull) {
-                        if (writeSilence(gap))
-                            discontInsertedFrames += gap;
+                    if (gap > (uint64_t)wfx.nSamplesPerSec * 10ull) {
+                        fatalErr = true;
+                        char buf[128];
+                        std::snprintf(buf, sizeof(buf), "WASAPI device position gap exceeded 10s (%llu frames)",
+                                      (unsigned long long)gap);
+                        fatalMsg = buf;
+                    } else if (writeSilence(gap)) {
+                        discontInsertedFrames += gap;
                     }
                 }
                 if (!fatalErr && !riffCapHit) {
+                    if (tsValid) {
+                        int64_t pktQpc = 0;
+                        if (!hasExactQpc0 && QpcFrom100ns(qpcPos, qpcFreq, pktQpc)) {
+                            // Backfill sample-0 QPC from the first valid-timestamp packet minus prior frames written.
+                            const int64_t priorTicks = (int64_t)std::llround(
+                                (long double)totalFrames * (long double)qpcFreq / (long double)wfx.nSamplesPerSec);
+                            qpcFirstSample = pktQpc - priorTicks;
+                            wasapiQpc0 = qpcPos;
+                            hasExactQpc0 = true;
+                        }
+                    } else if (qpcFirstSample == 0) {
+                        LARGE_INTEGER nowLi = {};
+                        QueryPerformanceCounter(&nowLi);
+                        const int64_t pktTicks = (int64_t)std::llround(
+                            (long double)nFrames * (long double)qpcFreq / (long double)wfx.nSamplesPerSec);
+                        qpcFirstSample = nowLi.QuadPart - pktTicks;
+                    }
                     const uint64_t curBytes = totalFrames * wfx.nBlockAlign;
                     const uint64_t pktBytes = (uint64_t)nFrames * wfx.nBlockAlign;
                     if (curBytes + pktBytes > kMaxWavDataBytes) {
@@ -802,8 +848,24 @@ int wmain(int argc, wchar_t **argv) {
                         }
                     }
                 }
-                hasLastDevPos = true;
-                expectedDevPos = devPos + nFrames;
+                if (!fatalErr && !riffCapHit) {
+                    if (tsValid) {
+                        if (devPos > UINT64_MAX - (uint64_t)nFrames) {
+                            fatalErr = true;
+                            fatalMsg = "WASAPI device position overflow";
+                        } else {
+                            hasLastDevPos = true;
+                            expectedDevPos = devPos + (uint64_t)nFrames;
+                        }
+                    } else if (hasLastDevPos) {
+                        if (expectedDevPos > UINT64_MAX - (uint64_t)nFrames) {
+                            fatalErr = true;
+                            fatalMsg = "WASAPI expected device position overflow";
+                        } else {
+                            expectedDevPos += (uint64_t)nFrames;
+                        }
+                    }
+                }
             }
             HRESULT rhr = capClient->ReleaseBuffer(nFrames);
             if (FAILED(rhr) && !fatalErr) {
@@ -934,6 +996,11 @@ int wmain(int argc, wchar_t **argv) {
             std::fprintf(stderr, "failed to finalize meta file %ls\n", outMeta.c_str());
             return 1;
         }
+    }
+
+    if (riffCapHit) {
+        std::fprintf(stderr, "proc_audio_cap error: WAV RIFF 4 GiB cap reached; audio truncated\n");
+        return 1;
     }
 
     return 0;

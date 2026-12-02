@@ -63,6 +63,14 @@ if sys.platform == "win32":
     _k32.SetProcessAffinityMask.restype = wintypes.BOOL
     _k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     _k32.SetPriorityClass.restype = wintypes.BOOL
+    _k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    _k32.CreateEventW.restype = wintypes.HANDLE
+    _k32.SetEvent.argtypes = [wintypes.HANDLE]
+    _k32.SetEvent.restype = wintypes.BOOL
+    _k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _k32.TerminateProcess.restype = wintypes.BOOL
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
 
 
 @dataclass
@@ -245,7 +253,12 @@ def maxrate_for(duration_s: float, *, limit_mb: float = 60.0, ceiling_k: int = 3
     total_k = int(limit_mb * 8 * 1048.576 / max(float(duration_s), 1.0))
     if audio_bitrate_k > 0:
         video_k = total_k - int(audio_bitrate_k) - 16
-        return f"{max(min(video_k, ceiling_k), 120)}k"
+        if video_k < 120:
+            raise ValueError(
+                f"duration {duration_s:.1f}s with {audio_bitrate_k}k audio cannot fit in {limit_mb:.1f} MiB "
+                f"(video budget {video_k}k < 120k floor)"
+            )
+        return f"{min(video_k, ceiling_k)}k"
     return f"{max(min(total_k, ceiling_k), 300)}k"
 
 
@@ -436,13 +449,19 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
     pid = instances.launch_nofocus(cp, env, visible=False, audio_on=True, keep_focus=False)
     h = None
     cap_proc = None
+    stop_ev_h = None
+    stop_ev_name = f"Local\\ballrain-audiocap-stop-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     cap_ok = False
     t0 = time.time()
     try:
         h = instances.ProcessHandle(pid, cp.exe)
         _pin_process(pid, affinity_mask, below_normal=True)
+        if sys.platform == "win32":
+            stop_ev_h = _k32.CreateEventW(None, True, False, stop_ev_name)
         cmd = [str(exe), "--pid", str(pid), "--out", str(raw_wav), "--meta", str(cap_meta_p),
                "--max-s", f"{max_s:.1f}"]
+        if stop_ev_h:
+            cmd += ["--stop-event", stop_ev_name]
         if route_match:
             cmd += ["--route-match", route_match]
         cap_proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -456,8 +475,16 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
         if cap_proc is not None:
             try:
                 if cap_proc.poll() is None:
-                    cap_proc.kill()
-                    cap_proc.wait(timeout=5)
+                    # Signal graceful stop first so proc_audio_cap's ScopedRouteGuard restores routing on exit.
+                    if stop_ev_h:
+                        try:
+                            _k32.SetEvent(stop_ev_h)
+                            cap_proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                    if cap_proc.poll() is None:
+                        cap_proc.kill()
+                        cap_proc.wait(timeout=5)
             except Exception:
                 pass
             finally:
@@ -467,18 +494,40 @@ def capture_audio_pass(frames, out_dir: Path, *, level: int = 1, copy: str = "vi
                             stream.close()
                         except Exception:
                             pass
+        if stop_ev_h:
+            try:
+                _k32.CloseHandle(stop_ev_h)
+            except Exception:
+                pass
         if h is not None:
             try:
                 instances.stop_handle(h, wait_s=5.0 if cap_ok else 0.5)
             except Exception:
                 pass
         else:
-            instances._LAUNCHED.pop(pid, None)
+            # ProcessHandle construction failed after launch: still verify image & terminate pid cleanly.
+            try:
+                if sys.platform == "win32":
+                    img = instances.process_path(pid)
+                    if img is not None and instances._norm(img) == instances._norm(cp.exe):
+                        hp = _k32.OpenProcess(0x00100001, False, int(pid))  # SYNCHRONIZE | PROCESS_TERMINATE
+                        if hp:
+                            try:
+                                _k32.TerminateProcess(hp, 1)
+                                _k32.WaitForSingleObject(hp, 5000)
+                            finally:
+                                _k32.CloseHandle(hp)
+            except Exception:
+                pass
+            finally:
+                instances._LAUNCHED.pop(pid, None)
     if not sync_meta_p.is_file():
         raise RuntimeError(f"BallrainIO did not write audio sync file {sync_meta_p}")
     if not cap_meta_p.is_file() or not raw_wav.is_file():
         raise RuntimeError("proc_audio_cap produced no WAV / metadata")
     cap_meta = json.loads(cap_meta_p.read_text(encoding="utf-8"))
+    if cap_meta.get("riff_cap_hit"):
+        raise RuntimeError("proc_audio_cap hit 4 GiB WAV RIFF limit; audio truncated")
     sync_meta = json.loads(sync_meta_p.read_text(encoding="utf-8"))
     dur_s = float(target_dur_s) if target_dur_s is not None else float(sync_meta["game_ms"]) / 1000.0
     info = align_audio_wav(raw_wav, cap_meta, sync_meta, dur_s, aligned_wav)

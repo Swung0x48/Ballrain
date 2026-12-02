@@ -85,6 +85,7 @@ bool BallrainIO::CaptureTailStart() {
         m_LastDelta = (1000.0f / 132.0f);
     m_CaptureTailActive = true;
     m_CaptureTailLeft = m_CaptureTail;
+    m_CaptureTailTickPending = false;
     GetLogger()->Info("capture: %u tail frames after the final observation", m_CaptureTail);
     return true;
 }
@@ -102,6 +103,7 @@ bool BallrainIO::CaptureTailInput() {
     if (m_InputHook)
         SetKeyboardState(m_InputHook->GetKeyboardState(), 0);
     ++m_FrameIndex;
+    m_CaptureTailTickPending = true;
     return true;
 }
 
@@ -143,10 +145,15 @@ void BallrainIO::CaptureClose() {
                              m_PaceSimMs, wallMs, (unsigned) m_FrameIndex);
                 const bool writeOk = std::fflush(fp) == 0 && std::ferror(fp) == 0;
                 const bool closeOk = std::fclose(fp) == 0;
-                if (writeOk && closeOk)
-                    ::MoveFileExA(tmp.c_str(), m_AudioSyncPath.c_str(), MOVEFILE_REPLACE_EXISTING);
-                else
+                if (writeOk && closeOk) {
+                    if (!::MoveFileExA(tmp.c_str(), m_AudioSyncPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        GetLogger()->Error("capture: MoveFileExA(%s -> %s) failed (%lu)",
+                                           tmp.c_str(), m_AudioSyncPath.c_str(), ::GetLastError());
+                        ::DeleteFileA(tmp.c_str());
+                    }
+                } else {
                     ::DeleteFileA(tmp.c_str());
+                }
             }
         }
         GetLogger()->Info("capture: realtime pacing closed, %.1f ms game / %.1f ms wall (%u frames)",
@@ -159,6 +166,7 @@ void BallrainIO::CaptureClose() {
     }
     m_CaptureDone = true;
     m_CaptureRepeat = 0;
+    m_CaptureTailTickPending = false;
 }
 
 // OnProcess, every frame while the mod is active (before the replay trace line and the agent step).
@@ -266,8 +274,10 @@ void BallrainIO::CaptureProcess() {
             }
             m_PaceQpcEnd = now.QuadPart;
         }
-        if (m_CaptureTailActive && m_CaptureTailLeft > 0) {
-            --m_CaptureTailLeft;
+        if (m_CaptureTailActive && m_CaptureTailTickPending) {
+            m_CaptureTailTickPending = false;
+            if (m_CaptureTailLeft > 0)
+                --m_CaptureTailLeft;
             if (m_CaptureTailLeft == 0 && m_CapturePath.empty()) {
                 m_CaptureTailActive = false;
                 CaptureClose();

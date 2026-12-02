@@ -341,8 +341,12 @@ class ProcessHandle:
         self._h = _k32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, False, pid)
         if not self._h:
             raise InstanceError(f"cannot open pid {pid} (error {ctypes.get_last_error()})")
-        if not (self.image() is None and self.wait(0)):  # an already-exited process may report no image
-            self.verify()
+        try:
+            if not (self.image() is None and self.wait(0)):  # an already-exited process may report no image
+                self.verify()
+        except BaseException:
+            self.close()
+            raise
 
     def image(self) -> str | None:
         return _image_path(self._h)

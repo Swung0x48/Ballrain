@@ -22,11 +22,13 @@ as a strip (FULL_OBS / FULL_LAYOUT when the video copy cannot compute some input
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -1322,7 +1324,7 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
                                       audio_bitrate_k=ak)
     ff = capture.ffmpeg_exe()
     scale = [] if tuple(cap["size"]) == (GAME_W, H) else ["-vf", f"scale={GAME_W}:{H}:flags=lanczos"]
-    bufsize = f"{max(int(maxrate[:-1]) * 2, 2800)}k" if maxrate.endswith("k") and maxrate[:-1].isdigit() else "2800k"
+    bufsize = f"{int(maxrate[:-1]) * 2}k" if maxrate.endswith("k") and maxrate[:-1].isdigit() else "2800k"
     enc_cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", f"{W}x{H}", "-r", f"{fps:g}", "-i", "-"]
     if audio_wav is not None:
@@ -1339,8 +1341,10 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
     last_g, last_panel = None, None
     dec = None
     enc = None
-    enc_err = ""
+    err_chunks: list[bytes] = []
+    err_thread = None
     enc_broken_pipe = False
+    frames_written = 0
     t0 = time.time()
     try:
         dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-i", str(work / "capture.mp4")] + scale +
@@ -1348,6 +1352,20 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
                                stdin=subprocess.DEVNULL, creationflags=capture.low_priority_flags(idle=True))
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
                                creationflags=capture.low_priority_flags(idle=True))
+
+        def _drain_stderr(stream):
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    err_chunks.append(chunk)
+            except OSError:
+                pass
+
+        err_thread = threading.Thread(target=_drain_stderr, args=(enc.stderr,), daemon=True)
+        err_thread.start()
+
         for j in range(nvid):
             buf = dec.stdout.read(fsize)
             if len(buf) < fsize:
@@ -1360,34 +1378,18 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
             canvas.paste(last_panel, (GAME_W, 0))
             try:
                 enc.stdin.write(canvas.tobytes())
-            except BrokenPipeError:
-                enc_broken_pipe = True
-                break
+                frames_written += 1
+            except OSError as e:
+                if isinstance(e, BrokenPipeError) or e.errno in (errno.EPIPE, errno.EINVAL) or enc.poll() is not None:
+                    enc_broken_pipe = True
+                    break
+                raise
         if not enc_broken_pipe and not cut and dec.stdout.read(1):
             raise RuntimeError(f"the capture has more than the {nvid} frames its sidecar lists")
     finally:
-        if enc is not None:
-            try:
-                if enc.stdin is not None:
-                    enc.stdin.close()
-            except OSError:
-                pass
-            try:
-                if enc.stderr is not None:
-                    enc_err = enc.stderr.read().decode("utf-8", "replace")
-                    enc.stderr.close()
-            except OSError:
-                pass
-            try:
-                enc.wait(timeout=30)
-            except Exception:
-                try:
-                    enc.kill()
-                    enc.wait(timeout=5)
-                except Exception:
-                    pass
+        exc_active = sys.exc_info()[0] is not None
         if dec is not None:
-            need_kill = cut or enc_broken_pipe or sys.exc_info()[0] is not None
+            need_kill = cut or enc_broken_pipe or exc_active
             try:
                 if need_kill and dec.poll() is None:
                     dec.kill()
@@ -1406,11 +1408,37 @@ def render_overlay(work: Path, frames: np.ndarray, panel: dict, meta_pub: dict, 
                     dec.wait(timeout=5)
                 except Exception:
                     pass
+        if enc is not None:
+            try:
+                if enc.stdin is not None:
+                    enc.stdin.close()
+            except OSError:
+                pass
+            try:
+                if exc_active and enc.poll() is None:
+                    enc.kill()
+                    enc.wait(timeout=5)
+                else:
+                    enc.wait(timeout=30)
+            except Exception:
+                try:
+                    enc.kill()
+                    enc.wait(timeout=5)
+                except Exception:
+                    pass
+            if err_thread is not None:
+                err_thread.join(timeout=5)
+            try:
+                if enc.stderr is not None:
+                    enc.stderr.close()
+            except OSError:
+                pass
+    enc_err = b"".join(err_chunks).decode("utf-8", "replace")
     if enc.returncode != 0:
         raise RuntimeError(f"overlay encode failed: {enc_err[-500:]}")
-    if enc_broken_pipe and audio_wav is None:
-        raise RuntimeError(f"overlay encoder closed stdin early: {enc_err[-500:]}")
-    if dec.returncode != 0 and not (cut or enc_broken_pipe):
+    if enc_broken_pipe or frames_written < nvid:
+        raise RuntimeError(f"overlay encoder stopped early at frame {frames_written}/{nvid}: {enc_err[-500:]}")
+    if dec.returncode != 0 and not cut:
         raise RuntimeError(f"decoding the capture failed (exit {dec.returncode})")
     log(f"  overlay: {nvid} frames in {time.time() - t0:.0f}s, {dst.stat().st_size} bytes")
     return dst
