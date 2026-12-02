@@ -37,6 +37,7 @@ _LINK_UNSUPPORTED_ERRNOS = frozenset(
         errno.EOPNOTSUPP,
         errno.EXDEV,
         errno.EMLINK,
+        errno.EINVAL if os.name == "nt" else None,
         getattr(errno, "ENOTSUP", None),
         getattr(errno, "ENOSYS", None),
     )
@@ -316,7 +317,7 @@ def _take_over_stale_lock(lock: Path, timeout_s: float) -> bool:
     try:
         if time.time() - lock.stat().st_mtime <= timeout_s:
             return False
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         return False
     tomb = lock.with_name(f"{lock.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.stale")
     try:
@@ -325,16 +326,16 @@ def _take_over_stale_lock(lock: Path, timeout_s: float) -> bool:
         return False
     try:
         fresh = time.time() - tomb.stat().st_mtime <= timeout_s
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         fresh = False
     if fresh:
         try:
             os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             pass
     try:
         tomb.unlink()
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         pass
     return not fresh
 
@@ -379,9 +380,14 @@ def get_or_build_mmap(
         bundle = load_mmap(p, expected_key=key)
         if bundle is None:
             return None, True
-        if validator is not None and not validator(bundle):
-            bundle.close()
-            return None, True
+        if validator is not None:
+            try:
+                ok = bool(validator(bundle))
+            except Exception:  # noqa: BLE001 - corrupt metadata (e.g. OverflowError) must trigger rebuild
+                ok = False
+            if not ok:
+                bundle.close()
+                return None, True
         return bundle, False
 
     bundle, saw_invalid = _try_valid()
@@ -436,7 +442,13 @@ def get_or_build_mmap(
                     pass
 
         hb = threading.Thread(target=_beat, daemon=True)
+        my_lock_ino: tuple[int, int] | None = None
         try:
+            try:
+                lst = os.fstat(fd)
+                my_lock_ino = (int(lst.st_dev), int(lst.st_ino))
+            except OSError:
+                my_lock_ino = None
             os.write(fd, f"{os.getpid()}\n".encode())
             os.close(fd)
             hb.start()
@@ -456,6 +468,10 @@ def get_or_build_mmap(
                 hb.join(timeout=1.0)
             for attempt in range(5):
                 try:
+                    if my_lock_ino is not None:
+                        cur = lock.stat()
+                        if (int(cur.st_dev), int(cur.st_ino)) != my_lock_ino:
+                            break  # successor took over the lock; do not unlink its file
                     lock.unlink()
                     break
                 except FileNotFoundError:

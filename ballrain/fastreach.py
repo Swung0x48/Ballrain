@@ -2568,10 +2568,20 @@ class FastReach:
         return cls.cache_key(lvl.static_key(), lvl.depth, ub, fans=fan_boxes(lvl)), ub
 
     @staticmethod
-    def _sha256_file(path: Path) -> str:
+    def _sha256_stream(f) -> str:
         import hashlib
+        h = hashlib.sha256()
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest()
+
+    @classmethod
+    def _sha256_file(cls, path: Path) -> str:
         with open(path, "rb") as f:
-            return hashlib.file_digest(f, "sha256").hexdigest()
+            return cls._sha256_stream(f)
 
     @staticmethod
     def _mmap_path_for_sha(path: Path, npz_sha: str) -> Path:
@@ -2687,20 +2697,13 @@ class FastReach:
         fr = cls.build(geo.tris, geo.rails, lvl.depth, ub, verbose=verbose, fans=fan_boxes(lvl))
         fr.info["key"] = key
         cache_dir.mkdir(parents=True, exist_ok=True)
-        fr.save(path)
-        if not mmap_disabled():
-            try:
-                npz_sha = cls._sha256_file(path)
-            except OSError:
-                return fr
+        npz_sha = fr._save_with_sha(path)
+        if not mmap_disabled() and npz_sha is not None:
             return fr._to_mmap(cls._mmap_path_for_sha(path, npz_sha), f"npz-sha256:{npz_sha}")
         return fr
 
-    def save(self, path) -> None:
-        """Atomic: written to a unique temporary file next to `path`, then renamed over it, so a reader (another
-        worker on the same host) never sees a partial file. When the rename fails (Windows: the target is open in
-        another process) and `path` already exists, the existing file is kept (a concurrent writer of the same key
-        produced it)."""
+    def _save_with_sha(self, path) -> str | None:
+        """Atomic save returning the exact SHA-256 of the written `.npz` bytes (hashed from `tmp` before rename)."""
         import json
         import uuid
         path = Path(path)
@@ -2708,14 +2711,15 @@ class FastReach:
         try:
             np.savez(tmp, info=np.array(json.dumps(self.info, default=float)),
                      **{k: getattr(self, k) for k in self.ARRAYS})
+            tmp_sha = type(self)._sha256_file(tmp)
             for attempt in range(20):
                 try:
                     os.replace(tmp, path)
-                    return
+                    return tmp_sha
                 except PermissionError:
                     if attempt == 19:
                         if path.is_file():
-                            return
+                            return None
                         raise
                     time.sleep(0.1)
         finally:
@@ -2724,6 +2728,14 @@ class FastReach:
                     tmp.unlink()
                 except OSError:
                     pass
+        return None
+
+    def save(self, path) -> None:
+        """Atomic: written to a unique temporary file next to `path`, then renamed over it, so a reader (another
+        worker on the same host) never sees a partial file. When the rename fails (Windows: the target is open in
+        another process) and `path` already exists, the existing file is kept (a concurrent writer of the same key
+        produced it)."""
+        self._save_with_sha(path)
 
     @classmethod
     def load(cls, path, expected_key: str | None = None) -> "FastReach":
@@ -2731,37 +2743,40 @@ class FastReach:
         from .mmapcache import get_or_build_mmap, mmap_disabled
         path = Path(path)
 
-        def _read_npz():
-            with np.load(path) as z:  # closed here: an open handle would block another process's rename on Windows
+        def _read_npz_stream(fh):
+            with np.load(fh) as z:
                 info = json.loads(str(z["info"])) if "info" in z.files else {}
                 arrays = {k: z[k] for k in cls.ARRAYS if k in z.files}
             if "fans" not in arrays:  # a file from before BUILD_VERSION 5 (its key never matches a current one)
                 arrays["fans"] = np.zeros((0, FAN_COLS))
             return arrays, info
 
-        if not mmap_disabled():
-            npz_sha = cls._sha256_file(path)
-            mpath = cls._mmap_path_for_sha(path, npz_sha)
-            mmap_key = f"npz-sha256:{npz_sha}"
-            stashed: list[tuple[dict, dict]] = []
+        with open(path, "rb") as f:
+            if not mmap_disabled():
+                npz_sha = cls._sha256_stream(f)
+                mpath = cls._mmap_path_for_sha(path, npz_sha)
+                mmap_key = f"npz-sha256:{npz_sha}"
+                stashed: list[tuple[dict, dict]] = []
 
-            def _builder():
-                arrays, info = _read_npz()
-                stashed.append((arrays, info))
-                if expected_key is not None and info.get("key") != expected_key:
-                    return None, None  # stale .npz that caller will rebuild; don't cache it
-                return arrays, {"info": info}
+                def _builder():
+                    f.seek(0)
+                    arrays, info = _read_npz_stream(f)
+                    stashed.append((arrays, info))
+                    if expected_key is not None and info.get("key") != expected_key:
+                        return None, None  # stale .npz that caller will rebuild; don't cache it
+                    return arrays, {"info": info}
 
-            bundle = get_or_build_mmap(mpath, mmap_key, _builder, validator=cls._validate_mmap_bundle)
-            if bundle is not None:
-                fr = cls._from_mmap_bundle(bundle)
-                if fr is not None:
-                    return fr
-                bundle.close()
-            if stashed:
-                arrays, info = stashed[-1]
-                return cls(arrays, info)
-        arrays, info = _read_npz()
+                bundle = get_or_build_mmap(mpath, mmap_key, _builder, validator=cls._validate_mmap_bundle)
+                if bundle is not None:
+                    fr = cls._from_mmap_bundle(bundle)
+                    if fr is not None:
+                        return fr
+                    bundle.close()
+                if stashed:
+                    arrays, info = stashed[-1]
+                    return cls(arrays, info)
+            f.seek(0)
+            arrays, info = _read_npz_stream(f)
         return cls(arrays, info)
 
     # ------------------------------------------------------------------------------- fields keyed by static geometry
@@ -2942,14 +2957,9 @@ class FastReach:
                     fr.info["key"] = key
                     fr.info["wait_s"] = time.time() - t0
                     fr.info["built_by"] = os.getpid()
-                    fr.save(path)
-                    if not mmap_disabled():
-                        try:
-                            npz_sha = cls._sha256_file(path)
-                        except OSError:
-                            npz_sha = None
-                        if npz_sha is not None:
-                            fr = fr._to_mmap(cls._mmap_path_for_sha(path, npz_sha), f"npz-sha256:{npz_sha}")
+                    npz_sha = fr._save_with_sha(path)
+                    if not mmap_disabled() and npz_sha is not None:
+                        fr = fr._to_mmap(cls._mmap_path_for_sha(path, npz_sha), f"npz-sha256:{npz_sha}")
                 return fr
             finally:
                 done.set()

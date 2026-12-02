@@ -380,7 +380,7 @@ def test_level_geometry_mmap_parity_exact_key_and_corrupt_recovery(tmp_path, mon
     g_other_ck = FX.level_geometry(tr_other_ck, cache_dir=tmp_path)
     assert 105 in set(g_other_ck.tris.owner.tolist()) and 100 not in set(g_other_ck.tris.owner.tolist())
 
-    # Corrupt-but-valid-format geometry .mmap.bin (bad CSR start length) is rejected & overwritten
+    # Corrupt-but-valid-format geometry .mmap.bin (bad CSR start length & OverflowError cell) is rejected & overwritten
     corrupt_dir = tmp_path / "corrupt_geom"
     g_key = FX._geom_cache_key(tr)
     bad_mpath = corrupt_dir / f"geom-v{FX.GEOM_CACHE_VERSION}-{g_key.rsplit(':', 1)[-1][:16]}.mmap.bin"
@@ -391,6 +391,17 @@ def test_level_geometry_mmap_parity_exact_key_and_corrupt_recovery(tmp_path, mon
     g_repaired = FX.level_geometry(tr, cache_dir=corrupt_dir)
     assert g_repaired._mmap is not None
     assert len(g_repaired.tris.grid.start) == len(g_ref.tris.grid.start)
+
+    # Validator OverflowError on huge JSON integer in grid.cell must also trigger clean rebuild
+    overflow_dir = tmp_path / "overflow_geom"
+    ov_mpath = overflow_dir / f"geom-v{FX.GEOM_CACHE_VERSION}-{g_key.rsplit(':', 1)[-1][:16]}.mmap.bin"
+    arrs2, meta2 = g_ref.to_mmap_payload(precompute_rcache=True)
+    meta2["tris_grid"]["cell"] = 10**400
+    assert MC.write_mmap(ov_mpath, g_key, arrs2, meta=meta2)
+    FX._GEOM_CACHE.clear()
+    g_ov = FX.level_geometry(tr, cache_dir=overflow_dir)
+    assert g_ov._mmap is not None
+    assert g_ov.tris.grid.cell == g_ref.tris.grid.cell
 
     # Tiny synthetic level (<256 tris) stays writeable and does not write a geom mmap
     tiny = _build_rich_tracker(4)
@@ -464,15 +475,17 @@ def test_concurrent_cold_start_race_8_processes(tmp_path):
     ready_dir.mkdir()
     go_file = tmp_path / "go"
 
-    procs = [
-        subprocess.Popen(
-            [sys.executable, "-I", "-c", _RACE_SUB, root, here, str(tmp_path), str(i)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        for i in range(8)
-    ]
+    child_env = os.environ.copy()
+    child_env.pop("BALLRAIN_NO_MMAP", None)
+
+    procs: list[subprocess.Popen] = []
     outs = []
     try:
+        for i in range(8):
+            procs.append(subprocess.Popen(
+                [sys.executable, "-I", "-c", _RACE_SUB, root, here, str(tmp_path), str(i)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=child_env,
+            ))
         deadline = time.monotonic() + 120.0
         while len(list(ready_dir.glob("*.ready"))) < 8:
             if time.monotonic() > deadline:
@@ -489,7 +502,10 @@ def test_concurrent_cold_start_race_8_processes(tmp_path):
             assert p.returncode == 0, err[-3000:]
             outs.append(json.loads(out.strip().splitlines()[-1]))
     finally:
-        go_file.write_text("go", encoding="utf-8")
+        try:
+            go_file.write_text("go", encoding="utf-8")
+        except OSError:
+            pass
         for p in procs:
             if p.poll() is None:
                 p.terminate()
@@ -566,10 +582,13 @@ def private_bytes():
         assert ok
         return int(pmc.PrivateUsage)
     if sys.platform.startswith("linux"):
-        with open("/proc/self/smaps_rollup", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("Private_Dirty:"):
-                    return int(line.split()[1]) * 1024
+        try:
+            with open("/proc/self/smaps_rollup", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("Private_Dirty:"):
+                        return int(line.split()[1]) * 1024
+        except OSError:
+            return None
     return None
 
 print(json.dumps({
