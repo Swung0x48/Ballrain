@@ -9,11 +9,16 @@
 // system DLLs (as in Player.exe). Then its DllMain runs and its three plugin exports are registered as the
 // "physics_RT" static plugin in place of Ballanced's source build.
 //
-// One change to the mapped image (not to the file), unless BALLRAIN_HL_PHYS2002_HOOK=0: the single ball-pair order
-// compare (IVP_Mindist_Manager, RVA 0x164C1: `client_data0 < client_data1`, the CK3dEntity heap addresses) is
-// redirected to a key function, so the contact order of two balls follows a key (default: the CK id, as the product
-// build's IVP_Environment::bmmo_ball_order_key) instead of this process's heap layout. The original bytes are
-// checked before the patch. With a key of the address itself the compare is the original one.
+// Changes to the mapped image (never to the file on disk; expected original bytes are verified before any write,
+// and all patches roll back cleanly if any validation, protection, or DllMain step fails):
+//   1. Unless BALLRAIN_HL_PHYS2002_HOOK=0: the ball-pair order compare (IVP_Mindist_Manager, RVA 0x164C1:
+//      `client_data0 < client_data1`, the CK3dEntity heap addresses) is redirected to a key function, so the contact
+//      order of two balls follows a key (default: the CK id, as the product build's IVP_Environment::bmmo_ball_order_key)
+//      instead of this process's heap layout. With a key of the address itself the compare is the original one.
+//   2. Read-only contact-LT observer hooks (always active when the 2002 DLL is loaded; zero physics/x87/EFLAGS/XMM
+//      side effects): IVP_Contact_Point::recalc_friction_s_vals exit (RVA 0x1FFC1), IVP_Contact_Point ctor exit
+//      (RVA 0x1AA13), and ~IVP_Contact_Point entry (RVA 0x1C230) capture live world-space (surf_normal,
+//      contact_point_ws) before IVP's short_term_mem transaction arena is freed after the PSI.
 //
 // Which DLL: select() before the engine is created (the agent mode: BALLRAIN_HL_PHYS2002 = path | 0, default
 // <root>/BuildingBlocks/physics_RT.dll); otherwise the environment variable BALLRAIN_PHYS2002 (SimTool --tas).
