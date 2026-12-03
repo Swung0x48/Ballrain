@@ -249,6 +249,7 @@ class PlayApp:
         self.login = LoginApp(self.pcfg, self.store, None, forum or ForumClient(fcfg), clock=clock, log=self.log)
         self.tasks = _Cached(cfg.data_dir / "tasks.json")
         self._board_index = _Cached(cfg.data_dir / "board" / "index.json")
+        self._scored = _Cached(cfg.data_dir / "board" / "scored.json")
         self._sha_cache: dict = {}
         self._lives: dict = {}
         self.records_dir = cfg.data_dir / "records"
@@ -434,7 +435,35 @@ class PlayApp:
                 out.append((category(s), s, n))
         return out
 
-    def _spot_collected(self) -> dict[str, int]:
+    def _spot_collected(self, tasks_list: list | None = None) -> dict[str, int]:
+        """Count usable verified runs per spot from board/scored.json (falls back to SQLite completions if absent).
+
+        A scored run counts as usable if:
+        - status == "verified" and finished == True (and hs >= 4500 for HS runs, excluding skipped-pickup runs), OR
+        - status == "verified", not finished, spot is before S4 (handover_s < 1800), and player_s >= 18.0
+          (i.e. cleanly cleared the target stretch / current section before a later fall).
+        """
+        scored = self._scored.get()
+        if isinstance(scored, dict):
+            hs_map: dict[str, float] = {}
+            for s in (tasks_list or []):
+                if isinstance(s, dict) and s.get("id"):
+                    gen = s.get("generate") if isinstance(s.get("generate"), dict) else {}
+                    hs_map[s["id"]] = float(gen.get("handover_s") or 0.0)
+            out: dict[str, int] = {}
+            for v in scored.values():
+                if not isinstance(v, dict) or v.get("status") != "verified":
+                    continue
+                tid = v.get("task")
+                if not isinstance(tid, str):
+                    continue
+                if v.get("finished"):
+                    if v.get("goal") == "HS" and (v.get("hs") or 0) < 4500:
+                        continue
+                    out[tid] = out.get(tid, 0) + 1
+                elif hs_map.get(tid, 0.0) < 1800.0 and float(v.get("player_s") or 0.0) >= 18.0:
+                    out[tid] = out.get(tid, 0) + 1
+            return out
         with self.store.lock:
             return {
                 r["stretch"]: int(r["n"] or 0)
@@ -447,13 +476,13 @@ class PlayApp:
     def _spot_need(s: dict, collected: dict[str, int]) -> float:
         w = max(0.01, float(s.get("weight", 1.0)))
         col = collected.get(s["id"], 0)
-        return round(w / (col + 5.0), 6)
+        return round(w / (col + 3.0), 6)
 
     def menu(self, user_agent: str = "") -> Response:
         """What players choose from: one entry per category (goal + level, e.g. HS01); the hand-over spot inside it is
         drawn by the server for each completion (completions with a category id)."""
         t = self._table()
-        collected = self._spot_collected()
+        collected = self._spot_collected(t.get("tasks"))
         cats = {}
         for c, s, n in self._ready_tasks(t):
             e = cats.setdefault(c, {"id": c, "name": c, "goal": goal(s), "level": int(s.get("level", 1)),
@@ -628,8 +657,8 @@ class PlayApp:
         t = self._table()
         ready = self._ready_tasks(t)
         pool = [(s, n) for c, s, n in ready if c == tid.upper()]
-        if pool:  # a category: draw the hand-over spot weighted dynamically by data need = weight / (collected + 5)
-            collected = self._spot_collected()
+        if pool:  # a category: draw the hand-over spot weighted dynamically by data need = weight / (useful + 3)
+            collected = self._spot_collected(t.get("tasks"))
             s = self.rng.choices(
                 [x[0] for x in pool],
                 weights=[self._spot_need(x[0], collected) for x in pool],

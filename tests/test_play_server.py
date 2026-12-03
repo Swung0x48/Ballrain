@@ -324,3 +324,19 @@ def test_spot_list_sorted_by_need(play):
             )
         ]
     assert draws.count("a") > draws.count("b")
+
+    # When board/scored.json is present, only verified useful runs (finished HS>=4500, or pre-S4 player_s>=18s) count
+    bdir = data / "board"
+    bdir.mkdir(parents=True, exist_ok=True)
+    scored = {
+        "r1": {"status": "verified", "task": "a", "goal": "HS", "finished": False, "player_s": 4.2},   # early fall -> ignored
+        "r2": {"status": "verified", "task": "a", "goal": "HS", "finished": True, "hs": 2000},         # low HS -> ignored
+        "r3": {"status": "verified", "task": "c", "goal": "HS", "finished": True, "hs": 4720},         # valid finish -> +1
+        "r4": {"status": "verified", "task": "c", "goal": "HS", "finished": False, "player_s": 22.0},  # cleared section -> +1
+    }
+    (bdir / "scored.json").write_text(json.dumps(scored), encoding="utf-8")
+    m2 = json.loads(call(app, "GET", "/v1/rollingstart/categories", token=tok).body)
+    by_id = {sp["id"]: sp for sp in m2["tasks"][0]["spot_list"]}
+    assert by_id["a"]["collected"] == 0
+    assert by_id["c"]["collected"] == 2
+    assert by_id["b"]["collected"] == 0
