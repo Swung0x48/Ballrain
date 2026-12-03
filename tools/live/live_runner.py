@@ -196,6 +196,9 @@ def main() -> int:
             seed = int(time.time_ns() % 2_000_000_000)
             gen = torch.Generator().manual_seed(seed)
             obs, info = env.reset(options={"new_process": True})
+            # Discard any finished_runs flushed during reset() from the previous episode
+            # so a previous run's .tas can NEVER leak into this run's frames.bin!
+            env.finished_runs.clear()
 
             steps_out = []
             obs_quant = []
@@ -232,8 +235,7 @@ def main() -> int:
                     btype = int(o.ball["type"])
 
                 sx, sz, smag, stilt, gtouch, rtouch = _extract_support(obs_raw, slices)
-                # Quantize raw 349-dim obs clipped to [-1, 1] into int8 [-127, 127] for tiny ultra-fast strip rendering
-                obs_quant.append(np.rint(np.clip(obs_raw, -1.0, 1.0) * 127.0).astype(np.int8))
+                obs_i8_row = np.rint(np.clip(obs_raw, -1.0, 1.0) * 127.0).astype(np.int8)
 
                 obs, r, term, trunc, info = env.step(act)
                 ret += float(r)
@@ -256,6 +258,7 @@ def main() -> int:
                     except Exception:
                         pass
 
+                obs_quant.append(obs_i8_row)
                 steps_out.append([
                     f_now,
                     act,
@@ -305,6 +308,10 @@ def main() -> int:
             if fr is None or len(fr) < 60:
                 print(f"[{time.strftime('%H:%M:%S')}] WARN: no usable frames ({0 if fr is None else len(fr)}), retrying", flush=True)
                 continue
+            # Safety guard: ensure frames.bin length matches this episode's recorded telemetry
+            last_step_f = int(steps_out[-1][0]) if steps_out else 0
+            if not finished and last_step_f > 60 and len(fr) > last_step_f + 300:
+                fr = np.array(fr[:last_step_f + 64], copy=True)
 
             end_reason = str(rmeta.get("end_reason") or end_reason)
             finished = end_reason == "LevelFinish"
