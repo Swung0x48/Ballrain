@@ -37,6 +37,7 @@
 | `tools/play/` | 动态起步（RollingStart）玩家端、打包脚本、自动计分与排行榜前端 |
 | `tools/live/` | 24×7 实机直播舞台（`live_stage.py`）、随机推理队列（`live_runner.py`）与权重同步 |
 | `docs/` | 全部技术设计、协议规范与操作文档（见下表） |
+| `skills/` | 运维说明：训练启动、runner、监控、专项合并、看板、TensorBoard、动态起步、隧道、直播（另见 `AGENTS.md`） |
 | `tests/` | 离线单元测试套件（`uv run pytest`，默认不启动游戏） |
 | `reference/`、`legacy/` | 参考源码（TASSupport）与早期原型归档 |
 

@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-REPO = Path(os.environ.get("REPO", "/home/archremote/ballrain-spec/repo"))
+REPO = Path(os.environ.get("REPO", str(Path(__file__).resolve().parents[2])))
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
