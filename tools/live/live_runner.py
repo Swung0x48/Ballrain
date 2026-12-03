@@ -25,8 +25,30 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 import eval_m2  # noqa: E402
 from ballrain import instances, tas  # noqa: E402
-from ballrain.env import BallanceEnv  # noqa: E402
+from ballrain.env import ARROWS9, BallanceEnv, world_to_camera_keys  # noqa: E402
 from ballrain.train.ppo import ActorCritic, normalize  # noqa: E402
+
+ARROW_IDX = {a: i for i, a in enumerate(ARROWS9)}
+
+
+def _rotate_policy_to_camera(probs: np.ndarray, act: int, obs_pkt) -> tuple[list[float], int]:
+    """Rotate world-space 9-way policy probs & chosen action into current player camera screen directions."""
+    cams = obs_pkt.cams if obs_pkt is not None else None
+    if cams is None:
+        return [round(float(p), 3) for p in probs], act
+    try:
+        cam_m = np.asarray(cams["cams"][0]["matrix"], np.float64)
+        out_p = [0.0] * len(ARROWS9)
+        act_cam = act
+        for i, a in enumerate(ARROWS9):
+            k = world_to_camera_keys(a, cam_m) & tas.ARROW_MASK
+            j = ARROW_IDX.get(k, 0)
+            out_p[j] = round(float(probs[i]), 3)
+            if i == act:
+                act_cam = j
+        return out_p, act_cam
+    except Exception:
+        return [round(float(p), 3) for p in probs], act
 
 instances.LAUNCH_RECIPE = instances.launch_direct
 torch.set_num_threads(1)
@@ -258,11 +280,12 @@ def main() -> int:
                     except Exception:
                         pass
 
+                probs_cam, act_cam = _rotate_policy_to_camera(probs, act, o)
                 obs_quant.append(obs_i8_row)
                 steps_out.append([
                     f_now,
-                    act,
-                    [round(float(p), 3) for p in probs],
+                    act_cam,
+                    probs_cam,
                     round(v_est, 2),
                     round(float(r), 4),
                     round(ret, 2),
