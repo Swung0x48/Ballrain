@@ -308,3 +308,19 @@ def test_spot_list_sorted_by_need(play):
     assert [sp["id"] for sp in spots] == ["a", "c", "b"]
     assert spots[0]["need"] > spots[1]["need"] > spots[2]["need"]
     assert spots[2]["collected"] == 20
+    # Category random draw ("HS01") should also favor high-need "a" heavily over saturated "b"
+    cids = []
+    for _ in range(40):
+        res = json.loads(call(app, "POST", "/v1/rollingstart/completions",
+                              {"protocol": 1, "type": "completion_request", "task": "HS01", "client_version": "0.1.23"},
+                              token=tok).body)
+        cids.append(res["completion_id"])
+    with app.store.lock:
+        draws = [
+            r["stretch"]
+            for r in app.store.q(
+                f"SELECT stretch FROM completions WHERE completion_id IN ({','.join('?' * len(cids))})",
+                tuple(cids),
+            )
+        ]
+    assert draws.count("a") > draws.count("b")

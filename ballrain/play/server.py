@@ -434,17 +434,26 @@ class PlayApp:
                 out.append((category(s), s, n))
         return out
 
-    def menu(self, user_agent: str = "") -> Response:
-        """What players choose from: one entry per category (goal + level, e.g. HS01); the hand-over spot inside it is
-        drawn by the server for each completion (completions with a category id)."""
-        t = self._table()
+    def _spot_collected(self) -> dict[str, int]:
         with self.store.lock:
-            collected = {
+            return {
                 r["stretch"]: int(r["n"] or 0)
                 for r in self.store.q(
                     "SELECT stretch, COALESCE(SUM(records), 0) AS n FROM completions GROUP BY stretch"
                 )
             }
+
+    @staticmethod
+    def _spot_need(s: dict, collected: dict[str, int]) -> float:
+        w = max(0.01, float(s.get("weight", 1.0)))
+        col = collected.get(s["id"], 0)
+        return round(w / (col + 5.0), 6)
+
+    def menu(self, user_agent: str = "") -> Response:
+        """What players choose from: one entry per category (goal + level, e.g. HS01); the hand-over spot inside it is
+        drawn by the server for each completion (completions with a category id)."""
+        t = self._table()
+        collected = self._spot_collected()
         cats = {}
         for c, s, n in self._ready_tasks(t):
             e = cats.setdefault(c, {"id": c, "name": c, "goal": goal(s), "level": int(s.get("level", 1)),
@@ -456,7 +465,7 @@ class PlayApp:
             gen = s.get("generate") if isinstance(s.get("generate"), dict) else {}
             w = max(0.01, float(s.get("weight", 1.0)))
             col = collected.get(s["id"], 0)
-            need = round(w / (col + 5.0), 6)
+            need = self._spot_need(s, collected)
             e["spot_list"].append({
                 "id": s["id"],
                 "name": s["name"],
@@ -619,8 +628,12 @@ class PlayApp:
         t = self._table()
         ready = self._ready_tasks(t)
         pool = [(s, n) for c, s, n in ready if c == tid.upper()]
-        if pool:  # a category: draw the hand-over spot (weight: tasks.json "weight", default 1)
-            s = self.rng.choices([x[0] for x in pool], weights=[float(x[0].get("weight", 1.0)) for x in pool])[0]
+        if pool:  # a category: draw the hand-over spot weighted dynamically by data need = weight / (collected + 5)
+            collected = self._spot_collected()
+            s = self.rng.choices(
+                [x[0] for x in pool],
+                weights=[self._spot_need(x[0], collected) for x in pool],
+            )[0]
         else:  # a task id (0.1.x clients that chose a task, tests)
             s = next((x for _, x, _n in ready if x["id"] == tid), None)
         lives = self._life_list(s) if s else []
