@@ -278,3 +278,33 @@ def test_pack_traj_round_trip():
     t2 = {**t, "f": [936, 940, 944, 948]}
     assert "f" not in _pack_traj({"traj": t2})["traj"]  # frame0 + i * step: left out
     assert _pack_traj({"id": "r"}) == {"id": "r"}
+
+
+def test_spot_list_sorted_by_need(play):
+    app, forum = play
+    tok = login(app, forum)
+    data = app.cfg.data_dir
+    # Add two more ready spots with different weights & collected counts
+    for sid in ("b", "c"):
+        d = data / "lives" / sid
+        d.mkdir(parents=True)
+        raw = (bytes([0, 0, 0x80, 0x40]) + bytes([1, 0, 0, 0])) * 100
+        sha = hashlib.sha256(raw).hexdigest()
+        (d / f"{sha}.bin").write_bytes(raw)
+        (d / "index.json").write_text(json.dumps([{"file": f"{sha}.bin", "sha256": sha, "frames": 100, "expect_pos": [1, 2, 1]}]))
+    (data / "tasks.json").write_text(json.dumps({"version": 2, "game_files": {"base.cmo": "0" * 64}, "tasks": [
+        {"id": "a", "name": "高权重少样本", "goal": "HS", "where": "x", "lives": "lives/a", "weight": 2.0},
+        {"id": "b", "name": "普通多样本", "goal": "HS", "where": "y", "lives": "lives/b", "weight": 1.0},
+        {"id": "c", "name": "普通零样本", "goal": "HS", "where": "z", "lives": "lives/c", "weight": 1.0},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    # Simulate 20 collected records on spot "b"
+    with app.store.lock:
+        app.store.q(
+            "INSERT INTO completions (completion_id, forum_id, stretch, prefix_sha, created, client_version, records) "
+            "VALUES ('cid1', 1, 'b', '0', 1, '0.1.23', 20)"
+        )
+    m = json.loads(call(app, "GET", "/v1/rollingstart/categories", token=tok).body)
+    spots = m["tasks"][0]["spot_list"]
+    assert [sp["id"] for sp in spots] == ["a", "c", "b"]
+    assert spots[0]["need"] > spots[1]["need"] > spots[2]["need"]
+    assert spots[2]["collected"] == 20

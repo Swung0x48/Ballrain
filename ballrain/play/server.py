@@ -438,6 +438,13 @@ class PlayApp:
         """What players choose from: one entry per category (goal + level, e.g. HS01); the hand-over spot inside it is
         drawn by the server for each completion (completions with a category id)."""
         t = self._table()
+        with self.store.lock:
+            collected = {
+                r["stretch"]: int(r["n"] or 0)
+                for r in self.store.q(
+                    "SELECT stretch, COALESCE(SUM(records), 0) AS n FROM completions GROUP BY stretch"
+                )
+            }
         cats = {}
         for c, s, n in self._ready_tasks(t):
             e = cats.setdefault(c, {"id": c, "name": c, "goal": goal(s), "level": int(s.get("level", 1)),
@@ -447,6 +454,9 @@ class PlayApp:
             e["ready"] += n
             e["spots"] += 1
             gen = s.get("generate") if isinstance(s.get("generate"), dict) else {}
+            w = max(0.01, float(s.get("weight", 1.0)))
+            col = collected.get(s["id"], 0)
+            need = round(w / (col + 5.0), 6)
             e["spot_list"].append({
                 "id": s["id"],
                 "name": s["name"],
@@ -455,12 +465,23 @@ class PlayApp:
                 "speed": s.get("speed"),
                 "countdown": s.get("countdown"),
                 "handover_s": gen.get("handover_s"),
+                "weight": w,
+                "collected": col,
+                "need": need,
                 "category": c,
                 "goal": goal(s),
                 "level": int(s.get("level", 1)),
             })
         for e in cats.values():
-            e["spot_list"].sort(key=lambda sp: (sp["handover_s"] is None, float(sp["handover_s"] or 0.0), sp["id"]))
+            e["spot_list"].sort(
+                key=lambda sp: (
+                    -sp["need"],
+                    sp["collected"],
+                    sp["handover_s"] is None,
+                    float(sp["handover_s"] or 0.0),
+                    sp["id"],
+                )
+            )
         items = list(cats.values())
         # notice: lines the client prints above the list (tasks.json "notice"), led by an update notice when the client
         # (its User-Agent, BallrainPlay/x.y.z) is older than the newest package on the download page
