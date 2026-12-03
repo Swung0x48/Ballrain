@@ -45,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.22"
+VERSION = "0.1.23"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -814,6 +814,9 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
         except ServerError as e:
             say(f"领交接点失败：{e}")
             return
+        cat_tag = comp.get("task") or st.get("category") or st["id"]
+        spot_label = comp.get("spot_name") or st.get("name") or st["id"]
+        say(f"已领交接点：【{cat_tag}】{spot_label}")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_dir = PLAY / "runs" / f"{stamp}_{st['id']}_{n:02d}"
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -941,8 +944,14 @@ def main() -> int:
         if bad:
             say(f"提醒：你的游戏文件和我们的参照不完全一样（{', '.join(bad)}），回放可能对不上；照样可以玩。")
         items = m.get("tasks") or []
+        # Build flat selectable list preserving category -> spot hierarchy (both random category and specific spot)
+        choices: list[dict] = []
+        for cat in items:
+            choices.append(cat)
+            for sp in (cat.get("spot_list") or []):
+                choices.append(sp)
         if args.stretch:
-            st = next((x for i, x in enumerate(items, 1) if args.stretch in (x["id"], str(i))), None)
+            st = next((x for i, x in enumerate(choices, 1) if args.stretch in (x["id"], str(i))), None)
             if st is None:
                 say(f"没有这个任务：{args.stretch}")
                 return 5
@@ -960,11 +969,23 @@ def main() -> int:
             say(f"动态起步排行榜：{'上榜' if lb else '不上榜'}（输入 s 切换；榜单在 {DEFAULT_SERVER}/rollingstart）")
         except ServerError:
             me, lb = None, None
-        say("任务列表（第 1 关）：选一个来玩")
+        say("任务列表（选类别随机抽交接点，或直接指定该类别下的某一段交接点）：")
         if not items:
             say("  （服务端暂时没有可玩的任务）")
-        for i, x in enumerate(items, 1):
-            say(f"  {i}. {x['name']}  —— {x.get('where', '')}" + (f"（{x['ready']} 个交接点）" if x.get("ready") else ""))
+        idx_num = 1
+        for cat in items:
+            sp_list = cat.get("spot_list") or []
+            cat_where = f" —— {cat['where']}" if cat.get("where") else ""
+            cat_meta = f"（{len(sp_list)} 个分段，共 {cat['ready']} 个交接点）" if sp_list else (f"（{cat['ready']} 个交接点）" if cat.get("ready") else "")
+            say(f"  【{cat['name']}】{cat_where}{cat_meta}")
+            say(f"    {idx_num}. [随机] {cat['name']} 全部交接点随机抽")
+            idx_num += 1
+            for j, sp in enumerate(sp_list):
+                branch = "└─" if j == len(sp_list) - 1 else "├─"
+                sp_where = f" —— {sp['where']}" if sp.get("where") else ""
+                sp_ready = f"（{sp['ready']} 个）" if sp.get("ready") else ""
+                say(f"       {branch} {idx_num}. {sp['name']}{sp_where}{sp_ready}")
+                idx_num += 1
         say("  g. 只打开游戏调设置（按键、声音、画面）")
         waiting = len(outbox_zips())
         if waiting:
@@ -995,9 +1016,9 @@ def main() -> int:
             except Exception:  # noqa: BLE001
                 say(f"打不开浏览器，请手动打开：{guide}")
             continue
-        if v.isdigit() and 1 <= int(v) <= len(items):
+        if v.isdigit() and 1 <= int(v) <= len(choices):
             say("提示：按键由游戏自己读（用你在游戏里设的键），游戏窗口要在最前面；F5 / F10 在哪都能按。")
-            run_stretch(api, items[int(v) - 1], args, hashes)
+            run_stretch(api, choices[int(v) - 1], args, hashes)
 
 
 def _modcheck() -> None:

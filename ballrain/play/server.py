@@ -442,9 +442,25 @@ class PlayApp:
         for c, s, n in self._ready_tasks(t):
             e = cats.setdefault(c, {"id": c, "name": c, "goal": goal(s), "level": int(s.get("level", 1)),
                                     "where": CATEGORY_TEXT.get(goal(s), "").format(level=int(s.get("level", 1))),
-                                    "speed": s.get("speed"), "countdown": s.get("countdown"), "ready": 0, "spots": 0})
+                                    "speed": s.get("speed"), "countdown": s.get("countdown"), "ready": 0, "spots": 0,
+                                    "spot_list": []})
             e["ready"] += n
             e["spots"] += 1
+            gen = s.get("generate") if isinstance(s.get("generate"), dict) else {}
+            e["spot_list"].append({
+                "id": s["id"],
+                "name": s["name"],
+                "where": s.get("where", ""),
+                "ready": n,
+                "speed": s.get("speed"),
+                "countdown": s.get("countdown"),
+                "handover_s": gen.get("handover_s"),
+                "category": c,
+                "goal": goal(s),
+                "level": int(s.get("level", 1)),
+            })
+        for e in cats.values():
+            e["spot_list"].sort(key=lambda sp: (sp["handover_s"] is None, float(sp["handover_s"] or 0.0), sp["id"]))
         items = list(cats.values())
         # notice: lines the client prints above the list (tasks.json "notice"), led by an update notice when the client
         # (its User-Agent, BallrainPlay/x.y.z) is older than the newest package on the download page
