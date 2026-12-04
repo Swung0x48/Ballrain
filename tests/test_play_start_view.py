@@ -127,6 +127,22 @@ def test_report_reads_the_jump_from_the_rows(client):
     assert t2.report("L", [m0], [1000]) == {"view": "L", "done": False, "why": t2.why}
 
 
+def test_scorer_names_a_180_view_by_its_second_press():
+    sc = _load("play_scorer_sv2", "tools/play/scorer.py")
+    k = 400
+    keys = [U] * 600
+    keys[k - 66] = U | SH | L
+    assert not sc.second_press(tas.make_frames([DELTA] * 600, keys), k, "L")
+    keys[k + 1] = SH | L
+    fr = tas.make_frames([DELTA] * 600, keys)
+    assert sc.second_press(fr, k, "L") and not sc.second_press(fr, k, "R") and not sc.second_press(fr, k, None)
+    keys[k + 1] = SH | R                                       # the other arrow is not a 180
+    assert not sc.second_press(tas.make_frames([DELTA] * 600, keys), k, "L")
+    keys2 = [U] * 400
+    keys2[k - 67] = U | SH | R                                 # press at k - 67: the second one is the hand-over frame,
+    assert not sc.second_press(tas.make_frames([DELTA] * 400, keys2), k, "R")   # which this record does not have
+
+
 def test_scorer_prefix_check_accepts_only_the_start_view_frame():
     sc = _load("play_scorer_sv", "tools/play/scorer.py")
     k = 400
@@ -157,12 +173,35 @@ def test_scorer_prefix_check_accepts_only_the_start_view_frame():
     assert sc.prefix_check(frames[:k - 1], k, sha) == (False, None)
 
 
-def test_180_needs_a_prefix_made_under_the_view(client):
-    """The client turns a quarter itself (L / R); for 180 it presses nothing and says why. A completion whose prefix was
-    made under a view ("view") is replayed unchanged and reported from the camera at the hand-over."""
-    t, sent, _ = _run(client, "B", [U | R] * 300, 1)
-    assert t.press is None and sent == [U | R] * 300 and t.why == client.NO_PREFIX_180
-    assert t.report("B", [], []) == {"view": "B", "done": False, "why": client.NO_PREFIX_180}
+@pytest.mark.parametrize("odd", [0, 1])
+def test_180_is_the_quarter_press_and_a_second_one_67_frames_later(client, odd):
+    """Without a prefix made under the view, "B" is the left quarter press before the hand-over and the same press again
+    in the frame that turn ends (the hand-over frame or the next one), which the client still sends itself."""
+    t, sent, f0 = _run(client, "B", [U | R] * 300, odd)
+    assert t.twice and t.press in (933, 934) and t.press % 2 != odd
+    assert sent[t.press - f0] == (U | SH | L) and sum(1 for x in sent if x & SH) == 1   # one press in the prefix, as "L"
+    assert t.press2 == t.press + 67 and t.press2 in (1000, 1001) and t.press2 < 1000 + client.LIVE_DELAY
+    assert [t.after(f) for f in (1000, 1001, 1002)] == [SH | L if f == t.press2 else 0 for f in (1000, 1001, 1002)]
+    q = lambda n: np.array([[np.cos(n * np.pi / 2), 0, -np.sin(n * np.pi / 2)], [0, 1, 0],
+                            [np.sin(n * np.pi / 2), 0, np.cos(n * np.pi / 2)], [0, 0, 0]], np.float32)
+    fd = list(range(1000, 1000 + 140))
+    ref = [q(2) if f <= t.press + 67 else (q(3) if f <= t.press2 + 67 else q(0)) for f in fd]   # the row after frame f - 1
+    r = t.report("B", ref, fd)
+    assert r["done"] and r["ref_jump_frame"] == t.press + 67 and r["ref_jump2_frame"] == t.press2 + 67
+    assert r["ref_quarter_before"] == 2 and r["ref_quarter_after"] == 0 and r["press2_frame"] == t.press2
+    r = t.report("B", ref[:40], fd[:40])                      # the round ended before the second turn was over
+    assert not r["done"] and "why" in r
+    ref2 = [q(2) if f <= t.press + 67 else q(3) for f in fd]  # the second turn never came
+    assert not t.report("B", ref2, fd)["done"]
+    one = client.StartTurn("L", tas.make_frames([DELTA] * 300, [U] * 300), 1000)
+    assert not one.twice and one.press2 is None and one.after(1000) == 0 and one.after(1001) == 0
+    t3, sent3, _ = _run(client, "B", [U] * 40, odd)           # too few frames: nothing pressed, before or after
+    assert t3.press is None and t3.press2 is None and t3.after(1000) == 0 and t3.after(1001) == 0
+
+
+def test_a_prefix_made_under_a_view_is_reported_from_the_camera(client):
+    """A completion whose prefix was made under a view ("view") is replayed unchanged and reported from the camera at
+    the hand-over."""
     assert client.prefix_view({"view": "B"}) == "B" and client.prefix_view({"view": "x"}) is None and client.prefix_view({}) is None
     m = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]], np.float32)  # yaw 0
     assert client.prefix_view_report("B", [m, m]) == {"view": "B", "by": "prefix", "done": True, "ref_quarter": 0, "off_quarter_deg": 0.0}
@@ -171,7 +210,7 @@ def test_180_needs_a_prefix_made_under_the_view(client):
     assert not client.prefix_view_report("B", [m, m], 1)["done"]   # the camera is not the one the prefix was recorded with
     from ballrain.play import views
     assert views.ref_quarter(m) == client.ref_quarter(m) == 0 and views.ref_quarter(np.full((4, 3), np.nan)) == -1
-    assert "生成时就转好" in client.view_how("B", "B") and client.NO_PREFIX_180 in client.view_how("B", None)
+    assert "生成时就转好" in client.view_how("B", "B") and "再转一次" in client.view_how("B", None)
     assert "0.25 秒" in client.view_how("L", None) and client.view_how(None, None) == ""
 
 

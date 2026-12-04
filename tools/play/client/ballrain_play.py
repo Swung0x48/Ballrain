@@ -45,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.25"
+VERSION = "0.1.26"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -482,12 +482,14 @@ def wait_until(t_due: float) -> None:
 TURN_FRAMES = 67
 # Start views. A prefix made under a view (completion "view": the camera was turned in the level intro, before the ball
 # exists, and the AI drove under it from its first frame, ballrain.play.views) is replayed unchanged. Without such a
-# prefix the client can still turn a quarter itself in the last frames before the hand-over (TURNS, StartTurn); 180
-# degrees needs two presses and cannot be placed there without changing the ball (measured), so "B" needs a prefix.
+# prefix the client turns itself (StartTurn): a quarter in the last frames before the hand-over, ready in the player's
+# first frame; for 180 degrees ("B") that quarter and a second press of the same arrow in the frame the first turn ends
+# (the hand-over frame or the one after), ready 67 frames later. Both presses cannot go before the hand-over without
+# changing the ball (measured), so the first frames after it (LIVE_DELAY) are still sent by the client.
 VIEWS = {"L": "左转 90°（等于按一次 Shift+←）", "R": "右转 90°（等于按一次 Shift+→）", "B": "掉头 180°（等于按两次 Shift+←）"}
 TURNS = ("L", "R")
 _VIEW_ORDER = ("L", None, "R", "B")
-NO_PREFIX_180 = "180° 要用生成时就转好视角的前缀，这个交接点现在还没有"
+LIVE_DELAY = 2  # frames after the hand-over the client still sends when the second press of "B" is due
 
 
 def prefix_view(comp) -> str | None:
@@ -520,7 +522,7 @@ def view_how(v, pview) -> str:
         return "，这条前缀生成时就转好了"
     if v in TURNS:
         return "，交接前的最后 0.25 秒自动转好，交接时不要按着 Shift"
-    return f"，{NO_PREFIX_180}，这一局不转"
+    return "，交接前转一次、交接后马上再转一次，交接后 67 帧转好（正常速度 0.25 秒，0.25 倍慢放约 1 秒），这期间方向键按只转了 90° 算；交接时不要按着 Shift"
 
 
 def get_view(spot: str):
@@ -589,15 +591,16 @@ def ref_quarter(m) -> int:
 
 class StartTurn:
     """Places the Shift + arrow press of a chosen start view while the client sends the last prefix frames one by one.
-    frame(f, fr, s) before frame f is sent (returns fr or an edited copy), ran(f, s) after it ran."""
+    frame(f, fr, s) before frame f is sent (returns fr or an edited copy), ran(f, s) after it ran. For "B" (180
+    degrees) the press is a left one and after(f) gives the keys of the frames the client still sends after the
+    hand-over (live_delay of them): the second press, in frame press + 67."""
 
     def __init__(self, view, tail, k: int):
         from ballrain import tas
-        self.view = view if view in TURNS else None
+        self.twice = view == "B"
+        self.view = "L" if self.twice else (view if view in TURNS else None)
         self.k, self.press, self.on_step, self.why = int(k), None, None, None
         self._psi, self._t = {}, None
-        if view == "B":
-            self.why = NO_PREFIX_180
         if self.view is None:
             return
         last = np.asarray(tail["keys"][-(2 * TURN_FRAMES + 8):]).astype(np.int64)
@@ -634,6 +637,19 @@ class StartTurn:
         self.press = int(f)
         return out
 
+    @property
+    def press2(self):
+        """Frame of the second press of "B": the frame the first turn ends in (the hand-over frame or the next)."""
+        return self.press + TURN_FRAMES if (self.twice and self.press is not None) else None
+
+    def after(self, f: int) -> int:
+        """Keys of frame f >= k while the client still sends the frames (the game reads its keyboard from frame
+        k + LIVE_DELAY on): Shift + arrow in the frame of the second press, nothing otherwise."""
+        from ballrain import tas
+        if self.press2 is not None and int(f) == self.press2:
+            return tas.KEY_SHIFT | (tas.KEY_LEFT if self.view == "L" else tas.KEY_RIGHT)
+        return 0
+
     def ran(self, f: int, s) -> None:
         t = self._last_psi(s)
         self._psi[f] = t != self._t
@@ -651,6 +667,19 @@ class StartTurn:
         q = [ref_quarter(m) for m in cam_ref]
         j = next((i for i in range(1, len(q)) if q[i] != q[0] and q[i] >= 0), None)
         jump = int(frames_done[j]) - 1 if j is not None else None
+        if self.twice:
+            # the second turn: Cam_OrientRef changes again 67 frames after the second press
+            j2 = next((i for i in range(j + 1, len(q)) if q[i] != q[j] and q[i] >= 0), None) if j is not None else None
+            jump2 = int(frames_done[j2]) - 1 if j2 is not None else None
+            off = off_quarter(cam_ref[:TURN_FRAMES + 6])
+            ok = (jump == self.press + TURN_FRAMES and not self.on_step and jump2 == self.press2 + TURN_FRAMES
+                  and q[j2] == (q[0] + 2) % 4 and off < OFF_QUARTER_DEG)
+            r = {"view": view, "done": bool(ok), "press_frame": self.press, "press_on_physics_step": self.on_step,
+                 "ref_jump_frame": jump, "press2_frame": self.press2, "ref_jump2_frame": jump2, "ref_quarter_before": q[0],
+                 "ref_quarter_after": q[j2] if j2 is not None else (q[j] if j is not None else None), "off_quarter_deg": off}
+            if jump2 is None and len(q) < TURN_FRAMES + 4:
+                r["why"] = "这一局在第二次转完之前就结束了"
+            return r
         off = off_quarter(cam_ref[:4])  # the frames around the jump: a fresh Shift + arrow in the hand-over frame
         return {"view": view, "done": bool(jump == self.press + TURN_FRAMES and not self.on_step and off < OFF_QUARTER_DEG),
                 "press_frame": self.press, "press_on_physics_step": self.on_step, "ref_jump_frame": jump,
@@ -739,9 +768,11 @@ def safe_split(frames, k: int, lead_frames: int, margin: int = 132) -> int:
     return 0
 
 
-def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frames: int):
+def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frames: int, live_delay: int = 0):
     """Launch the game and let the mod replay the prefix up to lead_frames before the hand-over (full speed, console
-    progress bar). Returns (session, the remaining prefix frames, which the caller sends at normal speed)."""
+    progress bar). Returns (session, the remaining prefix frames, which the caller sends at normal speed).
+    live_delay: the game reads its own keyboard from frame k + live_delay on (the mod's countdown ends there too);
+    the frames before are the client's (StartTurn.after)."""
     import threading
     from ballrain import instances, tas
     from ballrain.client import AgentSession, GameLauncher, SessionConfig
@@ -763,7 +794,7 @@ def start_game(comp: dict, prefix: Path, run_dir: Path, hidden: bool, lead_frame
     lead = k - safe_split(frames, k, int(lead_frames))
     fast = run_dir / "prefix_fast.bin"
     tas.save_raw(fast, frames[:k - lead])
-    os.environ["BALLRAIN_BANNER_FRAME"] = str(k)   # BallrainIO 0.3.4 draws the countdown from frame k - lead on
+    os.environ["BALLRAIN_BANNER_FRAME"] = str(k + int(live_delay))   # BallrainIO 0.3.4 draws the countdown from frame k - lead on
     os.environ["BALLRAIN_BANNER_LEAD"] = str(lead)
     sc = SessionConfig(level=int(comp.get("level", 1)), out_dir=run_dir / "game", copy="game", timeout_ms=30 * 60 * 1000,
                        max_frames=400000, skip_render=False, prefix=fast, trace=False, launch="direct")
@@ -817,7 +848,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
     view = getattr(args, "view", None) or get_view(spot)
     view = None if pview else (view if view in VIEWS else None)
     say(f"启动游戏，回放到交接点（{comp['prefix_frames']} 帧）……")
-    s, tail = start_game(comp, prefix, run_dir, args.hidden, int(LEAD_S * 264))
+    s, tail = start_game(comp, prefix, run_dir, args.hidden, int(LEAD_S * 264), LIVE_DELAY if view == "B" else 0)
     turn = StartTurn(view, tail, int(s.frames_done) + len(tail))
     # the last frames of the prefix at normal speed: the player sees the approach (and the mod's countdown), no pause
     if len(tail):
@@ -874,7 +905,8 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
             ev0 = len(s.tracker.events)
             ta = time.perf_counter()
             try:
-                s.act(one, repeat=1, stop=STOP)
+                ka = turn.after(int(s.frames_done))  # the second press of a 180 view, in a frame the client still sends
+                s.act(tas.make_frames([DELTA], [ka]) if ka else one, repeat=1, stop=STOP)
             except (PeerGone, Timeout) as e:
                 end = f"game_lost: {type(e).__name__}"
                 s.ended = True

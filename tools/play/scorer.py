@@ -149,6 +149,21 @@ def prefix_check(frames, k: int, prefix_sha: str):
     return False, None
 
 
+def second_press(frames, k: int, view) -> bool:
+    """A 180 start view of the client (0.1.26): after the start-view press found by prefix_check (frame k - 67 or
+    k - 66), the same Shift + arrow again 67 frames later, in the hand-over frame or the one after it."""
+    from ballrain import tas
+    if view not in ("L", "R"):
+        return False
+    a = tas.KEY_LEFT if view == "L" else tas.KEY_RIGHT
+    want = tas.KEY_SHIFT | a
+    for f in (k - TURN_FRAMES, k - TURN_FRAMES + 1):
+        if f >= 0 and (int(frames["keys"][f]) & want) == want:
+            g = f + TURN_FRAMES
+            return g < len(frames) and (int(frames["keys"][g]) & (want | tas.KEY_LEFT | tas.KEY_RIGHT)) == want
+    return False
+
+
 def check_positions(tr, npz) -> tuple[int, int, float]:
     """(rows compared, rows the client recorded with a ball, max |difference|)."""
     idx = {int(f): i for i, f in enumerate(tr["frames_done"])}
@@ -262,7 +277,7 @@ def score_one(r: dict, path, tasks: dict) -> dict:
              "player_frames": int(len(frames) - k),
              "replay": {"compared": n, "of": want, "max_dev": dev, "try": t_i, "backend": meta.get("backend")}}
     if start_view:
-        entry["start_view"] = start_view
+        entry["start_view"] = "B" if second_press(frames, k, start_view) else start_view
     if entry["sr"] is not None:
         entry["player_s"] = round(entry["sr"] - entry["handover_sr"], 3)
     else:
