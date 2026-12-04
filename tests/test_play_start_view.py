@@ -98,7 +98,7 @@ def test_view_setting_is_per_spot_and_f6_f7_step_it(client, monkeypatch):
     down = set()
     monkeypatch.setattr(client, "key_down", lambda n: n in down)
     vk = client.ViewKeys("ubend")
-    for key, want in (("f7", "R"), ("f7", "R"), ("f6", None), ("f6", "L"), ("f6", "L"), ("f7", None)):
+    for key, want in (("f7", "R"), ("f7", "B"), ("f7", "B"), ("f6", "R"), ("f6", None), ("f6", "L"), ("f6", "L"), ("f7", None)):
         down.add(key)
         vk.poll()
         down.clear()
@@ -155,3 +155,45 @@ def test_scorer_prefix_check_accepts_only_the_start_view_frame():
     g["keys"][k - 66] = (keys[k - 66] & ~R) | SH | L
     assert sc.prefix_check(g, k, sha) == (False, None)
     assert sc.prefix_check(frames[:k - 1], k, sha) == (False, None)
+
+
+def test_180_needs_a_prefix_made_under_the_view(client):
+    """The client turns a quarter itself (L / R); for 180 it presses nothing and says why. A completion whose prefix was
+    made under a view ("view") is replayed unchanged and reported from the camera at the hand-over."""
+    t, sent, _ = _run(client, "B", [U | R] * 300, 1)
+    assert t.press is None and sent == [U | R] * 300 and t.why == client.NO_PREFIX_180
+    assert t.report("B", [], []) == {"view": "B", "done": False, "why": client.NO_PREFIX_180}
+    assert client.prefix_view({"view": "B"}) == "B" and client.prefix_view({"view": "x"}) is None and client.prefix_view({}) is None
+    m = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]], np.float32)  # yaw 0
+    assert client.prefix_view_report("B", [m, m]) == {"view": "B", "by": "prefix", "done": True, "ref_quarter": 0, "off_quarter_deg": 0.0}
+    assert "生成时就转好" in client.view_how("B", "B") and client.NO_PREFIX_180 in client.view_how("B", None)
+    assert "0.25 秒" in client.view_how("L", None) and client.view_how(None, None) == ""
+
+
+def test_view_prefix_turns_the_intro_press_and_the_record_arrows():
+    """ballrain.play.views: the record's one camera press before the ball is controllable decides the AI's view; a view
+    changes that press (R: left out, B: the other arrow, L: a second one 71 frames later) and turns every later arrow."""
+    from ballrain.play import views
+    D = tas.KEY_DOWN
+    keys = [0] * 1000
+    keys[140], keys[141] = tas.KEY_Q, SH | L
+    for i in range(934, 1000):
+        keys[i] = U | R
+    fr = tas.make_frames([DELTA] * 1000, keys)
+    assert views.camera_press(fr, 936) == (141, L)
+    assert views.view_prefix(fr, None, 936) is fr
+    for view, at141, at212, late in (("R", 0, 0, R | D), ("B", SH | R, 0, D | L), ("L", SH | L, SH | L, L | U)):
+        o = views.view_prefix(fr, view, 936)["keys"]
+        assert int(o[141]) == at141 and int(o[212]) == at212 and int(o[140]) == tas.KEY_Q
+        assert all(int(x) == late for x in o[934:]) and not o[142:212].any() and not o[213:934].any()
+    assert int(fr["keys"][141]) == SH | L  # the input is not changed
+    with pytest.raises(ValueError):
+        views.view_prefix(tas.make_frames([DELTA] * 1000, [0] * 1000), "B", 936)  # no camera press in the intro
+    k2 = list(keys); k2[300] = SH | R
+    with pytest.raises(ValueError):
+        views.view_prefix(tas.make_frames([DELTA] * 1000, k2), "B", 936)          # two presses
+    for v, table in views._TURN.items():   # a view's key table is a rotation: 4 distinct keys, and L then R is the identity
+        assert sorted(table.values()) == sorted(table)
+    for kk in (U, D, L, R, U | L, D | R):
+        assert views.turn_keys(views.turn_keys(kk, "L"), "R") == kk and views.turn_keys(views.turn_keys(kk, "B"), "B") == kk
+        assert views.turn_keys(views.turn_keys(kk, "L"), "L") == views.turn_keys(kk, "B")

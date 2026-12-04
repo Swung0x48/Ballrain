@@ -95,7 +95,13 @@ def policy_lives(a, out: Path):
     cfg.start_check = True
     cfg.warm_pool = False
     cfg.per_life = False
+    if a.view:
+        cfg.start_check = False  # the turned frames do not reproduce the record's state at policy_from (ballrain.play.views)
     env = BallanceEnv(cfg)
+    if a.view:
+        from ballrain.play import views
+        base, cf = env.starts.prefix, int(env.starts.control_frame)
+        env.starts.prefix = lambda k: views.view_prefix(base(k), a.view, cf)
     if env.delta != np.float32(3.7878787517547607):
         raise SystemExit(f"env delta {env.delta!r}")
     S = float(a.handover_s)
@@ -143,7 +149,8 @@ def policy_lives(a, out: Path):
                                              "handover_frame": fd, "expect_pos": [float(x) for x in pos],
                                              "sector": int(s.tracker.sector), "ckpt": Path(a.ckpt).name,
                                              "ckpt_sha16": ck_sha[:16], "seed": seed, "temperature": a.temperature,
-                                             "ball_order": bo, "engine": Path(eng.binary).parent.name})
+                                             "ball_order": bo, "engine": Path(eng.binary).parent.name,
+                                             **({"view": a.view} if a.view else {})})
                 n_ok += 1
                 print(f"life {have + n_ok}/{a.lives}: frame {fd} s {sv:.1f} pos ({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f})"
                       f" {time.perf_counter() - t0:.0f} s -> {e['file'][:12]}", flush=True)
@@ -168,6 +175,9 @@ def main():
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--hl-label", default="hlw-64")
+    ap.add_argument("--view", choices=("L", "R", "B"), default=None,
+                    help="start view: the camera is turned in the intro, before the ball exists, and the policy drives "
+                         "under it from its first frame (ballrain.play.views); the index entry gets \"view\"")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     if a.tas_frame is not None:

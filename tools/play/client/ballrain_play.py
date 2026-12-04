@@ -13,8 +13,8 @@ Runs from the portable package (BallrainPlay.cmd -> runtime/python.exe -I app/ba
 Records hold no absolute paths and no Windows user name.
 
 Keys: arrows, Shift (+left/right = camera), Space, Q, Esc, Enter go to the game as in Ballance; F5 = a new hand-over of
-the same stretch; F10 = back to the menu; F6 / F7 = the start view of the next rounds at this hand-over spot (one
-quarter turn left / right of the AI's view, see StartTurn). These four are read globally (GetAsyncKeyState).
+the same stretch; F10 = back to the menu; F6 / F7 = the start view of the next rounds at this hand-over spot (a
+quarter turn left / right of the AI's view or 180 degrees, see VIEWS). These four are read globally (GetAsyncKeyState).
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.24"
+VERSION = "0.1.25"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -480,12 +480,42 @@ def wait_until(t_due: float) -> None:
 # of the countdown, the ball arrives at the hand-over exactly as in the prefix, and the keys follow the new view from
 # the player's first or second frame on. A half turn would need a second press after the hand-over: not offered.
 TURN_FRAMES = 67
-VIEWS = {"L": "左转 90°（等于按一次 Shift+←）", "R": "右转 90°（等于按一次 Shift+→）"}
-_VIEW_ORDER = ("L", None, "R")
+# Start views. A prefix made under a view (completion "view": the camera was turned in the level intro, before the ball
+# exists, and the AI drove under it from its first frame, ballrain.play.views) is replayed unchanged. Without such a
+# prefix the client can still turn a quarter itself in the last frames before the hand-over (TURNS, StartTurn); 180
+# degrees needs two presses and cannot be placed there without changing the ball (measured), so "B" needs a prefix.
+VIEWS = {"L": "左转 90°（等于按一次 Shift+←）", "R": "右转 90°（等于按一次 Shift+→）", "B": "掉头 180°（等于按两次 Shift+←）"}
+TURNS = ("L", "R")
+_VIEW_ORDER = ("L", None, "R", "B")
+NO_PREFIX_180 = "180° 要用生成时就转好视角的前缀，这个交接点现在还没有"
+
+
+def prefix_view(comp) -> str | None:
+    """The start view the completion's prefix was made under, or None (the AI's view)."""
+    v = (comp or {}).get("view")
+    return v if v in VIEWS else None
+
+
+def prefix_view_report(view: str, cam_ref) -> dict:
+    """round.json "start_view" of a round on a prefix made under a start view: nothing was pressed by the client."""
+    q = ref_quarter(cam_ref[0]) if len(cam_ref) else -1
+    off = off_quarter(cam_ref[:4])
+    return {"view": view, "by": "prefix", "done": bool(q >= 0 and off < OFF_QUARTER_DEG), "ref_quarter": q, "off_quarter_deg": off}
 
 
 def view_name(v) -> str:
     return VIEWS.get(v, "AI 的视角（不转）")
+
+
+def view_how(v, pview) -> str:
+    """How this round gets the view v (for the line printed before the round)."""
+    if v not in VIEWS:
+        return ""
+    if pview == v:
+        return "，这条前缀生成时就转好了"
+    if v in TURNS:
+        return "，交接前的最后 0.25 秒自动转好，交接时不要按着 Shift"
+    return f"，{NO_PREFIX_180}，这一局不转"
 
 
 def get_view(spot: str):
@@ -505,7 +535,7 @@ def set_view(spot: str, v) -> None:
 
 
 class ViewKeys:
-    """F6 / F7: the start view of the next rounds at this spot, one step left / right (左转 - 不转 - 右转), saved."""
+    """F6 / F7: the start view of the next rounds at this spot, one step left / right (左转 - 不转 - 右转 - 掉头), saved."""
 
     def __init__(self, spot: str, args=None):
         self.spot, self.args = str(spot), args
@@ -558,9 +588,11 @@ class StartTurn:
 
     def __init__(self, view, tail, k: int):
         from ballrain import tas
-        self.view = view if view in VIEWS else None
+        self.view = view if view in TURNS else None
         self.k, self.press, self.on_step, self.why = int(k), None, None, None
         self._psi, self._t = {}, None
+        if view == "B":
+            self.why = NO_PREFIX_180
         if self.view is None:
             return
         last = np.asarray(tail["keys"][-(2 * TURN_FRAMES + 8):]).astype(np.int64)
@@ -776,8 +808,9 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
     period = (1.0 / (264.0 * speed)) if speed > 0 else 0.0
     lead_period = (1.0 / 264.0) if period else 0.0  # countdown always runs at 1.0x normal speed, even in slow-mo
     spot = str(comp.get("spot") or comp["task"])
+    pview = prefix_view(comp)  # the prefix already has this view: nothing to press
     view = getattr(args, "view", None) or get_view(spot)
-    view = view if view in VIEWS else None
+    view = None if pview else (view if view in VIEWS else None)
     say(f"启动游戏，回放到交接点（{comp['prefix_frames']} 帧）……")
     s, tail = start_game(comp, prefix, run_dir, args.hidden, int(LEAD_S * 264))
     turn = StartTurn(view, tail, int(s.frames_done) + len(tail))
@@ -895,7 +928,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
                "game_files": hashes, "tas_frames": int(len(frames)),
                "keys_source": "game" if keys_ok else "missing",
                "files": ["round.npz", "round.json", "round.tas"]}
-    sv = turn.report(view, arr["cam_ref"], arr["frames_done"])
+    sv = prefix_view_report(pview, arr["cam_ref"]) if pview else turn.report(view, arr["cam_ref"], arr["frames_done"])
     if sv is not None:
         summary["start_view"] = sv
         if sv.get("off_quarter_deg", 0.0) >= OFF_QUARTER_DEG:
@@ -986,8 +1019,8 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
         spot_label = comp.get("spot_name") or st.get("name") or st["id"]
         say(f"已领交接点：【{cat_tag}】{spot_label}")
         spot = str(comp.get("spot") or comp["task"])
-        v = getattr(args, "view", None) or get_view(spot)
-        say(f"起步视角：{view_name(v)}" + ("，交接前的最后 0.25 秒自动转好，交接时不要按着 Shift" if v in VIEWS else "") + "（F6 / F7 = 往左 / 往右改，下一局生效）")
+        v = prefix_view(comp) or getattr(args, "view", None) or get_view(spot)
+        say(f"起步视角：{view_name(v)}" + view_how(v, prefix_view(comp)) + "（F6 / F7 = 往左 / 往右改，下一局生效）")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_dir = PLAY / "runs" / f"{stamp}_{st['id']}_{n:02d}"
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -1038,7 +1071,7 @@ def main() -> int:
     ap.add_argument("--ballance", type=Path, default=None, help="你的 Ballance 安装目录（只在第一次需要）")
     ap.add_argument("--task", "--stretch", dest="stretch", default=None, help="直接玩这个任务（任务列表里的编号或 id）")
     ap.add_argument("--speed", type=float, default=None, help="调试用：游戏速度倍数（默认 1 = 正常速度，0.25 = 1/4 慢动作）")
-    ap.add_argument("--view", choices=("L", "R"), default=None,
+    ap.add_argument("--view", choices=("L", "R", "B"), default=None,
                     help="起步视角：L = 交接前自动左转 90°（Shift+←），R = 右转 90°；不填用上次按 F6 / F7 存下的")
     ap.add_argument("--hidden", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-keyboard", type=float, default=0.0, help=argparse.SUPPRESS)  # tests: no key reads, F5 after S s

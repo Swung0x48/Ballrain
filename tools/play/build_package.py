@@ -130,6 +130,16 @@ def build(source_copy: Path, out: Path, mod: Path | None = None) -> Path:
     v = ballrain_play.VERSION
     root = out / f"BallrainPlay-{v}"
     if root.exists():
+        # a tool started from this folder (the local slow-motion tool, a test) keeps its binaries mapped: deleting would
+        # take away the files it has not loaded yet and then fail on the mapped ones. A mapped .exe / .dll / .pyd cannot
+        # be opened for writing, so look before anything is deleted.
+        for f in sorted(root.rglob("*")):
+            if f.suffix.lower() in (".exe", ".dll", ".pyd") and f.is_file():
+                try:
+                    open(f, "r+b").close()
+                except OSError:
+                    raise SystemExit(f"{root} is in use ({f.name} is loaded by a running process); close what runs "
+                                     "from it, or build under a new VERSION") from None
         shutil.rmtree(root)
     root.mkdir(parents=True)
     # runtime
