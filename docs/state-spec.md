@@ -51,6 +51,7 @@ IPC 契约见 `agent-protocol.md`。
 | 观测点 | `OnProcess` 看到的是本帧物理之后的状态 | 实测 |
 | **帧号口径** | 本文有两种编号。"下标 i"指帧数组（.tas 载荷）的 0 起下标。"事件号 / 帧 n"指 trace、事件和探针记录用的编号，等于该帧执行后已注入的帧数，即 n = i + 1。例如下标 140 的帧执行时发生的事件记为事件号 141 | 实测 |
 | 物理时钟 | 物理时间 = Σ delta_ms × time factor。time factor = 管理器 +0xD0 = 0.002（加载期间为 0.001）。PSI 间隔固定为 1/66 s（物理时间） | 实测 |
+| 平滑帧长 | 喂给物理的不是本帧的 delta，而是平滑值：`平滑 = (3 × 上一帧的平滑 + delta) / 4`（管理器 +0xC8），物理时钟每帧前进 `平滑 × time factor`，然后把到点的 PSI 全部走完（一帧 0、1 或多个）。公式来自 physics_RT 的重建源码（`CKIpionManager::SetDeltaTime` / `Simulate`，在 `PostProcess` 里），在零售版上逐帧核对（60 / 300 fps 和 2–14 ms 随机帧长各 240 帧，误差 < 1e-6 ms）。帧长固定时平滑值等于 delta | 源码 + 实测 |
 | PSI 频率 | 132 fps（delta = f32(1000/132) = 7.5757575 ms）时每帧恰好 1 个 PSI；264 fps 时每 2 帧 1 个；240 fps 时不整除 | 实测 |
 | 两种位姿 | `OnProcess` 时 CK 实体矩阵是 IVP 插值到 env current_time 的位姿；132 fps 时比上一个 PSI 超前半个 PSI。IVP core 的 pos/q 是上一个 PSI 的值。接触、mindist 也都是 PSI 时刻的值 | 实测 |
 | 与 IVP 比较时 | 用 PSI 位姿（core），不要用 CK 矩阵。否则插值误差会被当成不一致：运动物体用 CK 矩阵时 median 误差 0.007、p95 0.07；用 core 位姿时为 1e-5 / 0.011 | 实测 |
