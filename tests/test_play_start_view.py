@@ -166,6 +166,11 @@ def test_180_needs_a_prefix_made_under_the_view(client):
     assert client.prefix_view({"view": "B"}) == "B" and client.prefix_view({"view": "x"}) is None and client.prefix_view({}) is None
     m = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]], np.float32)  # yaw 0
     assert client.prefix_view_report("B", [m, m]) == {"view": "B", "by": "prefix", "done": True, "ref_quarter": 0, "off_quarter_deg": 0.0}
+    r = client.prefix_view_report("B", [m, m], 0)
+    assert r["done"] and r["ref_quarter_expected"] == 0
+    assert not client.prefix_view_report("B", [m, m], 1)["done"]   # the camera is not the one the prefix was recorded with
+    from ballrain.play import views
+    assert views.ref_quarter(m) == client.ref_quarter(m) == 0 and views.ref_quarter(np.full((4, 3), np.nan)) == -1
     assert "生成时就转好" in client.view_how("B", "B") and client.NO_PREFIX_180 in client.view_how("B", None)
     assert "0.25 秒" in client.view_how("L", None) and client.view_how(None, None) == ""
 

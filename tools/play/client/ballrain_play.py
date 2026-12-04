@@ -496,11 +496,16 @@ def prefix_view(comp) -> str | None:
     return v if v in VIEWS else None
 
 
-def prefix_view_report(view: str, cam_ref) -> dict:
-    """round.json "start_view" of a round on a prefix made under a start view: nothing was pressed by the client."""
+def prefix_view_report(view: str, cam_ref, expect=None) -> dict:
+    """round.json "start_view" of a round on a prefix made under a start view: nothing was pressed by the client.
+    expect: the camera quarter the prefix was recorded with at its hand-over (completion "ref_quarter"), if known."""
     q = ref_quarter(cam_ref[0]) if len(cam_ref) else -1
     off = off_quarter(cam_ref[:4])
-    return {"view": view, "by": "prefix", "done": bool(q >= 0 and off < OFF_QUARTER_DEG), "ref_quarter": q, "off_quarter_deg": off}
+    ok = q >= 0 and off < OFF_QUARTER_DEG and (expect is None or int(expect) == q)
+    r = {"view": view, "by": "prefix", "done": bool(ok), "ref_quarter": q, "off_quarter_deg": off}
+    if expect is not None:
+        r["ref_quarter_expected"] = int(expect)
+    return r
 
 
 def view_name(v) -> str:
@@ -928,7 +933,8 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
                "game_files": hashes, "tas_frames": int(len(frames)),
                "keys_source": "game" if keys_ok else "missing",
                "files": ["round.npz", "round.json", "round.tas"]}
-    sv = prefix_view_report(pview, arr["cam_ref"]) if pview else turn.report(view, arr["cam_ref"], arr["frames_done"])
+    sv = (prefix_view_report(pview, arr["cam_ref"], comp.get("ref_quarter")) if pview
+          else turn.report(view, arr["cam_ref"], arr["frames_done"]))
     if sv is not None:
         summary["start_view"] = sv
         if sv.get("off_quarter_deg", 0.0) >= OFF_QUARTER_DEG:

@@ -95,13 +95,14 @@ def policy_lives(a, out: Path):
     cfg.start_check = True
     cfg.warm_pool = False
     cfg.per_life = False
-    if a.view:
+    view = getattr(a, "view", None)  # the keeper's argument set has none
+    if view:
         cfg.start_check = False  # the turned frames do not reproduce the record's state at policy_from (ballrain.play.views)
     env = BallanceEnv(cfg)
-    if a.view:
-        from ballrain.play import views
+    from ballrain.play import views
+    if view:
         base, cf = env.starts.prefix, int(env.starts.control_frame)
-        env.starts.prefix = lambda k: views.view_prefix(base(k), a.view, cf)
+        env.starts.prefix = lambda k: views.view_prefix(base(k), view, cf)
     if env.delta != np.float32(3.7878787517547607):
         raise SystemExit(f"env delta {env.delta!r}")
     S = float(a.handover_s)
@@ -140,6 +141,8 @@ def policy_lives(a, out: Path):
                 pos = ball_pos(s)
                 fd = int(s.frames_done)
                 bo = getattr(s.handle, "ball_order", None)
+                cams = s.tracker.obs.cams if s.tracker.obs is not None else None
+                rq = views.ref_quarter(cams["cams"][0]["matrix"]) if cams is not None else -1  # the camera handed over
                 env._finish_process("handover")
                 if len(frames) != fd or not np.isfinite(pos).all():
                     print(f"try {tries}: frame log {len(frames)} != {fd} or no ball; skipped", flush=True)
@@ -150,7 +153,7 @@ def policy_lives(a, out: Path):
                                              "sector": int(s.tracker.sector), "ckpt": Path(a.ckpt).name,
                                              "ckpt_sha16": ck_sha[:16], "seed": seed, "temperature": a.temperature,
                                              "ball_order": bo, "engine": Path(eng.binary).parent.name,
-                                             **({"view": a.view} if a.view else {})})
+                                             **({"view": view, "ref_quarter": rq} if view else {})})
                 n_ok += 1
                 print(f"life {have + n_ok}/{a.lives}: frame {fd} s {sv:.1f} pos ({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f})"
                       f" {time.perf_counter() - t0:.0f} s -> {e['file'][:12]}", flush=True)

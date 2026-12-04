@@ -31,6 +31,14 @@ _ARROWS = _U | _D | _L | _R
 _TURN = {"L": {_U: _L, _L: _D, _D: _R, _R: _U}, "R": {_U: _R, _R: _D, _D: _L, _L: _U}, "B": {_U: _D, _D: _U, _L: _R, _R: _L}}
 
 
+def ref_quarter(matrix) -> int:
+    """Quarter turn (0..3) of a Cam_OrientRef matrix (yaw of its z row, as the play client's ref_quarter), -1 without one."""
+    m = np.asarray(matrix, np.float64).reshape(-1, 3)
+    if m.shape[0] < 3 or not np.isfinite(m[:3]).all():
+        return -1
+    return int(round(float(np.degrees(np.arctan2(m[2][0], m[2][2]))) / 90.0)) % 4
+
+
 def turn_keys(keys: int, view: str) -> int:
     out = int(keys) & ~_ARROWS
     for b in (_U, _D, _L, _R):
