@@ -1,0 +1,150 @@
+"""The play client's start view (StartTurn: one Shift + arrow press on a frame without a physics step, 67 or 66 frames
+before the hand-over) and the scorer's prefix check that accepts exactly that frame."""
+import hashlib
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from ballrain import tas
+
+REPO = Path(__file__).resolve().parents[1]
+DELTA = np.float32(3.7878787517547607)
+U, L, R, SH = tas.KEY_UP, tas.KEY_LEFT, tas.KEY_RIGHT, tas.KEY_SHIFT
+
+
+def _load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, REPO / rel)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("BALLRAIN_WORK_DIR", str(tmp_path))
+    m = _load("ballrain_play_sv", "tools/play/client/ballrain_play.py")
+    monkeypatch.setattr(m, "PLAY", tmp_path / "play")
+    monkeypatch.setattr(m, "say", lambda s="": None)
+    return m
+
+
+class _Time(dict):
+    pass
+
+
+class _Session:
+    """Physics steps on the frames whose index has parity `odd`; last_psi changes when a step ran."""
+
+    def __init__(self, f0, odd, paused=False):
+        self.f, self.odd, self.paused, self.psi = f0, odd, paused, 0.0
+        self.tracker = type("T", (), {})()
+        self.tracker.obs = type("O", (), {})()
+        self.tracker.obs.time = {"last_psi": self.psi}
+
+    def act(self):
+        if not self.paused and self.f % 2 == self.odd:
+            self.psi += 1.0
+        self.f += 1
+        self.tracker.obs.time = {"last_psi": self.psi}
+
+
+def _run(m, view, keys, odd, paused=False):
+    k = 1000
+    tail = tas.make_frames([DELTA] * len(keys), keys)
+    f0 = k - len(tail)
+    s = _Session(f0, odd, paused)
+    t = m.StartTurn(view, tail, k)
+    sent = []
+    for i in range(len(tail)):
+        fr = t.frame(f0 + i, tail[i:i + 1], s)
+        sent.append(int(fr["keys"][0]))
+        s.act()
+        t.ran(f0 + i, s)
+    return t, sent, f0
+
+
+@pytest.mark.parametrize("odd", [0, 1])
+@pytest.mark.parametrize("view", ["L", "R"])
+def test_press_goes_to_the_frame_without_a_physics_step(client, odd, view):
+    keys = [U | R] * 300  # the prefix holds up + right throughout
+    t, sent, f0 = _run(client, view, keys, odd)
+    assert t.press in (1000 - 67, 1000 - 66) and t.press % 2 != odd and t.on_step is False
+    a, b = (L, R) if view == "L" else (R, L)
+    for i, kk in enumerate(sent):
+        if f0 + i == t.press:
+            assert kk & SH and kk & a and not kk & b and kk & U
+        else:
+            assert kk == keys[i]
+
+
+def test_no_press_without_a_view_or_when_the_prefix_turns_or_pauses(client):
+    keys = [U] * 300
+    assert _run(client, None, keys, 1)[1] == keys
+    k2 = list(keys)
+    k2[-100] = U | SH | L
+    t, sent, _ = _run(client, "L", k2, 1)
+    assert t.press is None and sent == k2 and t.why
+    t, sent, _ = _run(client, "L", keys, 1, paused=True)
+    assert t.press is None and sent == keys and t.why
+    t, sent, _ = _run(client, "R", [U] * 40, 1)  # too few frames sent by the client
+    assert t.press is None and sent == [U] * 40
+
+
+def test_view_setting_is_per_spot_and_f6_f7_step_it(client, monkeypatch):
+    assert client.get_view("ubend") is None
+    down = set()
+    monkeypatch.setattr(client, "key_down", lambda n: n in down)
+    vk = client.ViewKeys("ubend")
+    for key, want in (("f7", "R"), ("f7", "R"), ("f6", None), ("f6", "L"), ("f6", "L"), ("f7", None)):
+        down.add(key)
+        vk.poll()
+        down.clear()
+        vk.poll()
+        assert client.get_view("ubend") == want
+    client.set_view("room", "L")
+    assert client.get_view("room") == "L" and client.get_view("ubend") is None
+
+
+def test_report_reads_the_jump_from_the_rows(client):
+    t = client.StartTurn("L", tas.make_frames([DELTA] * 300, [U] * 300), 1000)
+    t.press, t.on_step = 933, False
+    m0 = np.array([[-1, 0, 0], [0, 1, 0], [0, 0, -1], [0, 0, 0]], np.float32)  # yaw 180
+    m1 = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0], [0, 0, 0]], np.float32)   # yaw -90
+    r = t.report("L", [m0, m1, m1], [1000, 1001, 1002])
+    assert r["done"] and r["ref_jump_frame"] == 1000 and r["ref_quarter_before"] == 2 and r["ref_quarter_after"] == 3
+    assert t.report(None, [m0], [1000]) is None
+    t2 = client.StartTurn("L", tas.make_frames([DELTA] * 20, [U] * 20), 1000)
+    assert t2.report("L", [m0], [1000]) == {"view": "L", "done": False, "why": t2.why}
+
+
+def test_scorer_prefix_check_accepts_only_the_start_view_frame():
+    sc = _load("play_scorer_sv", "tools/play/scorer.py")
+    k = 400
+    rng = np.random.default_rng(3)
+    keys = [int(x) for x in rng.choice([U, U | L, U | R, 0, R, L], size=k + 50)]
+    frames = tas.make_frames([DELTA] * len(keys), keys)
+    sha = hashlib.sha256(tas.frames_to_bytes(frames[:k])).hexdigest()
+    assert sc.prefix_check(frames, k, sha) == (True, None)
+
+    def edited(f, new):
+        g = frames.copy()
+        g["keys"][f] = new
+        return g
+
+    for f in (k - 67, k - 66):
+        o = keys[f]
+        assert sc.prefix_check(edited(f, (o & ~R) | SH | L), k, sha) == (True, "L")
+        assert sc.prefix_check(edited(f, (o & ~L) | SH | R), k, sha) == (True, "R")
+        want = (True, "L") if o & L else (True, "R") if o & R else (False, None)  # Shift added to an arrow the prefix holds
+        assert sc.prefix_check(edited(f, o | SH), k, sha) == want
+        assert sc.prefix_check(edited(f, ((o & ~R) | SH | L) ^ U), k, sha) == (False, None)  # another key changed too
+        assert sc.prefix_check(edited(f, o ^ U), k, sha) == (False, None)
+    assert sc.prefix_check(edited(k - 65, keys[k - 65] | SH | L), k, sha) == (False, None)
+    assert sc.prefix_check(edited(k - 68, keys[k - 68] | SH | L), k, sha) == (False, None)
+    g = edited(k - 67, (keys[k - 67] & ~R) | SH | L)
+    g["keys"][k - 66] = (keys[k - 66] & ~R) | SH | L
+    assert sc.prefix_check(g, k, sha) == (False, None)
+    assert sc.prefix_check(frames[:k - 1], k, sha) == (False, None)

@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=4.0)
     ap.add_argument("--launcher", action="store_true", help="run the client through 试玩.cmd")
     ap.add_argument("--tdb", type=Path, default=None, help="the plain install gets this Database.tdb (key settings test)")
+    ap.add_argument("--view", choices=("L", "R"), default=None, help="start view of the rounds (client --view)")
     ap.add_argument("--browser", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
@@ -128,6 +129,8 @@ def main():
     env["BALLRAIN_PLAY_MODCHECK"] = "1"
     env["BROWSER"] = f'"{Path(sys.executable).as_posix()}" "{Path(__file__).resolve().as_posix()}" --browser %s'
     args = ["--server", BASE, "--ballance", str(src), "--stretch", a.stretch, "--no-keyboard", str(a.seconds)]
+    if a.view:
+        args += ["--view", a.view]
     if a.launcher:  # the player's way in: the batch file (UTF-8, chcp 65001, %*), stdin = NUL so its pause returns
         cmd = f'cmd.exe /s /c ""{pkg / "试玩.cmd"}" {subprocess.list2cmdline(args)}"'
     else:
@@ -168,6 +171,9 @@ def main():
     res["executable"] = next((m for m in mods if m.startswith("executable")), None)
     res["records_jsonl"] = (data / "d" / "records.jsonl").read_text(encoding="utf-8").splitlines() if (data / "d" / "records.jsonl").is_file() else []
     res["server_log"] = logs[-5:]
+    res["start_view"] = [json.loads(p.read_text(encoding="utf-8")).get("start_view") for p in sorted((play / "runs").rglob("round.json"))]
+    res["handover_dev"] = [json.loads(p.read_text(encoding="utf-8"))["replay_tries"][-1]["max_abs_dev"]
+                           for p in sorted((play / "runs").rglob("round.json"))]
     res["game_keys"] = sorted({k.read_text(encoding="ascii").strip() for k in (play / "runs").rglob("game_keys.txt")})
     print(json.dumps(res, indent=1, ensure_ascii=False))
     ok = (r.returncode == 0 and res["overlay"] and res["no_tassupport"] and res["records"] == 2 and not leaks

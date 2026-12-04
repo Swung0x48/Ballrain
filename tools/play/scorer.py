@@ -3,7 +3,8 @@ the public board data (runtime/play/board/) that ballrain.play.server serves und
 
 Every round in runtime/play/records.jsonl is scored once (board/scored.json keeps the outcome):
 1. Trust checks on what the client uploaded: the first prefix_frames frames of round.tas must hash to the prefix the
-   server handed out for that completion (completions.prefix_sha); every frame's delta must be the 264 fps delta.
+   server handed out for that completion (completions.prefix_sha), apart from the one Shift + arrow frame of a start
+   view the player chose (prefix_check); every frame's delta must be the 264 fps delta.
 2. Replay round.tas in the retail copy runtime/play-score-00 (hidden, muted, below normal; made once from a source copy,
    default human-agent-01; never human-agent-00) with ballrain.dataset.replay_record, which reads the official
    end-screen HS (points, lives, followers). Verified = no replay error, every frame executed, and the ball position
@@ -115,6 +116,39 @@ def replay(tas_path: Path, work: Path, tries: int = 3):
         yield (meta, tr, j + off)
 
 
+TURN_FRAMES = 67  # the client's StartTurn: the Shift + arrow press of a chosen start view is at frame k - 67 or k - 66
+
+
+def prefix_check(frames, k: int, prefix_sha: str):
+    """Is frames[:k] the prefix the server handed out? Returns (ok, start view): (True, None) when it hashes to
+    prefix_sha; (True, "L" | "R") when it does after undoing a start-view press of the client (0.1.24): exactly one
+    frame, k - 67 or k - 66, holds Shift + one of left / right, and the handed-out prefix had that frame without
+    Shift, with or without that arrow, with or without the opposite arrow (the client releases it for the frame).
+    Anything else: (False, None)."""
+    from ballrain import tas
+    if len(frames) < k:
+        return False, None
+    pre = frames[:k].copy()
+    if hashlib.sha256(tas.frames_to_bytes(pre)).hexdigest() == prefix_sha:
+        return True, None
+    for f in (k - TURN_FRAMES, k - TURN_FRAMES + 1):
+        if f < 0:
+            continue
+        got = int(pre["keys"][f])
+        if not got & tas.KEY_SHIFT:
+            continue
+        for view, a, b in (("L", tas.KEY_LEFT, tas.KEY_RIGHT), ("R", tas.KEY_RIGHT, tas.KEY_LEFT)):
+            if not got & a or got & b:
+                continue
+            base = got & ~(tas.KEY_SHIFT | a)
+            for cand in (base, base | a, base | b, base | a | b):
+                pre["keys"][f] = cand
+                if hashlib.sha256(tas.frames_to_bytes(pre)).hexdigest() == prefix_sha:
+                    return True, view
+        pre["keys"][f] = got
+    return False, None
+
+
 def check_positions(tr, npz) -> tuple[int, int, float]:
     """(rows compared, rows the client recorded with a ball, max |difference|)."""
     idx = {int(f): i for i, f in enumerate(tr["frames_done"])}
@@ -192,8 +226,8 @@ def score_one(r: dict, path, tasks: dict) -> dict:
     base = {"id": rid, "status": "rejected"}
     if not comp:
         return {**base, "why": "unknown completion"}
-    pref = tas.frames_to_bytes(frames[:k])
-    if hashlib.sha256(pref).hexdigest() != comp[0]["prefix_sha"] or len(frames) < k:
+    pref_ok, start_view = prefix_check(frames, k, comp[0]["prefix_sha"])
+    if not pref_ok:
         return {**base, "why": "prefix differs from the hand-over the server gave"}
     if not np.all(frames["delta"] == DELTA):
         return {**base, "why": "frame deltas are not 264 fps"}
@@ -227,6 +261,8 @@ def score_one(r: dict, path, tasks: dict) -> dict:
              "handover_frame": k, "handover_sr": round(float(npz["sr_ms"][0]) / 1000.0, 3),
              "player_frames": int(len(frames) - k),
              "replay": {"compared": n, "of": want, "max_dev": dev, "try": t_i, "backend": meta.get("backend")}}
+    if start_view:
+        entry["start_view"] = start_view
     if entry["sr"] is not None:
         entry["player_s"] = round(entry["sr"] - entry["handover_sr"], 3)
     else:

@@ -13,8 +13,8 @@ Runs from the portable package (BallrainPlay.cmd -> runtime/python.exe -I app/ba
 Records hold no absolute paths and no Windows user name.
 
 Keys: arrows, Shift (+left/right = camera), Space, Q, Esc, Enter go to the game as in Ballance; F5 = a new hand-over of
-the same stretch; F10 = back to the menu. The keyboard is read globally (GetAsyncKeyState): don't type in other
-programs while playing.
+the same stretch; F10 = back to the menu; F6 / F7 = the start view of the next rounds at this hand-over spot (one
+quarter turn left / right of the AI's view, see StartTurn). These four are read globally (GetAsyncKeyState).
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.23"
+VERSION = "0.1.24"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -436,7 +436,7 @@ def game_hashes(game: Path) -> dict:
 # ================================================================================================ keyboard
 # The client reads only its own hotkeys; the player's game keys are read by the game (its own key settings) and
 # recorded by BallrainIO 0.3.7, as TASSupport records.
-VK = {"f5": 0x74, "f10": 0x79}
+VK = {"f5": 0x74, "f6": 0x75, "f7": 0x76, "f10": 0x79}
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _user32.GetAsyncKeyState.restype = ctypes.c_short
 _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -465,6 +465,137 @@ def wait_until(t_due: float) -> None:
             return
         if d > 0.0016:
             time.sleep(d - 0.0006)
+
+
+# ================================================================================================ start view
+# The player can have the camera turned a quarter turn before the hand-over. It is an ordinary Shift + arrow press in
+# one of the last prefix frames, so the round's .tas replays it like any other key and BallrainIO needs no change.
+# Measured on the retail game (2026-12-03, docs/play-service.md):
+# - physics steps on every second frame (132 Hz at 264 fps); Shift + arrow on a frame WITHOUT a step leaves the ball
+#   bit-identical up to the end of the turn, also while the prefix holds left / right (on a frame with a step it does
+#   not: Shift takes left / right away from the ball for that step);
+# - Cam_OrientRef (the directions the arrow keys push along) jumps during frame press + 67, and that step runs
+#   without key forces; a turn that ends before the hand-over therefore changes where the ball arrives.
+# So the press goes to frame k - 67 or k - 66 (the one without a step): the view swings during the last quarter second
+# of the countdown, the ball arrives at the hand-over exactly as in the prefix, and the keys follow the new view from
+# the player's first or second frame on. A half turn would need a second press after the hand-over: not offered.
+TURN_FRAMES = 67
+VIEWS = {"L": "左转 90°（等于按一次 Shift+←）", "R": "右转 90°（等于按一次 Shift+→）"}
+_VIEW_ORDER = ("L", None, "R")
+
+
+def view_name(v) -> str:
+    return VIEWS.get(v, "AI 的视角（不转）")
+
+
+def get_view(spot: str):
+    v = (load_cfg().get("views") or {}).get(str(spot))
+    return v if v in VIEWS else None
+
+
+def set_view(spot: str, v) -> None:
+    c = load_cfg()
+    views = dict(c.get("views") or {})
+    if v in VIEWS:
+        views[str(spot)] = v
+    else:
+        views.pop(str(spot), None)
+    c["views"] = views
+    save_cfg(c)
+
+
+class ViewKeys:
+    """F6 / F7: the start view of the next rounds at this spot, one step left / right (左转 - 不转 - 右转), saved."""
+
+    def __init__(self, spot: str, args=None):
+        self.spot, self.args = str(spot), args
+        self.left, self.right = Edge("f6"), Edge("f7")
+
+    def poll(self) -> None:
+        d = (1 if self.right() else 0) - (1 if self.left() else 0)
+        if not d:
+            return
+        i = _VIEW_ORDER.index(get_view(self.spot))
+        v = _VIEW_ORDER[min(len(_VIEW_ORDER) - 1, max(0, i + d))]
+        set_view(self.spot, v)
+        if self.args is not None and getattr(self.args, "view", None):
+            self.args.view = None  # a --view from the command line stops applying once the player chooses
+        say(f"  下一局起步视角：{view_name(v)}")
+
+
+def ref_quarter(m) -> int:
+    """Quarter turn (0..3) of a Cam_OrientRef matrix (yaw of its z row), -1 without a camera."""
+    m = np.asarray(m, np.float64)
+    if not np.isfinite(m).all():
+        return -1
+    return int(round(float(np.degrees(np.arctan2(m[2][0], m[2][2]))) / 90.0)) % 4
+
+
+class StartTurn:
+    """Places the Shift + arrow press of a chosen start view while the client sends the last prefix frames one by one.
+    frame(f, fr, s) before frame f is sent (returns fr or an edited copy), ran(f, s) after it ran."""
+
+    def __init__(self, view, tail, k: int):
+        from ballrain import tas
+        self.view = view if view in VIEWS else None
+        self.k, self.press, self.on_step, self.why = int(k), None, None, None
+        self._psi, self._t = {}, None
+        if self.view is None:
+            return
+        last = np.asarray(tail["keys"][-(2 * TURN_FRAMES + 8):]).astype(np.int64)
+        if len(tail) < TURN_FRAMES + 8:
+            self._skip("交接前由工具送的帧太少")
+        elif (last & (tas.KEY_SHIFT | tas.KEY_ESC)).any():
+            self._skip("AI 在交接前自己转了视角或暂停过")
+
+    def _skip(self, why: str) -> None:
+        self.view, self.why = None, why
+
+    @staticmethod
+    def _last_psi(s):
+        o = s.tracker.obs
+        return float(o.time["last_psi"]) if (o is not None and o.time is not None) else None
+
+    def frame(self, f: int, fr, s):
+        if self._t is None:
+            self._t = self._last_psi(s)
+        if self.view is None or self.press is not None or f < self.k - TURN_FRAMES:
+            return fr
+        h = [self._psi.get(f - j) for j in range(1, 7)]  # did frames f-1 .. f-6 run a physics step
+        if None in h or any(h[j] == h[j + 1] for j in range(5)):
+            self._skip("物理步不是隔一帧一次（游戏暂停或卡住了）")
+            return fr
+        if h[1]:  # frame f - 2 ran a step, so frame f runs one too: the next frame does not
+            if f > self.k - TURN_FRAMES:
+                self._skip("没等到不算物理的那一帧")
+            return fr
+        from ballrain import tas
+        a, b = (tas.KEY_LEFT, tas.KEY_RIGHT) if self.view == "L" else (tas.KEY_RIGHT, tas.KEY_LEFT)
+        out = fr.copy()
+        out["keys"][0] = (int(fr["keys"][0]) & ~b) | tas.KEY_SHIFT | a
+        self.press = int(f)
+        return out
+
+    def ran(self, f: int, s) -> None:
+        t = self._last_psi(s)
+        self._psi[f] = t != self._t
+        self._t = t
+        if f == self.press:
+            self.on_step = bool(self._psi[f])
+
+    def report(self, view, cam_ref, frames_done) -> dict | None:
+        """round.json "start_view": what was asked, where the press went, and when Cam_OrientRef jumped (from the
+        round's rows; rows[0] is the hand-over). None when no view was asked."""
+        if view not in VIEWS:
+            return None
+        if self.press is None:
+            return {"view": view, "done": False, "why": self.why or "没按下"}
+        q = [ref_quarter(m) for m in cam_ref]
+        j = next((i for i in range(1, len(q)) if q[i] != q[0] and q[i] >= 0), None)
+        jump = int(frames_done[j]) - 1 if j is not None else None
+        return {"view": view, "done": bool(jump == self.press + TURN_FRAMES and not self.on_step),
+                "press_frame": self.press, "press_on_physics_step": self.on_step, "ref_jump_frame": jump,
+                "ref_quarter_before": q[0], "ref_quarter_after": q[j] if j is not None else None}
 
 
 # ================================================================================================ one round
@@ -621,20 +752,26 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
     speed = float(args.speed) if args.speed is not None else 1.0  # normal speed; --speed is a debugging option
     period = (1.0 / (264.0 * speed)) if speed > 0 else 0.0
     lead_period = (1.0 / 264.0) if period else 0.0  # countdown always runs at 1.0x normal speed, even in slow-mo
+    spot = str(comp.get("spot") or comp["task"])
+    view = getattr(args, "view", None) or get_view(spot)
+    view = view if view in VIEWS else None
     say(f"启动游戏，回放到交接点（{comp['prefix_frames']} 帧）……")
     s, tail = start_game(comp, prefix, run_dir, args.hidden, int(LEAD_S * 264))
+    turn = StartTurn(view, tail, int(s.frames_done) + len(tail))
     # the last frames of the prefix at normal speed: the player sees the approach (and the mod's countdown), no pause
     if len(tail):
         say(f"  {len(tail) / 264.0:.0f} 秒后交给你，先看着……")
     t0 = time.perf_counter()
+    f0 = int(s.frames_done)
     for i in range(len(tail)):
         if lead_period:
             wait_until(t0 + i * lead_period)
         try:
-            s.act(tail[i:i + 1], repeat=1)
+            s.act(turn.frame(f0 + i, tail[i:i + 1], s), repeat=1)
         except Exception as e:  # noqa: BLE001  (the game was closed during the approach)
             s.close(kill=True)
             raise RuntimeError(f"游戏在交接前退出了：{type(e).__name__}") from None
+        turn.ran(f0 + i, s)
     k = int(s.frames_done)
     expect = np.asarray(comp["expect_pos"], np.float64)
     p = ball_pos(s)
@@ -644,8 +781,10 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
         say(f"  提示：这次交接的状态和服务端记录的差了一点（偏差 {dev:.3g}），照样玩，记录会标出来。")
     rows = [snapshot(s, -1, 0.0, 0.0)]
     sr0 = rows[0][6]
-    f5, f10 = Edge("f5"), Edge("f10")
-    say("  开始！（F5 = 换一个交接点重来，F10 = 回任务列表）")
+    f5, f10, vkeys = Edge("f5"), Edge("f10"), ViewKeys(spot, args)
+    if view and turn.press is None:
+        say(f"  这一局没能提前转视角（{turn.why}），请自己按 Shift 转。")
+    say("  开始！（F5 = 换一个交接点重来，F10 = 回任务列表，F6 / F7 = 改下一局的起步视角）")
     one = tas.make_frames([DELTA], [0])
     end, n, late = None, 0, 0
     restart = quit_ = False
@@ -669,6 +808,7 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
             if f5():
                 restart, end = True, "restart"
                 break
+            vkeys.poll()
             keys = 0  # the player's keys: the game reads them itself (its own key settings), the mod records them
             ev0 = len(s.tracker.events)
             ta = time.perf_counter()
@@ -732,6 +872,9 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
                "game_files": hashes, "tas_frames": int(len(frames)),
                "keys_source": "game" if keys_ok else "missing",
                "files": ["round.npz", "round.json", "round.tas"]}
+    sv = turn.report(view, arr["cam_ref"], arr["frames_done"])
+    if sv is not None:
+        summary["start_view"] = sv
     (run_dir / "round.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
     res = "过关" if summary["finished"] else ("掉落" if summary["fell"] else end)
     say(f"=== {res}：交接后 {n} 帧，SR {summary['sr_s_from_handover']:.3f} 秒，实际 {summary['pacing']['fps']} 帧/秒"
@@ -817,6 +960,9 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
         cat_tag = comp.get("task") or st.get("category") or st["id"]
         spot_label = comp.get("spot_name") or st.get("name") or st["id"]
         say(f"已领交接点：【{cat_tag}】{spot_label}")
+        spot = str(comp.get("spot") or comp["task"])
+        v = getattr(args, "view", None) or get_view(spot)
+        say(f"起步视角：{view_name(v)}" + ("，交接前的最后 0.25 秒自动转好" if v in VIEWS else "") + "（F6 / F7 = 往左 / 往右改，下一局生效）")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_dir = PLAY / "runs" / f"{stamp}_{st['id']}_{n:02d}"
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -842,13 +988,14 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
             return
         if sm["_restart"] or args.no_keyboard:  # tests (--no-keyboard) cannot press F5: the next round at once
             continue
-        say("  F5 = 再来一局（新的交接点），F10 = 回任务列表")
-        f5, f10 = Edge("f5"), Edge("f10")
+        say("  F5 = 再来一局（新的交接点），F10 = 回任务列表，F6 / F7 = 改起步视角")
+        f5, f10, vkeys = Edge("f5"), Edge("f10"), ViewKeys(spot, args)
         while True:
             if f5():
                 break
             if f10():
                 return
+            vkeys.poll()
             time.sleep(0.02)
 
 
@@ -866,6 +1013,8 @@ def main() -> int:
     ap.add_argument("--ballance", type=Path, default=None, help="你的 Ballance 安装目录（只在第一次需要）")
     ap.add_argument("--task", "--stretch", dest="stretch", default=None, help="直接玩这个任务（任务列表里的编号或 id）")
     ap.add_argument("--speed", type=float, default=None, help="调试用：游戏速度倍数（默认 1 = 正常速度，0.25 = 1/4 慢动作）")
+    ap.add_argument("--view", choices=("L", "R"), default=None,
+                    help="起步视角：L = 交接前自动左转 90°（Shift+←），R = 右转 90°；不填用上次按 F6 / F7 存下的")
     ap.add_argument("--hidden", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-keyboard", type=float, default=0.0, help=argparse.SUPPRESS)  # tests: no key reads, F5 after S s
     ap.add_argument("--token-stdin", action="store_true", help=argparse.SUPPRESS)
