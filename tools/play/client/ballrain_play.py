@@ -473,7 +473,7 @@ def wait_until(t_due: float) -> None:
 # Measured on the retail game (2026-12-03, docs/play-service.md):
 # - physics steps on every second frame (132 Hz at 264 fps); Shift + arrow on a frame WITHOUT a step leaves the ball
 #   bit-identical up to the end of the turn, also while the prefix holds left / right (on a frame with a step it does
-#   not: Shift takes left / right away from the ball for that step);
+#   not: that step runs without any key force, the held up / down included);
 # - Cam_OrientRef (the directions the arrow keys push along) jumps during frame press + 67, and that step runs
 #   without key forces; a turn that ends before the hand-over therefore changes where the ball arrives.
 # So the press goes to frame k - 67 or k - 66 (the one without a step): the view swings during the last quarter second
