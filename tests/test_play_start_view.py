@@ -115,6 +115,13 @@ def test_report_reads_the_jump_from_the_rows(client):
     m1 = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0], [0, 0, 0]], np.float32)   # yaw -90
     r = t.report("L", [m0, m1, m1], [1000, 1001, 1002])
     assert r["done"] and r["ref_jump_frame"] == 1000 and r["ref_quarter_before"] == 2 and r["ref_quarter_after"] == 3
+    assert r["off_quarter_deg"] == 0.0
+    # Shift + arrow newly down in the hand-over frame: Cam_OrientRef is set one frame into the restarted turn
+    a = np.radians(180.0 + 90.0 / 66.0)
+    off = np.array([[np.cos(a), 0, -np.sin(a)], [0, 1, 0], [np.sin(a), 0, np.cos(a)], [0, 0, 0]], np.float32)
+    r = t.report("L", [m0, m0, off, off], [1000, 1001, 1002, 1003])
+    assert not r["done"] and abs(r["off_quarter_deg"] - 1.3636) < 1e-3
+    assert client.off_quarter([]) == 0.0 and client.off_quarter([np.full((4, 3), np.nan)]) == 0.0
     assert t.report(None, [m0], [1000]) is None
     t2 = client.StartTurn("L", tas.make_frames([DELTA] * 20, [U] * 20), 1000)
     assert t2.report("L", [m0], [1000]) == {"view": "L", "done": False, "why": t2.why}

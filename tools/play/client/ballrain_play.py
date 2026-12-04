@@ -523,6 +523,27 @@ class ViewKeys:
         say(f"  下一局起步视角：{view_name(v)}")
 
 
+OFF_QUARTER_DEG = 0.05  # Cam_OrientRef this far from a quarter turn counts as off (float32 rounding is 1e-4)
+
+
+def off_quarter(cam_ref) -> float:
+    """Largest distance in degrees of the Cam_OrientRef yaw from a quarter turn over the given rows (0.0 without a
+    camera). With a start view the turn's last frame is the hand-over frame (press + 66): Shift + arrow newly down in
+    that frame restarts the turn before Cam_OrientRef is set, and the camera stays 90 * frame time / 250 ms = 1.36
+    degrees off the quarter for the whole round (retail: -88.6363 instead of -90)."""
+    m = np.asarray(cam_ref, np.float64)
+    if m.ndim != 3 or not len(m):
+        return 0.0
+    y = np.degrees(np.arctan2(m[:, 2, 0], m[:, 2, 2]))
+    d = np.abs(y - 90.0 * np.round(y / 90.0))
+    d = d[np.isfinite(d)]
+    return round(float(d.max()), 4) if len(d) else 0.0
+
+
+OFF_QUARTER_MSG = ("  注意：这一局的视角偏了 {:.2f}°。原因是交接的那一瞬间按着 Shift+方向键；"
+                   "起步视角已经替你转好，交接时不要按 Shift（方向键可以提前按住）。")
+
+
 def ref_quarter(m) -> int:
     """Quarter turn (0..3) of a Cam_OrientRef matrix (yaw of its z row), -1 without a camera."""
     m = np.asarray(m, np.float64)
@@ -593,9 +614,11 @@ class StartTurn:
         q = [ref_quarter(m) for m in cam_ref]
         j = next((i for i in range(1, len(q)) if q[i] != q[0] and q[i] >= 0), None)
         jump = int(frames_done[j]) - 1 if j is not None else None
-        return {"view": view, "done": bool(jump == self.press + TURN_FRAMES and not self.on_step),
+        off = off_quarter(cam_ref[:4])  # the frames around the jump: a fresh Shift + arrow in the hand-over frame
+        return {"view": view, "done": bool(jump == self.press + TURN_FRAMES and not self.on_step and off < OFF_QUARTER_DEG),
                 "press_frame": self.press, "press_on_physics_step": self.on_step, "ref_jump_frame": jump,
-                "ref_quarter_before": q[0], "ref_quarter_after": q[j] if j is not None else None}
+                "ref_quarter_before": q[0], "ref_quarter_after": q[j] if j is not None else None,
+                "off_quarter_deg": off}
 
 
 # ================================================================================================ one round
@@ -875,6 +898,8 @@ def play_round(comp: dict, prefix: Path, run_dir: Path, args, hashes: dict) -> d
     sv = turn.report(view, arr["cam_ref"], arr["frames_done"])
     if sv is not None:
         summary["start_view"] = sv
+        if sv.get("off_quarter_deg", 0.0) >= OFF_QUARTER_DEG:
+            say(OFF_QUARTER_MSG.format(sv["off_quarter_deg"]))
     (run_dir / "round.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
     res = "过关" if summary["finished"] else ("掉落" if summary["fell"] else end)
     say(f"=== {res}：交接后 {n} 帧，SR {summary['sr_s_from_handover']:.3f} 秒，实际 {summary['pacing']['fps']} 帧/秒"
@@ -962,7 +987,7 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
         say(f"已领交接点：【{cat_tag}】{spot_label}")
         spot = str(comp.get("spot") or comp["task"])
         v = getattr(args, "view", None) or get_view(spot)
-        say(f"起步视角：{view_name(v)}" + ("，交接前的最后 0.25 秒自动转好" if v in VIEWS else "") + "（F6 / F7 = 往左 / 往右改，下一局生效）")
+        say(f"起步视角：{view_name(v)}" + ("，交接前的最后 0.25 秒自动转好，交接时不要按着 Shift" if v in VIEWS else "") + "（F6 / F7 = 往左 / 往右改，下一局生效）")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_dir = PLAY / "runs" / f"{stamp}_{st['id']}_{n:02d}"
         run_dir.mkdir(parents=True, exist_ok=True)
