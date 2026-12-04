@@ -34,6 +34,9 @@ Start-Process -WindowStyle Hidden -PassThru $py -ArgumentList '-u','tools\play\s
 - `tasks.json`：任务表，改了立即生效。每个任务必须写 `goal`（`HS` 或 `SR`）。模型任务的 `generate` 里写：
   - `ckpt`：一般是 `@runtime/play/main_ckpt.txt`；
   - `handover_s`、`policy_from`、`label`、`fresh`、`max_served`、`max_lives`。
+  - 顶层的 `view_lives`（可选）：起步视角前缀的总开关，`{"dir": "lives_view", "views": ["L", "R", "B"], "fresh": 4,
+    "max_served": 3, "max_lives": 12}`。有它，服务端按玩家选的视角发 `lives_view/<视角>/<任务>/` 里的前缀，keeper 给每个任务每种视角补库存；
+    删掉这一项就只发普通前缀（不用重启）。说明见 `docs/play-service.md` 的“起步视角”。
 - `main_ckpt.txt`：主模型指针，第一行是冻结检查点的路径（`runtime/frozen-ckpts/<run>-ckpt_<u>.pt`）。主线出了新检查点后，
   先把检查点从训练机拷到 `runtime/frozen-ckpts/`，再改写这个文件。拷贝可以用后台循环每 250 次更新做一次；
   循环停了，指针就停在最后一个检查点。

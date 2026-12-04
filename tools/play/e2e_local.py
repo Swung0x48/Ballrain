@@ -70,6 +70,11 @@ def main():
     ap.add_argument("--launcher", action="store_true", help="run the client through 试玩.cmd")
     ap.add_argument("--tdb", type=Path, default=None, help="the plain install gets this Database.tdb (key settings test)")
     ap.add_argument("--view", choices=("L", "R", "B"), default=None, help="start view of the rounds (client --view)")
+    ap.add_argument("--view-lives", choices=("real", "empty"), default=None,
+                    help="tasks.json view_lives on: the real stock (runtime/play/lives_view) or an empty one")
+    ap.add_argument("--saved-view", choices=("L", "R", "B"), default=None,
+                    help="the player's saved start view for the stretch (config.json views) instead of --view")
+    ap.add_argument("--client-arg", action="append", default=[], help="one more client argument (repeatable)")
     ap.add_argument("--browser", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
@@ -114,6 +119,11 @@ def main():
     for s in t["tasks"]:
         s["lives"] = str((REPO / "runtime/play" / s["lives"]).resolve())
     (data / "d").mkdir()
+    if a.view_lives:  # the stock of prefixes made under a start view (ballrain.play.views)
+        vdir = (REPO / "runtime/play/lives_view") if a.view_lives == "real" else (data / "d" / "no_views")
+        t["view_lives"] = {"dir": str(vdir.resolve()), "views": ["L", "R", "B"]}
+    else:
+        t.pop("view_lives", None)
     (data / "d" / "tasks.json").write_text(json.dumps(t, ensure_ascii=False), encoding="utf-8")
     logs = []
     app = PlayApp(load_play_config(data / "play.toml"), log=logs.append)
@@ -131,6 +141,10 @@ def main():
     args = ["--server", BASE, "--ballance", str(src), "--stretch", a.stretch, "--no-keyboard", str(a.seconds)]
     if a.view:
         args += ["--view", a.view]
+    args += list(a.client_arg)
+    if a.saved_view:
+        (work / "play").mkdir(parents=True, exist_ok=True)
+        (work / "play" / "config.json").write_text(json.dumps({"views": {a.stretch: a.saved_view}}), encoding="utf-8")
     if a.launcher:  # the player's way in: the batch file (UTF-8, chcp 65001, %*), stdin = NUL so its pause returns
         cmd = f'cmd.exe /s /c ""{pkg / "试玩.cmd"}" {subprocess.list2cmdline(args)}"'
     else:

@@ -45,7 +45,7 @@ else:  # the repo: tools/play/client -> repo root
 
 import numpy as np  # noqa: E402
 
-VERSION = "0.1.26"
+VERSION = "0.1.27"
 DEFAULT_SERVER = "https://ballrain.swung0x48.com"
 API = "/v1/rollingstart"  # 动态起步 API (0.1.13 and older: /v1/game, still served)
 PHYSICS_RT_SHA256 = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec"
@@ -490,6 +490,23 @@ VIEWS = {"L": "左转 90°（等于按一次 Shift+←）", "R": "右转 90°（
 TURNS = ("L", "R")
 _VIEW_ORDER = ("L", None, "R", "B")
 LIVE_DELAY = 2  # frames after the hand-over the client still sends when the second press of "B" is due
+# ask the service for a prefix made under the chosen start view (0.1.27; --view-prefix / --no-view-prefix for one run).
+# The service answers with one when it has it in stock for the spot it draws, else with an ordinary prefix, and the
+# client then turns the view itself as above.
+PREFIX_VIEWS = True
+
+
+def view_request(args) -> dict:
+    """What a completion request says about the start view: {"view": v} for --view (whatever spot is drawn), else the
+    saved choices {"views": {spot: view}}; {} when prefixes made under a view are not asked for or nothing is chosen."""
+    on = (PREFIX_VIEWS or getattr(args, "view_prefix", False)) and not getattr(args, "no_view_prefix", False)
+    if not on:
+        return {}
+    v = getattr(args, "view", None)
+    if v in VIEWS:
+        return {"view": v}
+    m = {str(k): x for k, x in (load_cfg().get("views") or {}).items() if x in VIEWS}
+    return {"views": m} if m else {}
 
 
 def prefix_view(comp) -> str | None:
@@ -1032,8 +1049,9 @@ def clear_outbox() -> None:
 
 
 # ================================================================================================ main menu
-def get_completion(api: Api, task: str) -> tuple[dict, Path]:
-    c = api.post_json("/completions", {"type": "completion_request", "task": task, "client_version": VERSION})
+def get_completion(api: Api, task: str, args=None) -> tuple[dict, Path]:
+    c = api.post_json("/completions", {"type": "completion_request", "task": task, "client_version": VERSION,
+                                       **view_request(args)})
     c.setdefault("task", c.get("stretch", task))
     raw = zlib.decompress(base64.b64decode(c["prefix_zb64"]))
     if hashlib.sha256(raw).hexdigest() != c["prefix_sha256"] or len(raw) != 8 * int(c["prefix_frames"]):
@@ -1049,7 +1067,7 @@ def run_stretch(api: Api, st: dict, args, hashes: dict) -> None:
     n = 0
     while True:
         try:
-            comp, prefix = get_completion(api, st["id"])
+            comp, prefix = get_completion(api, st["id"], args)
         except ServerError as e:
             say(f"领交接点失败：{e}")
             return
@@ -1111,6 +1129,9 @@ def main() -> int:
     ap.add_argument("--speed", type=float, default=None, help="调试用：游戏速度倍数（默认 1 = 正常速度，0.25 = 1/4 慢动作）")
     ap.add_argument("--view", choices=("L", "R", "B"), default=None,
                     help="起步视角：L = 交接前自动左转 90°（Shift+←），R = 右转 90°；不填用上次按 F6 / F7 存下的")
+    ap.add_argument("--view-prefix", action="store_true", help=argparse.SUPPRESS)     # see PREFIX_VIEWS
+    ap.add_argument("--no-view-prefix", action="store_true",
+                    help="起步视角只由工具自己按键来转，不向服务端要“生成时就转好视角”的交接点")
     ap.add_argument("--hidden", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-keyboard", type=float, default=0.0, help=argparse.SUPPRESS)  # tests: no key reads, F5 after S s
     ap.add_argument("--token-stdin", action="store_true", help=argparse.SUPPRESS)

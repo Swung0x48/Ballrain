@@ -340,3 +340,116 @@ def test_spot_list_sorted_by_need(play):
     assert by_id["a"]["collected"] == 0
     assert by_id["c"]["collected"] == 2
     assert by_id["b"]["collected"] == 0
+
+
+def _view_stock(data, view, task, n=2, ref_quarter=0):
+    d = data / "lives_view" / view / task
+    d.mkdir(parents=True)
+    idx = []
+    for i in range(n):
+        raw = (bytes([0, 0, 0x80, 0x40]) + bytes([0x40 + i, ord(view), 0, 0])) * 120
+        sha = hashlib.sha256(raw).hexdigest()
+        (d / f"{sha}.bin").write_bytes(raw)
+        e = {"file": f"{sha}.bin", "sha256": sha, "frames": 120, "expect_pos": [7, 8, i], "view": view}
+        if ref_quarter is not None:
+            e["ref_quarter"] = ref_quarter
+        idx.append(e)
+    (d / "index.json").write_text(json.dumps(idx))
+    return {x["sha256"] for x in idx}
+
+
+def test_completion_with_a_start_view(play):
+    """tasks.json "view_lives" switches the stock of prefixes made under a start view on; a request names the view
+    ("view", or "views" {spot: view}); a spot / view without stock, an unknown view, or no view gives an ordinary prefix."""
+    app, forum = play
+    tok = login(app, forum)
+    data = app.cfg.data_dir
+    plain = {x["sha256"] for x in json.loads((data / "lives" / "a" / "index.json").read_text())}
+    b = _view_stock(data, "B", "a")
+    nq = _view_stock(data, "L", "a", n=1, ref_quarter=None)
+    req = lambda **kw: json.loads(call(app, "POST", "/v1/rollingstart/completions",  # noqa: E731
+                                       {"type": "completion_request", "task": "HS01", "client_version": "0.1.27", **kw}, token=tok).body)
+    # the switch is off: a view in the request changes nothing
+    c = req(view="B")
+    assert c["prefix_sha256"] in plain and "view" not in c and "ref_quarter" not in c
+    t = json.loads((data / "tasks.json").read_text(encoding="utf-8"))
+    t["view_lives"] = {"dir": "lives_view", "views": ["L", "B"], "fresh": 2}
+    (data / "tasks.json").write_text(json.dumps(t, ensure_ascii=False), encoding="utf-8")
+    os.utime(data / "tasks.json", (2e9, 2e9))  # re-read on a changed mtime
+    c = req(view="B")
+    assert c["prefix_sha256"] in b and c["view"] == "B" and c["ref_quarter"] == 0 and c["prefix_frames"] == 120
+    assert c["expect_pos"][:2] == [7.0, 8.0] and c["spot"] == "a" and c["type"] == "completion"
+    raw = zlib.decompress(base64.b64decode(c["prefix_zb64"]))
+    assert hashlib.sha256(raw).hexdigest() == c["prefix_sha256"]
+    c2 = req(views={"a": "B", "other": "L"})          # the player's saved choices, by spot
+    assert c2["prefix_sha256"] in b and c2["prefix_sha256"] != c["prefix_sha256"] and c2["view"] == "B"   # least served first
+    served = {r["sha256"]: r["served"] for r in app.store.q("SELECT sha256, served FROM life_served WHERE lives = ?", ("view/B/a",))}
+    assert served == {x: 1 for x in b}                # counted under the key the keeper retires by
+    c = req(view="L")
+    assert c["prefix_sha256"] in nq and c["view"] == "L" and "ref_quarter" not in c   # an entry without the quarter
+    for kw in ({}, {"view": "R"}, {"view": "X"}, {"view": 5}, {"views": "B"}, {"views": {"a": "Q"}}, {"views": {"zz": "B"}},
+               {"views": ["B"]}, {"view": None, "views": None}):
+        c = req(**kw)                                 # R is not switched on, the rest is not a view for this spot
+        assert c["prefix_sha256"] in plain and "view" not in c, kw
+    (data / "lives_view" / "B" / "a" / "index.json").write_text("[]")
+    os.utime(data / "lives_view" / "B" / "a" / "index.json", (2.1e9, 2.1e9))
+    assert req(view="B")["prefix_sha256"] in plain    # the stock ran out: an ordinary prefix
+    # a record uploaded for a view completion is taken like any other
+    c = req(view="L")
+    z = zipped({"round.json": b"{}", "round.npz": b"x", "round.tas": b"y"})
+    r = call(app, "POST", "/v1/rollingstart/records", z, token=tok, headers={"X-Completion-Id": c["completion_id"]})
+    assert r.status == 200, r.body.decode()
+
+
+def test_keeper_tends_view_stock(tmp_path, monkeypatch):
+    """A view stock is tended like a task's own lives, in <dir>/<view>/<task id>, with the block's numbers and the
+    served counts under views.stock_key; it does not touch the buffer status; an ordinary pass calls make_lives as before."""
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "play"))
+    import keeper
+    from ballrain.play import views
+    monkeypatch.setattr(keeper, "DATA", tmp_path)
+    monkeypatch.setattr(keeper, "STATUS", {})
+    ck = tmp_path / "m-ckpt_9000.pt"
+    ck.write_bytes(b"new")
+    calls = []
+
+    def fake_policy_lives(a, d):
+        calls.append((a, d))
+        idx = d / "index.json"
+        e = json.loads(idx.read_text()) if idx.is_file() else []
+        while len(e) < a.lives:
+            f = f"new{len(e)}.bin"
+            (d / f).write_bytes(b"x")
+            e.append({"file": f, "sha256": f"{1000 + len(e):064x}", "kind": "policy", "ckpt": ck.name,
+                      **({"view": a.view} if getattr(a, "view", None) else {})})
+        idx.write_text(json.dumps(e))
+    monkeypatch.setattr(keeper.make_lives, "policy_lives", fake_policy_lives)
+    vcfg = views.stock_config({"view_lives": {"dir": "lv", "views": ["B", "Z"], "fresh": 2, "max_served": 1, "max_lives": 5}})
+    assert vcfg["views"] == ["B"] and views.stock_config({}) is None and views.stock_config({"view_lives": {"views": []}}) is None
+    d = views.stock_dir(tmp_path, vcfg, "B", "t")
+    assert d == (tmp_path / "lv" / "B" / "t").resolve() and views.stock_key("B", "t") == "view/B/t"
+    d.mkdir(parents=True)
+    lives = []
+    for i in range(2):
+        (d / f"{i}.bin").write_bytes(b"x")
+        lives.append({"file": f"{i}.bin", "sha256": f"{i:064x}", "kind": "policy", "ckpt": ck.name, "view": "B"})
+    (d / "index.json").write_text(json.dumps(lives))
+    con = sqlite3.connect(tmp_path / "state.sqlite3")
+    con.execute("CREATE TABLE life_served (lives TEXT, sha256 TEXT, served INTEGER, last INTEGER)")
+    con.execute("INSERT INTO life_served VALUES ('view/B/t', ?, 1, 0)", (f"{0:064x}",))   # served out (max_served 1)
+    con.execute("INSERT INTO life_served VALUES ('lives/t', ?, 9, 0)", (f"{1:064x}",))    # another stock's count
+    con.commit()
+    con.close()
+    task = {"id": "t", "lives": "lives/t", "generate": {"ckpt": str(ck), "handover_s": 12, "fresh": 1, "label": "hlw-99"}}
+    assert keeper.tend(task, batch=3, grace=0.0, view="B", vcfg=vcfg) == 1   # life 0 retired, 1 fresh of 2: one made
+    a, where = calls[-1]
+    assert where == d and a.view == "B" and a.lives == 2 and a.handover_s == 12.0 and a.hl_label == "hlw-99"
+    got = json.loads((d / "index.json").read_text())
+    assert [x["file"] for x in got] == ["1.bin", "new1.bin"] and keeper.STATUS == {}
+    assert keeper.tend(task, batch=3, grace=0.0, view="B", vcfg=vcfg) == 0 and len(calls) == 1
+    # the ordinary stock: its own directory and numbers, no view
+    assert keeper.tend(task, batch=3, grace=0.0) == 1
+    a, where = calls[-1]
+    assert where == (tmp_path / "lives" / "t").resolve() and a.view is None and a.lives == 1
+    assert keeper.STATUS["t"]["target"] == 1 and keeper.STATUS["t"]["fresh"] == 1
+

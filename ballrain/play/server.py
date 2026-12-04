@@ -19,7 +19,10 @@ The player's API (token):
   ...; id = name), with the number of ready hand-overs, the reference hashes of the game files, guide_url, notice
   (tasks.json "notice" + an update notice from the User-Agent) and latest_version. The hand-over spots (tasks.json tasks)
   are never listed: each completion of a category draws one (weighted by "weight").
-- POST /v1/rollingstart/completions: {"type": "completion_request", "task": category, "client_version": v} -> one
+- POST /v1/rollingstart/completions: {"type": "completion_request", "task": category, "client_version": v[, "view": "L" |
+  "R" | "B" or "views": {spot: view}]} (a start view, BallrainPlay 0.1.27: with tasks.json "view_lives" on and a prefix
+  made under that view in stock for the drawn spot, that prefix is handed out and the answer carries "view" and
+  "ref_quarter"; otherwise an ordinary one, and the client turns the view itself) -> one
   hand-over: the prefix frames (zlib + base64 of the headerless 8-byte frames, ballrain.tas.save_raw), its sha256, the
   expected ball position at the hand-over, tolerance, retail replay tries, speed, countdown. Nothing is generated per
   request: the prefix is one of the drawn task's prepared lives (the least served, newest checkpoint one;
@@ -72,6 +75,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from ballrain.play import views
 from ballrain.pool import protocol as P
 from ballrain.pool.reasons import Reason, payload
 from ballrain.pool.server_app import PoolApp, Response, _error, _safe_error, make_server
@@ -629,7 +633,9 @@ class PlayApp:
         return goal(s) if s else None
 
     def _life_list(self, s: dict) -> list:
-        d = (self.cfg.data_dir / s["lives"]).resolve()
+        return self._index((self.cfg.data_dir / s["lives"]).resolve())
+
+    def _index(self, d: Path) -> list:
         c = self._lives.get(str(d))
         if c is None:
             c = self._lives[str(d)] = _Cached(d / "index.json")
@@ -668,8 +674,22 @@ class PlayApp:
         lives = self._life_list(s) if s else []
         if not lives:
             raise P.ProtocolError(Reason.BAD_MESSAGE, detail=f"没有这个任务，或者它暂时没有可用的交接：{tid[:40]}")
-        life = self._pick(s["lives"], lives)
-        d = (self.cfg.data_dir / s["lives"]).resolve()
+        # a start view: a prefix made under it, when the stock is switched on and has one for this spot
+        vcfg = views.stock_config(t)
+        want = views.requested(o, s["id"]) if vcfg else None
+        extra = {}
+        vlives = []
+        if want and want in vcfg["views"]:
+            d = views.stock_dir(self.cfg.data_dir, vcfg, want, s["id"])
+            vlives = [x for x in self._index(d) if x.get("view") == want and (d / str(x.get("file"))).is_file()]
+        if vlives:
+            life = self._pick(views.stock_key(want, s["id"]), vlives)
+            extra = {"view": want}
+            if life.get("ref_quarter") is not None:
+                extra["ref_quarter"] = int(life["ref_quarter"])
+        else:
+            life = self._pick(s["lives"], lives)
+            d = (self.cfg.data_dir / s["lives"]).resolve()
         raw = (d / life["file"]).read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
         if sha != life["sha256"] or len(raw) != 8 * int(life["frames"]):
@@ -684,7 +704,7 @@ class PlayApp:
                      prefix_zb64=base64.b64encode(zlib.compress(raw, 9)).decode("ascii"),
                      expect_pos=[float(x) for x in life["expect_pos"]], tol=float(s.get("tol", 1e-6)),
                      replay_tries=int(s.get("replay_tries", 4)), speed=float(s.get("speed", 1.0)),
-                     countdown=float(s.get("countdown", 2)), delta_ms=float(s.get("delta_ms", 3.7878787517547607)))
+                     countdown=float(s.get("countdown", 2)), delta_ms=float(s.get("delta_ms", 3.7878787517547607)), **extra)
 
     # ------------------------------------------------------------------------------------------ records
     def record(self, acct, headers: dict, body: bytes) -> Response:

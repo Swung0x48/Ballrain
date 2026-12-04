@@ -15,6 +15,11 @@ Every --every seconds, for each enabled task of runtime/play/tasks.json that has
   after --grace seconds (a request that read the old index can still read the file).
 Served counts come from the service's state.sqlite3 (table life_served), read only.
 
+Start views (tasks.json "view_lives", ballrain.play.views: prefixes made under a turned camera): in a pass where no
+task needed an ordinary life, each generating task's stock under each listed view is tended the same way, in
+<dir>/<view>/<task id>, with the block's own "fresh" (4), "max_served" (3) and "max_lives" (12). These stocks are not
+part of the buffer shown on the page.
+
     .venv/Scripts/python.exe tools/play/keeper.py [--every 60] [--once]
 Log: runtime/play/keeper.log. Stop: by its PID (runtime/play/pids.txt).
 """
@@ -33,7 +38,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import make_lives  # noqa: E402
+import make_lives  # noqa: E402  (puts the repository root on sys.path)
+from ballrain.play import views  # noqa: E402
 
 DATA = REPO / "runtime/play"
 
@@ -161,46 +167,50 @@ def write_buffer(tasks_t: dict) -> None:
     tmp.replace(bd / "buffer.json")
 
 
-def tend(task: dict, batch: int, grace: float) -> int:
-    """One pass over one task; returns the number of new lives generated.
+def tend(task: dict, batch: int, grace: float, view: str | None = None, vcfg: dict | None = None) -> int:
+    """One pass over one task (view: over its stock of prefixes made under that start view, vcfg = the tasks.json
+    "view_lives" block); returns the number of new lives generated.
 
     Fresh = never served and made from a checkpoint at most "fresh_window" learner updates behind the current one (the
     main session moves the pointer at every frozen checkpoint, minutes apart, so "only the current checkpoint" would
     never fill). Retire: served max_served times; once the task has "fresh" fresh lives, every life older than the
     window; always, beyond max_lives, the oldest first. Never the last life."""
     g = task["generate"]
-    d = (DATA / task["lives"]).resolve()
+    name = f"{task['id']}@{view}" if view else task["id"]
+    d = views.stock_dir(DATA, vcfg, view, task["id"]) if view else (DATA / task["lives"]).resolve()
     d.mkdir(parents=True, exist_ok=True)
     sweep(d, grace)
     ck = current_ckpt(g["ckpt"])
     if ck is None:
-        log(f"{task['id']}: no checkpoint matches {g['ckpt']}")
+        log(f"{name}: no checkpoint matches {g['ckpt']}")
         return 0
     idx = d / "index.json"
     lives = json.loads(idx.read_text(encoding="utf-8")) if idx.is_file() else []
-    served = served_counts(task["lives"])
+    served = served_counts(views.stock_key(view, task["id"]) if view else task["lives"])
     n = lambda x: served.get(x["sha256"], 0)  # noqa: E731
-    lives = retire(d, lives, [x for x in lives if n(x) >= int(g.get("max_served", 3))][: max(0, len(lives) - 1)],
+    lim = vcfg if view else g
+    lives = retire(d, lives, [x for x in lives if n(x) >= int(lim.get("max_served", 3))][: max(0, len(lives) - 1)],
                    "served out")
     cur_u, window = upd(ck.name), int(g.get("fresh_window", 4000))
     recent = lambda x: upd(x.get("ckpt")) >= cur_u - window  # noqa: E731
     fresh = [x for x in lives if recent(x) and n(x) == 0]
-    want = int(g.get("fresh", 10))
+    want = int(vcfg.get("fresh", 4)) if view else int(g.get("fresh", 10))
     if len(fresh) >= want:
         old = [x for x in lives if not recent(x) and x.get("kind") == "policy"][: max(0, len(lives) - 1)]
         lives = retire(d, lives, old, f"older than {window} updates behind {ck.name}")
-    cap = int(g.get("max_lives", 30))
+    cap = int(vcfg.get("max_lives", 12)) if view else int(g.get("max_lives", 30))
     if len(lives) > cap:  # oldest checkpoint first, then the most served
         lives = retire(d, lives, sorted(lives, key=lambda x: (upd(x.get("ckpt")), -n(x)))[: len(lives) - cap], f"over {cap}")
     fresh = [x for x in lives if recent(x) and n(x) == 0]
-    STATUS[task["id"]] = {"fresh": len(fresh), "target": want, "lives": len(lives), "ckpt": ck.name}
+    if not view:  # the buffer on the page counts the ordinary stock only
+        STATUS[task["id"]] = {"fresh": len(fresh), "target": want, "lives": len(lives), "ckpt": ck.name}
     if len(fresh) >= want:
         return 0
     k = min(batch, want - len(fresh))
-    log(f"{task['id']}: {len(fresh)}/{want} fresh lives (window {window} updates behind {ck.name}); generating {k}")
+    log(f"{name}: {len(fresh)}/{want} fresh lives (window {window} updates behind {ck.name}); generating {k}")
     a = Namespace(ckpt=ck, handover_s=float(g["handover_s"]), policy_from=int(g.get("policy_from", 968)),
                   lives=len(lives) + k, max_tries=4 * k + 4, temperature=float(g.get("temperature", 1.0)), seed=None,
-                  hl_label=str(g.get("label", "hlw-64")))
+                  hl_label=str(g.get("label", "hlw-64")), view=view)
     before = len(lives)
     try:
         make_lives.policy_lives(a, d)
@@ -209,8 +219,9 @@ def tend(task: dict, batch: int, grace: float) -> int:
         shutil.rmtree(REPO / "runtime/play/work" / d.name, ignore_errors=True)
     after = len(json.loads(idx.read_text(encoding="utf-8"))) if idx.is_file() else 0
     added = max(0, after - before)
-    STATUS[task["id"]] = {"fresh": len(fresh) + added, "target": want, "lives": after, "ckpt": ck.name}
-    log(f"{task['id']}: +{after - before} lives ({after} in index)")
+    if not view:
+        STATUS[task["id"]] = {"fresh": len(fresh) + added, "target": want, "lives": after, "ckpt": ck.name}
+    log(f"{name}: +{after - before} lives ({after} in index)")
     return after - before
 
 
@@ -241,6 +252,18 @@ def main():
                         write_buffer(t)
                     except Exception as e:  # noqa: BLE001  (one task's failure does not stop the others)
                         log(f"{task['id']}: {type(e).__name__}: {e}\n{traceback.format_exc(limit=4)}")
+            vcfg = views.stock_config(t)
+            if vcfg and not made:  # start views: only when the ordinary stock needed nothing in this pass
+                todo = [(task, v) for task in t["tasks"] if task.get("enabled", True) and task.get("generate")
+                        for v in vcfg["views"]]
+                for task, v in todo:
+                    try:
+                        made += tend(task, a.batch, a.grace, v, vcfg)
+                    except Exception as e:  # noqa: BLE001
+                        log(f"{task['id']}@{v}: {type(e).__name__}: {e}")
+                        log(traceback.format_exc(limit=4))
+                    if made:  # one batch, then the ordinary stock gets its look again
+                        break
         except Exception as e:  # noqa: BLE001
             log(f"pass failed: {type(e).__name__}: {e}")
         if a.once:

@@ -31,6 +31,42 @@ _ARROWS = _U | _D | _L | _R
 _TURN = {"L": {_U: _L, _L: _D, _D: _R, _R: _U}, "R": {_U: _R, _R: _D, _D: _L, _L: _U}, "B": {_U: _D, _D: _U, _L: _R, _R: _L}}
 
 
+# ---- the stock of view prefixes the service hands out (server, keeper)
+# tasks.json, top level:  "view_lives": {"dir": "lives_view", "views": ["L", "R", "B"], "fresh": 4, "max_served": 3,
+#                                        "max_lives": 12}
+# Absent or without views: the service serves and generates plain prefixes only. The file is re-read when it changes,
+# so this is the switch (and the way back) without a restart. dir is relative to runtime/play (or absolute);
+# <dir>/<view>/<task id>/index.json has the entries, as a task's own lives directory.
+def stock_config(table) -> dict | None:
+    c = (table or {}).get("view_lives")
+    if not isinstance(c, dict):
+        return None
+    vs = [v for v in (c.get("views") or []) if v in VIEWS]
+    return dict(c, views=vs) if vs else None
+
+
+def stock_dir(data_dir, cfg: dict, view: str, task_id: str):
+    from pathlib import Path
+    return (Path(data_dir) / str(cfg.get("dir") or "lives_view") / str(view) / str(task_id)).resolve()
+
+
+def stock_key(view: str, task_id: str) -> str:
+    """The life_served key of a view stock (the server counts under it, the keeper retires by it)."""
+    return f"view/{view}/{task_id}"
+
+
+def requested(req, spot: str) -> str | None:
+    """The start view a completion request asks for at this spot: "view" (one view for whatever spot is drawn), else
+    "views" {spot: view} (the player's saved choices). Anything else: None."""
+    if not isinstance(req, dict):
+        return None
+    v = req.get("view")
+    if not (isinstance(v, str) and v in VIEWS):
+        m = req.get("views")
+        v = m.get(str(spot)) if isinstance(m, dict) else None
+    return v if isinstance(v, str) and v in VIEWS else None
+
+
 def ref_quarter(matrix) -> int:
     """Quarter turn (0..3) of a Cam_OrientRef matrix (yaw of its z row, as the play client's ref_quarter), -1 without one."""
     m = np.asarray(matrix, np.float64).reshape(-1, 3)

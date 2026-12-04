@@ -241,3 +241,27 @@ def test_view_prefix_turns_the_intro_press_and_the_record_arrows():
     for kk in (U, D, L, R, U | L, D | R):
         assert views.turn_keys(views.turn_keys(kk, "L"), "R") == kk and views.turn_keys(views.turn_keys(kk, "B"), "B") == kk
         assert views.turn_keys(views.turn_keys(kk, "L"), "L") == views.turn_keys(kk, "B")
+
+
+def test_completion_request_names_the_start_view(client):
+    """0.1.27: the request says which start view the player wants, so the service can hand out a prefix made under it:
+    --view for whatever spot is drawn, else the saved choices by spot; nothing when switched off or nothing is chosen."""
+    from argparse import Namespace
+    assert client.PREFIX_VIEWS is True
+    assert client.view_request(Namespace(view=None)) == {} and client.view_request(None) == {}
+    client.set_view("ubend", "B")
+    client.set_view("room", "L")
+    assert client.view_request(Namespace(view=None)) == {"views": {"ubend": "B", "room": "L"}}
+    assert client.view_request(Namespace(view="R")) == {"view": "R"}
+    assert client.view_request(Namespace(view="R", no_view_prefix=True)) == {}
+    client.set_view("room", None)
+    c = client.load_cfg(); c["views"]["junk"] = "Q"; client.save_cfg(c)
+    assert client.view_request(Namespace(view=None)) == {"views": {"ubend": "B"}}
+    client.PREFIX_VIEWS = False
+    assert client.view_request(Namespace(view="R")) == {} and client.view_request(Namespace(view="R", view_prefix=True)) == {"view": "R"}
+    sent = []
+    api = type("A", (), {"post_json": lambda self, path, body: sent.append((path, body)) or (_ for _ in ()).throw(RuntimeError("stop"))})()
+    with pytest.raises(RuntimeError):
+        client.get_completion(api, "HS01", Namespace(view="B", view_prefix=True))
+    assert sent == [("/completions", {"type": "completion_request", "task": "HS01", "client_version": client.VERSION, "view": "B"})]
+
