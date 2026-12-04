@@ -69,7 +69,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=4.0)
     ap.add_argument("--launcher", action="store_true", help="run the client through 试玩.cmd")
     ap.add_argument("--tdb", type=Path, default=None, help="the plain install gets this Database.tdb (key settings test)")
-    ap.add_argument("--view", choices=("L", "R"), default=None, help="start view of the rounds (client --view)")
+    ap.add_argument("--view", choices=("L", "R", "B"), default=None, help="start view of the rounds (client --view)")
     ap.add_argument("--browser", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
