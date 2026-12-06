@@ -52,6 +52,11 @@ are only ever started in `runtime/<copy>/Bin` through `ballrain.instances`.
   traced deaths and false alarms at the fans, vertical motion, latency; `FR_SRC` picks the code, `FR_EPISODES`
   freezes the episode set).
 
+- `tas_feedback/`: rebuild `runtime/datasets/tas-v1/index.json` across all subdirectories
+  (`rebuild_tas_index.py`), replay full TAS runs into checkpoint-compatible 349-dim demo NPZs and build validated
+  sliced specialist/SoB packs (`build_tas_demos.py`), and audit policy checkpoints against TAS/demo segments
+  (`audit_policy_vs_tas.py`).
+
 ## merge/
 
 Policy merge by distillation (`docs/policy-merge.md`): several checkpoints that each master a different part of a
