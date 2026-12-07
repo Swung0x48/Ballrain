@@ -72,14 +72,25 @@ class _FakeNativeVecEnv:
         self.ep_end_buf = np.zeros((self.num_envs,), dtype=np.uint8)
         self.new_proc_buf = np.zeros((self.num_envs,), dtype=np.uint8)
         self.ok_buf = np.ones((self.num_envs,), dtype=np.uint8)
+        self.ep_id_buf = np.arange(1, self.num_envs + 1, dtype=np.int64)
+        self.past_cp_buf = np.zeros((self.num_envs,), dtype=np.uint8)
+        self._action_repeat = int(getattr(self.config, "action_repeat", 2) or 2)
+        self.step_frames_buf = np.full((self.num_envs,), self._action_repeat, dtype=np.int64)
+
+        self._wid = int(spec.wid)
+        self._copy_names = list(spec.extra.get("copy_names") or [f"hl-{j:02d}" for j in range(self.num_envs)])
+        self._pool_uid = str(spec.extra.get("worker_uid") or f"fake-native-{spec.wid}")
+        self._chunk_seq = 0
+        self._start_tags_enabled = bool(getattr(spec, "start_tags", False))
 
         self.curriculum_history: list[dict] = []
         self.version_history: list[int] = []
         self.bin_fail_history: list[dict] = []
         self.start_frames_history: list[list[int]] = []
+        self._stopped = False
         self.closed = False
         self._step_cnt = np.zeros((self.num_envs,), dtype=np.int32)
-        self._ep_ids = np.arange(1, self.num_envs + 1, dtype=np.int64)
+        self._ep_ids = self.ep_id_buf
         self._next_ep_id = self.num_envs + 1
         self._run_seq = 0
         self._events_eps: list[dict] = []
@@ -146,6 +157,7 @@ class _FakeNativeVecEnv:
             # Advance sector mid-episode on env 0 so SIL confirms on sector change, and finish on step 6.
             if self._step_cnt[i] == 3:
                 self.sector_buf[i] = 2
+                self.past_cp_buf[i] = 1
             elif self._step_cnt[i] >= 6:
                 self.term_buf[i] = 1
                 is_fin = (i % 2 == 0)
@@ -196,6 +208,7 @@ class _FakeNativeVecEnv:
                 self._step_cnt[i] = 0
                 self.ep_ret_buf[i] = 0.0
                 self.sector_buf[i] = 1
+                self.past_cp_buf[i] = 0
                 self._ep_ids[i] = self._next_ep_id
                 self._next_ep_id += 1
         self._fill_obs()
@@ -204,27 +217,32 @@ class _FakeNativeVecEnv:
             np.copyto(dst, self.obs_buf)
         return dst, self.rew_buf, self.term_buf.view(bool), self.trunc_buf.view(bool)
 
-    def drain_events(self) -> dict:
+    def drain_events(self) -> tuple[list[dict], list[dict]]:
         eps, runs = self._events_eps, self._events_runs
         self._events_eps, self._events_runs = [], []
-        return {"episodes": eps, "runs": runs}
+        return eps, runs
+
+    def stop(self) -> None:
+        if not self._stopped:
+            self._stopped = True
+            self._events_runs.append({
+                "run_id": "nat-final",
+                "copy": "hl-00",
+                "end_reason": "stopped",
+                "sr_ms": None,
+                "start_frame": 100,
+                "frames": 12,
+                "lives": 1,
+                "deaths": 0,
+                "framelog_match": True,
+                "handover_mismatches": 0,
+                "invalid": None,
+                "ball_order": "retail:1",
+                "dir": "nat/final",
+            })
 
     def close(self) -> None:
-        self._events_runs.append({
-            "run_id": "nat-final",
-            "copy": "hl-00",
-            "end_reason": "stopped",
-            "sr_ms": None,
-            "start_frame": 100,
-            "frames": 12,
-            "lives": 1,
-            "deaths": 0,
-            "framelog_match": True,
-            "handover_mismatches": 0,
-            "invalid": None,
-            "ball_order": "retail:1",
-            "dir": "nat/final",
-        })
+        self.stop()
         self.closed = True
         self._flush_state_log()
 
@@ -264,7 +282,9 @@ def _picklable_rich_collect(venv: _FakeNativeVecEnv, policy, steps: int, *, obs0
     finally:
         venv.step_into = orig_step_into
 
-    ev = venv.drain_events()
+    ev_eps, ev_runs = venv.drain_events()
+    ev_eps.extend(batch.get("episodes") or ())
+    ev_runs.extend(batch.get("runs") or ())
     term_arr = batch["terminated"].numpy()
     trunc_arr = batch["truncated"].numpy()
     copy_names = venv.spec.extra.get("copy_names") or [f"hl-{j:02d}" for j in range(N)]
@@ -300,8 +320,8 @@ def _picklable_rich_collect(venv: _FakeNativeVecEnv, policy, steps: int, *, obs0
     batch["sector"] = torch.from_numpy(np.ascontiguousarray(sec_st.T.reshape(-1)))
     batch["finished"] = torch.from_numpy(np.ascontiguousarray(fin_st.T.reshape(-1)))
     batch["chunks"] = chunks
-    batch["episodes"] = ev["episodes"]
-    batch["runs"] = ev["runs"]
+    batch["episodes"] = ev_eps
+    batch["runs"] = ev_runs
     return batch, next_obs
 
 
@@ -335,7 +355,9 @@ def _make_rich_collect_fn(holder: dict):
         finally:
             venv.step_into = orig_step_into
 
-        ev = venv.drain_events()
+        ev_eps, ev_runs = venv.drain_events()
+        ev_eps.extend(batch.get("episodes") or ())
+        ev_runs.extend(batch.get("runs") or ())
         # Give env 0 high-advantage reward/value structure on step 0 so SIL reliably picks candidates.
         term_arr = batch["terminated"].numpy()
         trunc_arr = batch["truncated"].numpy()
@@ -372,8 +394,8 @@ def _make_rich_collect_fn(holder: dict):
         batch["sector"] = torch.from_numpy(np.ascontiguousarray(sec_st.T.reshape(-1)))
         batch["finished"] = torch.from_numpy(np.ascontiguousarray(fin_st.T.reshape(-1)))
         batch["chunks"] = chunks
-        batch["episodes"] = ev["episodes"]
-        batch["runs"] = ev["runs"]
+        batch["episodes"] = ev_eps
+        batch["runs"] = ev_runs
         return batch, next_obs
 
     return _collect

@@ -1517,6 +1517,13 @@ class NativeRolloutWorker:
         action_repeat = int(getattr(sp.env, "action_repeat", 1) or 1)
         backend = getattr(self.venv, "backend", "shm")
 
+        def _extract_runs(ev) -> list:
+            if isinstance(ev, tuple) and len(ev) == 2:
+                return list(ev[1] or ())
+            if isinstance(ev, dict):
+                return list(ev.get("runs") or ())
+            return []
+
         final_runs: list = []
         try:
             self._drain(block=True)
@@ -1566,21 +1573,26 @@ class NativeRolloutWorker:
                     if not Worker.parent_alive():
                         self.stop = True
         finally:
-            if hasattr(self.venv, "drain_events"):
+            if hasattr(self.venv, "stop"):
                 try:
-                    ev = self.venv.drain_events()
-                    if isinstance(ev, dict):
-                        final_runs.extend(ev.get("runs") or ())
+                    self.venv.stop()
                 except Exception:  # noqa: BLE001
                     pass
-            self.venv.close()
             if hasattr(self.venv, "drain_events"):
                 try:
-                    ev = self.venv.drain_events()
-                    if isinstance(ev, dict):
-                        final_runs.extend(ev.get("runs") or ())
+                    final_runs.extend(_extract_runs(self.venv.drain_events()))
                 except Exception:  # noqa: BLE001
                     pass
+            try:
+                close_ret = self.venv.close()
+                if close_ret is not None:
+                    final_runs.extend(_extract_runs(close_ret))
+            finally:
+                if hasattr(self.venv, "drain_events"):
+                    try:
+                        final_runs.extend(_extract_runs(self.venv.drain_events()))
+                    except Exception:  # noqa: BLE001
+                        pass
         if not Worker.parent_alive():
             self.data_q.cancel_join_thread()
             return
