@@ -536,8 +536,8 @@ class LivePanelRenderer:
         self._draw_obs_strips(d, pad + 14, 481, R - 14, 656, obs_vec, (meta or {}).get("layout"))
 
         # 5. Live Session Scoreboard (NO Human WR / TAS line per user preference!)
-        self._card(d, pad, 668, R, 788)
-        d.text((pad + 14, 675), "本场直播实时统计（全真实随机局）", font=self.fb[14], fill=INK)
+        self._card(d, pad, 668, R, 806)
+        d.text((pad + 14, 674), "本场直播实时统计（全真实随机局）", font=self.fb[14], fill=INK)
         n_tot = int(stats.get("runs", 0))
         n_fin = int(stats.get("finishes", 0))
         cr = (n_fin / n_tot * 100.0) if n_tot else 0.0
@@ -546,10 +546,10 @@ class LivePanelRenderer:
         all_pb_hs = pb_info.get("hs", 4724)
         all_pb_sr = (pb_info.get("sr_ms") or 98356) / 1000.0
 
-        d.text((pad + 14, 697), f"已播: {n_tot}   通关: {n_fin}   通关率: {cr:.1f}%", font=self.f[15], fill=INK)
+        d.text((pad + 14, 695), f"已播: {n_tot}   通关: {n_fin}   通关率: {cr:.1f}%", font=self.f[15], fill=INK)
         s_best = f"HS {best_hs_s} ({best_sr_s:.2f}s)" if best_hs_s else "等待本场首通…"
-        d.text((pad + 14, 719), f"本场最快: {s_best}", font=self.fb[14], fill=GOOD if best_hs_s else MUTED)
-        d.text((pad + 14, 741), f"AI 历史最高 PB:  HS {all_pb_hs} ({all_pb_sr:.3f}s)", font=self.fb[14], fill=AMBER)
+        d.text((pad + 14, 716), f"本场最快: {s_best}", font=self.fb[14], fill=GOOD if best_hs_s else MUTED)
+        d.text((pad + 14, 737), f"AI 历史最高 PB:  HS {all_pb_hs} ({all_pb_sr:.3f}s)", font=self.fb[14], fill=AMBER)
 
         rate_ok = (
             isinstance(train_rate, dict)
@@ -569,15 +569,31 @@ class LivePanelRenderer:
             rf = self.fb[13] if d.textlength(r_txt, font=self.fb[13]) <= max_rw else self.fb[12]
             if d.textlength(r_txt, font=rf) > max_rw:
                 r_txt = f"后台训练: {rx:.1f}×实时 · {epm:.1f}局/分 {tail_txt}"
-            d.text((pad + 14, 763), r_txt, font=rf, fill=CYAN)
+            d.text((pad + 14, 758), r_txt, font=rf, fill=CYAN)
         else:
-            d.text((pad + 14, 763), "后台训练: 实时速率同步中…", font=self.f[13], fill=MUTED)
+            d.text((pad + 14, 758), "后台训练: 实时速率同步中…", font=self.f[13], fill=MUTED)
+
+        igt_s = float(train_rate.get("total_igt_s") or 0.0) if isinstance(train_rate, dict) else 0.0
+        if igt_s > 0.0:
+            if rate_ok:
+                dt_sync = max(0.0, min(120.0, time.time() - float(train_rate.get("ts") or 0.0)))
+                igt_s += dt_sync * float(train_rate.get("realtime_x") or 0.0)
+            igt_h = igt_s / 3600.0
+            igt_y = igt_h / 8760.0
+            igt_txt = f"总游戏时长: {igt_h:,.1f} 小时 (约 {igt_y:.2f} 年 IGT)"
+            max_iw = R - pad - 28
+            igf = self.fb[13] if d.textlength(igt_txt, font=self.fb[13]) <= max_iw else self.fb[12]
+            if d.textlength(igt_txt, font=igf) > max_iw:
+                igt_txt = f"总游戏时长: {igt_h:,.1f}小时 ({igt_y:.2f}年IGT)"
+            d.text((pad + 14, 779), igt_txt, font=igf, fill=CYAN)
+        else:
+            d.text((pad + 14, 779), "总游戏时长: 统计同步中…", font=self.f[13], fill=MUTED)
 
         # 6. Recent 3 Runs Ticker
-        self._card(d, pad, 794, R, 886)
-        d.text((pad + 14, 801), "最近实跑战绩", font=self.fb[14], fill=INK)
+        self._card(d, pad, 812, R, 898)
+        d.text((pad + 14, 818), "最近实跑战绩", font=self.fb[14], fill=INK)
         recent = list(stats.get("recent") or [])[-3:][::-1]
-        yy = 823
+        yy = 839
         if not recent:
             d.text((pad + 14, yy), "首局进行中，完成后自动更新战绩…", font=self.f[13], fill=MUTED)
         for rec in recent:
@@ -586,11 +602,11 @@ class LivePanelRenderer:
             tag = f"HS {rec.get('hs')} ({rec.get('sr_s', 0):.2f}s)" if fin else f"S{rec.get('sector', '?')} {rec.get('end', '翻车')}"
             d.text((pad + 14, yy), f"#{rec.get('seq', 0)}  u{rec.get('update', 0)}", font=self.f[13], fill=MUTED)
             d.text((R - 14, yy), tag, font=self.fb[14], fill=col, anchor="ra")
-            yy += 20
+            yy += 19
 
         # 7. Latest Progress Card (live synced from https://ballrain.swung0x48.com/api/status)
-        self._card(d, pad, 892, R, 1004)
-        d.text((pad + 14, 899), "最新进展（同步网页看板）", font=self.fb[14], fill=INK)
+        self._card(d, pad, 904, R, 1008)
+        d.text((pad + 14, 910), "最新进展（同步网页看板）", font=self.fb[14], fill=INK)
         rep = latest_report or {}
         at_str = ""
         if rep.get("ts"):
@@ -613,26 +629,26 @@ class LivePanelRenderer:
         max_w = R - pad - 28
         if rep.get("title"):
             t_lines = self._wrap_text(d, rep["title"], self.fb[13], max_w, 2)
-            ty = 920
+            ty = 930
             for tl in t_lines:
                 d.text((pad + 14, ty), tl, font=self.fb[13], fill=AMBER)
-                ty += 17
+                ty += 16
             items = rep.get("items") or []
             body = str(items[0]) if items else str(rep.get("next") or "")
             max_body_lines = 3 if len(t_lines) <= 2 else 2
             b_lines = self._wrap_text(d, body, self.f[12], max_w, max_body_lines)
             by = ty + 3
             for bl in b_lines:
-                if by + 14 <= 1000:
+                if by + 14 <= 1004:
                     d.text((pad + 14, by), bl, font=self.f[12], fill=INK)
-                    by += 16
+                    by += 15
         else:
-            d.text((pad + 14, 932), "正在从训练看板同步最新进展…", font=self.f[13], fill=MUTED)
+            d.text((pad + 14, 942), "正在从训练看板同步最新进展…", font=self.f[13], fill=MUTED)
 
         # Footer CTA banner (RollingStart invite)
-        self._card(d, pad, 1010, R, 1072)
-        d.text((PANEL_W // 2, 1027), "欢迎来这里刷榜和提供新数据！", font=self.fb[15], fill=AMBER, anchor="mm")
-        d.text((PANEL_W // 2, 1052), "https://ballrain.swung0x48.com/rollingstart", font=self.fb[14], fill=CYAN, anchor="mm")
+        self._card(d, pad, 1014, R, 1074)
+        d.text((PANEL_W // 2, 1030), "欢迎来这里刷榜和提供新数据！", font=self.fb[15], fill=AMBER, anchor="mm")
+        d.text((PANEL_W // 2, 1054), "https://ballrain.swung0x48.com/rollingstart", font=self.fb[14], fill=CYAN, anchor="mm")
 
         return pygame.image.frombuffer(im.tobytes(), (PANEL_W, H), "RGB")
 
@@ -964,22 +980,27 @@ def main() -> int:
                 "hs": hs,
                 "sr_s": round(sr_s, 3),
             })
-            # Update persistent per-sector session best splits (for Purple split highlighting!)
+            # Update persistent per-sector session best splits ONLY on 7-life full-score zero-miss LevelFinish runs
             best_sp = list(stats.get("best_splits") or [None, None, None, None])
             while len(best_sp) < 4:
                 best_sp.append(None)
-            run_splits = []
-            if len(cp_times) >= 1:
-                run_splits.append(cp_times[0])
-            if len(cp_times) >= 2:
-                run_splits.append(max(0.0, cp_times[1] - cp_times[0]))
-            if len(cp_times) >= 3:
-                run_splits.append(max(0.0, cp_times[2] - cp_times[1]))
-            if fin and len(cp_times) >= 3 and sr_s > cp_times[2]:
-                run_splits.append(max(0.0, sr_s - cp_times[2]))
-            for i_sp, v_sp in enumerate(run_splits[:4]):
-                if v_sp > 5.0 and (best_sp[i_sp] is None or v_sp < float(best_sp[i_sp])):
-                    best_sp[i_sp] = round(float(v_sp), 3)
+            full_score_zm = bool(
+                fin and int(meta.get("lives") or 0) >= 7 and hs is not None
+                and (float(hs) + 2.0 * sr_s >= 4860.0)
+            )
+            if full_score_zm:
+                run_splits = []
+                if len(cp_times) >= 1:
+                    run_splits.append(cp_times[0])
+                if len(cp_times) >= 2:
+                    run_splits.append(max(0.0, cp_times[1] - cp_times[0]))
+                if len(cp_times) >= 3:
+                    run_splits.append(max(0.0, cp_times[2] - cp_times[1]))
+                if len(cp_times) >= 3 and sr_s > cp_times[2]:
+                    run_splits.append(max(0.0, sr_s - cp_times[2]))
+                for i_sp, v_sp in enumerate(run_splits[:4]):
+                    if v_sp > 5.0 and (best_sp[i_sp] is None or v_sp < float(best_sp[i_sp])):
+                        best_sp[i_sp] = round(float(v_sp), 3)
             stats["best_splits"] = best_sp
 
             stats["recent"] = rec[-20:]
