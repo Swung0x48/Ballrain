@@ -26,6 +26,7 @@ directory is about 1.8 MB, mostly level.msg); prune="none" keeps everything (eva
 from __future__ import annotations
 
 import ctypes
+import inspect
 import json
 import math
 import os
@@ -1239,108 +1240,371 @@ class Worker:
         self.data_q.put({"wid": sp.wid, "closed": True, "runs": self.pending_runs, "errors": self.errors})
 
 
+_NATIVE_END_NAMES = {
+    1: "BallOff",
+    2: "LevelFinish",
+    3: "GameOver",
+    4: "truncated",
+    5: "camera_off_quarter",
+}
+
+
+def _normalize_native_episode(
+    e: dict,
+    wid: int,
+    default_copy: str,
+    backend: str,
+    version: int,
+    action_repeat: int = 1,
+) -> dict:
+    """Ensure a NativeVecEnv/collect_rollout episode dict matches train_m2.handle_episode."""
+    if "ret" in e and "end" in e and "terms" in e and "sr_ms_end" in e:
+        out = dict(e)
+        out.setdefault("wid", wid)
+        out.setdefault("copy", default_copy)
+        out.setdefault("backend", backend)
+        out.setdefault("version_start", version)
+        out.setdefault("start_sr_ms", 0.0)
+        out.setdefault("s_start", None)
+        out.setdefault("s_end", out.get("s"))
+        out.setdefault("jumps", 0)
+        out.setdefault("actions", [])
+        return out
+    end_s = e.get("end") or _NATIVE_END_NAMES.get(int(e.get("end_code", 0)), "truncated")
+    fin = bool(e.get("finish", end_s == "LevelFinish"))
+    sec_start = int(e.get("start_sector", 1) or 1)
+    sec_end = int(e.get("end_sector", e.get("sector") or sec_start) or sec_start)
+    max_sec = int(e.get("max_sector", max(sec_end, sec_start)))
+    steps = int(e.get("steps", e.get("ep_steps", 0)))
+    return {
+        "wid": wid,
+        "copy": e.get("copy", default_copy),
+        "backend": backend,
+        "kind": e.get("kind", "tas"),
+        "start_frame": int(e.get("start_frame", 0)),
+        "start_sector": sec_start,
+        "end_sector": sec_end,
+        "max_sector": max_sec,
+        "start_sr_ms": float(e.get("start_sr_ms", 0.0)),
+        "sr_ms_end": float(e.get("sr_ms_end", e.get("sr_ms") or 0.0)),
+        "s_start": e.get("s_start"),
+        "s_end": e.get("s_end", e.get("s")),
+        "end": end_s,
+        "finish": fin,
+        "success_cp": bool(e.get("success_cp", fin or max_sec > sec_start)),
+        "ret": float(e.get("ret", e.get("ep_ret", 0.0))),
+        "steps": steps,
+        "frames": int(e.get("frames", steps * max(int(action_repeat), 1))),
+        "terms": e.get("terms") or {},
+        "jumps": int(e.get("jumps", 0)),
+        "actions": e.get("actions", []),
+        "version_start": int(e.get("version_start", version)),
+    }
+
+
 class NativeRolloutWorker:
     """Multi-env C++ SHM + BatchedCudaPolicy rollout collector emitting #231 pinned batch schema."""
 
     def __init__(self, spec: WorkerSpec, ctrl_q, data_q):
+        import torch
         from .ppo import ActorCritic
         from ..vecenv import BatchedCudaPolicy, NativeVecEnv
 
+        _limit_blas_threads(1)
         self.spec = spec
         self.ctrl_q = ctrl_q
         self.data_q = data_q
-        self.version = 0
-        self.temperature = 1.0
+        self.version = int(spec.extra.get("version", 0))
+        self.temperature = float(spec.extra.get("temperature", 1.0))
         self.stop = False
+        self._worker_uid = str(spec.extra.get("worker_uid") or uuid.uuid4().hex[:16])
         self._chunk_seq = 0
         self.env = None
+        self.curriculum_state = None
+        self.errors: list = []
+        self.pending_runs: list = []
 
         n_envs = int(spec.extra.get("n_envs", 8))
-        copies = spec.extra.get("copies")
-        affinity_mask = spec.extra.get("affinity_mask")
-        use_shm = bool(spec.extra.get("use_shm", True))
+        self._env_ep_ids = [1 + i for i in range(n_envs)]
+        self._next_ep_id = n_envs + 1
+
+        venv_factory = spec.extra.get("venv_factory")
+        if venv_factory is not None:
+            self.venv = venv_factory(spec)
+        else:
+            copies = spec.extra.get("copies")
+            affinity_mask = spec.extra.get("affinity_mask")
+            use_shm = bool(spec.extra.get("use_shm", True))
+            hl_cfg = getattr(spec.env, "headless", None)
+            hl_dict = hl_cfg if isinstance(hl_cfg, dict) else {}
+            hl_binary = spec.extra.get("hl_binary") or hl_dict.get("binary")
+            hl_root = spec.extra.get("hl_root") or hl_dict.get("root")
+            ball_order = spec.extra.get("ball_order") or hl_dict.get("ball_order")
+
+            nv_kwargs = {
+                "n": n_envs,
+                "copies": copies,
+                "use_shm": use_shm,
+                "seed": spec.seed,
+                "run_root": spec.extra.get("run_root"),
+                "hl_binary": hl_binary,
+                "hl_root": hl_root,
+                "affinity_mask": affinity_mask,
+                "starts_pack_path": spec.extra.get("starts_pack_path"),
+                "starts_pack_sha256": spec.extra.get("starts_pack_sha256", ""),
+                "start_frames": spec.extra.get("start_frames"),
+                "reward_config": getattr(spec, "reward", None) or getattr(spec.env, "reward", None),
+                "zone_wall": spec.extra.get("zone_wall"),
+                "stall_hard_limit": int(spec.extra.get("stall_hard_limit", 0)),
+                "stall_window": int(spec.extra.get("stall_window", 0)),
+                "stall_progress": float(spec.extra.get("stall_progress", 1.0)),
+                "conformal_geo": spec.extra.get("conformal_geo"),
+            }
+            nv_params = inspect.signature(NativeVecEnv.__init__).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in nv_params.values())
+            if has_varkw or "worker_spec" in nv_params:
+                nv_kwargs["worker_spec"] = spec
+            if ball_order is not None and (has_varkw or "ball_order" in nv_params):
+                nv_kwargs["ball_order"] = ball_order
+            self.venv = NativeVecEnv(spec.env, **nv_kwargs)
+
         device = spec.extra.get("policy_device") or os.environ.get("BALLRAIN_POLICY_DEVICE")
-
-        self.venv = NativeVecEnv(
-            spec.env,
-            n=n_envs,
-            copies=copies,
-            use_shm=use_shm,
-            seed=spec.seed,
-            run_root=spec.extra.get("run_root"),
-            hl_binary=spec.extra.get("hl_binary"),
-            hl_root=spec.extra.get("hl_root"),
-            affinity_mask=affinity_mask,
-            starts_pack_path=spec.extra.get("starts_pack_path"),
-            starts_pack_sha256=spec.extra.get("starts_pack_sha256", ""),
-            start_frames=spec.extra.get("start_frames"),
-            reward_config=getattr(spec, "reward", None) or getattr(spec.env, "reward", None),
-            zone_wall=spec.extra.get("zone_wall"),
-            stall_hard_limit=int(spec.extra.get("stall_hard_limit", 0)),
-            stall_window=int(spec.extra.get("stall_window", 0)),
-            stall_progress=float(spec.extra.get("stall_progress", 1.0)),
-            conformal_geo=spec.extra.get("conformal_geo"),
-        )
         n_obs = self.venv.obs_size
-        model = ActorCritic(n_obs, self.venv.single_action_space.n, spec.hidden, spec.activation, spec.actor_heads)
-        self.policy = BatchedCudaPolicy(model, device=device)
+        n_act = int(getattr(getattr(self.venv, "single_action_space", None), "n", 9))
+        model = ActorCritic(n_obs, n_act, spec.hidden, spec.activation, spec.actor_heads)
+        if spec.extra.get("model") is not None:
+            model.load_state_dict({k: torch.as_tensor(v) for k, v in spec.extra["model"].items()})
+        self.policy = BatchedCudaPolicy(
+            model,
+            rms=spec.extra.get("rms"),
+            device=device,
+            use_cudagraph=bool(spec.extra.get("use_cudagraph", True)),
+        )
 
-    def _drain(self):
-        while not self.ctrl_q.empty():
-            m = self.ctrl_q.get_nowait()
-            kind = m.get("type")
-            if kind == "stop":
-                self.stop = True
-            elif kind == "weights":
-                self.policy.load_state_dict(m["state_dict"])
-                if m.get("rms") is not None:
-                    self.policy.set_rms(m["rms"])
-                self.version = int(m.get("version", self.version))
-                self.temperature = float(m.get("temperature", self.temperature))
-            elif kind == "starts":
-                if m.get("start_frames") is not None:
-                    self.venv.set_start_frames(list(m["start_frames"]))
+    def _apply(self, m: dict):
+        if not isinstance(m, dict):
+            return
+        kind = m.get("type")
+        if m.get("cmd") == "stop" or kind == "stop":
+            self.stop = True
+            return
+        sd_in = m["model"] if "model" in m else m.get("state_dict")
+        if sd_in is not None:
+            import torch
+            dev = getattr(self.policy, "device", None)
+            sd = {k: (v if torch.is_tensor(v) else torch.as_tensor(v, device=dev)) for k, v in sd_in.items()}
+            self.policy.load_state_dict(sd)
+        if m.get("rms") is not None:
+            self.policy.set_rms(m["rms"])
+        if "version" in m and m["version"] is not None:
+            self.version = int(m["version"])
+            if hasattr(self.venv, "set_version"):
+                self.venv.set_version(self.version)
+        if "temperature" in m and m["temperature"] is not None:
+            self.temperature = float(m["temperature"])
+        if m.get("curriculum") is not None:
+            cu_state = dict(m["curriculum"])
+            env_cfg = getattr(self.spec, "env", None)
+            if env_cfg is not None:
+                for attr in (
+                    "rehearse_starts",
+                    "rehearse_always",
+                    "p_rehearse",
+                    "rehearse_behind_frontier",
+                    "rest_starts",
+                    "p_rest",
+                ):
+                    val = getattr(env_cfg, attr, None)
+                    if val is not None and attr not in cu_state:
+                        cu_state[attr] = val
+            self.curriculum_state = cu_state
+            if hasattr(self.venv, "set_start_state"):
+                self.venv.set_start_state(cu_state)
+            elif hasattr(self.venv, "set_curriculum"):
+                self.venv.set_curriculum(cu_state)
+            elif cu_state.get("bin_fail") is not None and hasattr(self.venv, "set_bin_fail"):
+                self.venv.set_bin_fail(cu_state["bin_fail"])
+        if m.get("start_frames") is not None and hasattr(self.venv, "set_start_frames"):
+            self.venv.set_start_frames(list(m["start_frames"]))
+        if m.get("bin_fail") is not None and hasattr(self.venv, "set_bin_fail"):
+            self.venv.set_bin_fail(m["bin_fail"])
+
+    def _drain(self, block: bool = False):
+        try:
+            if block:
+                while not self.stop:
+                    try:
+                        self._apply(self.ctrl_q.get(timeout=5.0))
+                        break
+                    except queue.Empty:
+                        if not Worker.parent_alive():
+                            self.stop = True
+                            return
+            while not self.stop:
+                self._apply(self.ctrl_q.get_nowait())
+        except queue.Empty:
+            pass
+
+    def _build_fallback_chunks(self, batch: dict, norm_eps: list[dict], version: int) -> list[dict]:
+        sp = self.spec
+        raw_clens = batch.get("chunk_lens")
+        clens = [int(x) for x in raw_clens] if raw_clens is not None else [len(batch["rewards"])]
+        n_envs = len(clens)
+        copy_names = sp.extra.get("copy_names")
+        term_arr = np.asarray(batch["terminated"], dtype=bool)
+        trunc_arr = np.asarray(batch["truncated"], dtype=bool)
+        ep_flat = np.asarray(batch["episode_id"]) if batch.get("episode_id") is not None else None
+        fin_flat = np.asarray(batch["finished"], dtype=bool) if batch.get("finished") is not None else None
+        ep_reason_map = {
+            (int(e["env"]), int(e["step"])): e["end"]
+            for e in norm_eps
+            if "env" in e and "step" in e and "end" in e
+        }
+        chunks = []
+        off = 0
+        for i in range(n_envs):
+            T_c = clens[i]
+            end = off + T_c
+            copy_i = copy_names[i] if (copy_names and i < len(copy_names)) else f"{sp.copy}-{i:02d}"
+            t_i = term_arr[off:end]
+            tr_i = trunc_arr[off:end]
+            done_i = t_i | tr_i
+            if ep_flat is not None:
+                ep_ids_i = ep_flat[off:end]
+            else:
+                ep_ids_i = np.empty(T_c, dtype=np.int64)
+                cur = self._env_ep_ids[i]
+                for t in range(T_c):
+                    ep_ids_i[t] = cur
+                    if done_i[t]:
+                        cur = self._next_ep_id
+                        self._next_ep_id += 1
+                self._env_ep_ids[i] = cur
+            end_reasons_i = {}
+            for t_loc in np.flatnonzero(done_i).tolist():
+                if (i, t_loc) in ep_reason_map:
+                    end_reasons_i[t_loc] = ep_reason_map[(i, t_loc)]
+                elif fin_flat is not None and bool(fin_flat[off + t_loc]):
+                    end_reasons_i[t_loc] = "LevelFinish"
+                elif bool(t_i[t_loc]):
+                    end_reasons_i[t_loc] = "BallOff"
+                else:
+                    end_reasons_i[t_loc] = "truncated"
+            chunks.append({
+                "len": T_c,
+                "wid": sp.wid,
+                "copy": copy_i,
+                "worker_uid": self._worker_uid,
+                "chunk_seq": self._chunk_seq,
+                "episode_id": ep_ids_i,
+                "end_reasons": end_reasons_i,
+            })
+            off = end
+        return chunks
 
     def run(self):
-        from ..vecenv import collect_rollout
+        collect_fn = self.spec.extra.get("collect_fn")
+        if collect_fn is None:
+            from ..vecenv import collect_rollout as collect_fn
 
         sp = self.spec
         T = int(sp.chunk)
-        obs_cur = None
+        cr_params = inspect.signature(collect_fn).parameters
+        cr_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cr_params.values())
+        accept_wid = cr_varkw or "wid" in cr_params
+        accept_ver = cr_varkw or "version" in cr_params
+        copy_names = sp.extra.get("copy_names")
+        action_repeat = int(getattr(sp.env, "action_repeat", 1) or 1)
+        backend = getattr(self.venv, "backend", "shm")
+
+        def _extract_runs(ev) -> list:
+            if isinstance(ev, tuple) and len(ev) == 2:
+                return list(ev[1] or ())
+            if isinstance(ev, dict):
+                return list(ev.get("runs") or ())
+            return []
+
+        final_runs: list = []
         try:
-            obs_cur, _ = self.venv.reset_into()
-            obs_cur = obs_cur.copy()
-            while not self.stop:
-                self._drain()
-                if self.stop:
-                    break
-                t0 = time.perf_counter()
-                batch, obs_cur = collect_rollout(
-                    self.venv, self.policy, T, obs0=obs_cur, temperature=self.temperature,
-                )
-                self._chunk_seq += 1
-                batch.update(
-                    wid=sp.wid,
-                    copy=sp.copy,
-                    version=self.version,
-                    backend=self.venv.backend,
-                    chunk_seq=self._chunk_seq,
-                    t_chunk=time.perf_counter() - t0,
-                    t_reset=0.0,
-                    errors=[],
-                )
-                self.data_q.put(batch)
-                self._drain()
+            self._drain(block=True)
+            if not self.stop:
+                if hasattr(self.venv, "reset_into"):
+                    obs_cur, _ = self.venv.reset_into()
+                    obs_cur = obs_cur.copy()
+                else:
+                    obs_cur, _ = self.venv.reset()
+                while not self.stop:
+                    self._drain()
+                    if self.stop:
+                        break
+                    version = self.version
+                    t0 = time.perf_counter()
+                    cr_kw = {"obs0": obs_cur, "temperature": self.temperature}
+                    if accept_wid:
+                        cr_kw["wid"] = sp.wid
+                    if accept_ver:
+                        cr_kw["version"] = version
+                    batch, obs_cur = collect_fn(self.venv, self.policy, T, **cr_kw)
+                    self._chunk_seq += 1
+                    raw_eps = batch.get("episodes") or ()
+                    norm_eps = []
+                    for e in raw_eps:
+                        env_i = int(e.get("env", 0))
+                        c_i = copy_names[env_i] if (copy_names and env_i < len(copy_names)) else f"{sp.copy}-{env_i:02d}"
+                        norm_eps.append(_normalize_native_episode(e, sp.wid, c_i, backend, version, action_repeat))
+                    batch["episodes"] = norm_eps
+                    if "chunks" not in batch or batch["chunks"] is None:
+                        batch["chunks"] = self._build_fallback_chunks(batch, norm_eps, version)
+                    batch.setdefault("obs", None)
+                    batch.setdefault("runs", [])
+                    batch.setdefault("errors", [])
+                    batch.update(
+                        wid=sp.wid,
+                        copy=sp.copy,
+                        version=version,
+                        backend=backend,
+                        worker_uid=self._worker_uid,
+                        chunk_seq=self._chunk_seq,
+                        t_chunk=time.perf_counter() - t0,
+                        t_reset=0.0,
+                    )
+                    self.data_q.put(batch)
+                    self._drain()
+                    if not Worker.parent_alive():
+                        self.stop = True
         finally:
-            self.venv.close()
-        self.data_q.put({"wid": sp.wid, "closed": True, "runs": [], "errors": []})
+            if hasattr(self.venv, "stop"):
+                try:
+                    self.venv.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            if hasattr(self.venv, "drain_events"):
+                try:
+                    final_runs.extend(_extract_runs(self.venv.drain_events()))
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                close_ret = self.venv.close()
+                if close_ret is not None:
+                    final_runs.extend(_extract_runs(close_ret))
+            finally:
+                if hasattr(self.venv, "drain_events"):
+                    try:
+                        final_runs.extend(_extract_runs(self.venv.drain_events()))
+                    except Exception:  # noqa: BLE001
+                        pass
+        if not Worker.parent_alive():
+            self.data_q.cancel_join_thread()
+            return
+        self.data_q.put({"wid": sp.wid, "closed": True, "runs": final_runs, "errors": self.errors})
 
 
 def worker_main(spec: WorkerSpec, ctrl_q, data_q):
     use_native = bool(spec.extra.get("native_vecenv") or os.environ.get("BALLRAIN_NATIVE_VECENV") == "1")
     if use_native:
+        has_factory = spec.extra.get("venv_factory") is not None
         from ..vecenv import native_available
-        if native_available():
+        if has_factory or native_available():
             nw = None
             try:
                 nw = NativeRolloutWorker(spec, ctrl_q, data_q)
@@ -1354,6 +1618,9 @@ def worker_main(spec: WorkerSpec, ctrl_q, data_q):
                     except Exception:  # noqa: BLE001
                         pass
                 return
+        if spec.extra.get("strict_native"):
+            data_q.put({"wid": spec.wid, "fatal": "RuntimeError: ballrain_vecenv shared library not available"})
+            return
 
     w = None
     try:
