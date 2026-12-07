@@ -912,7 +912,7 @@ class BrShmSlotChannel:
                 return memoryview(raw)
             if resp_type == BR_STATE:
                 self._u32_resp_ack_seq.value = seq
-                if self.state in (P.ModState.DONE, P.ModState.ERROR):
+                if self.state in (P.ModState.ENDED, P.ModState.ERROR):
                     return None
                 continue
             self._u32_resp_ack_seq.value = seq
@@ -944,4 +944,91 @@ class BrShmSlotChannel:
         self._u32_resp_seq = None
         self._u32_resp_waiters = None
         self._u32_agent_flags = None
+
+
+class ShmHeadlessChannel:
+    """Drop-in replacement for SocketChannel backed by 1-slot BrShmMapping."""
+
+    env_var = "BALLRAIN_SOCK"
+
+    def __init__(self, map_name: str, slot_stride: int = BR_SHM_DEFAULT_SLOT_STRIDE):
+        self.mapping = BrShmMapping(map_name, num_slots=1, slot_stride=slot_stride)
+        try:
+            self.slot = BrShmSlotChannel(self.mapping, 0)
+        except Exception:
+            self.mapping.close()
+            raise
+        self.name = self.slot.name
+        self.last_mod_seq = 0
+        self.py_seq = 0
+        self._hdr = {
+            "magic": 0,
+            "version": P.PROTOCOL_VERSION,
+            "size": 0,
+            "obs_off": 0,
+            "obs_cap": 0,
+            "act_off": 0,
+            "act_cap": 0,
+            "mod_seq": 0,
+            "py_seq": 0,
+            "mod_state": P.ModState.INIT,
+            "end_reason": 0,
+            "mod_pid": 0,
+            "py_pid": os.getpid(),
+            "frames_done": 0,
+            "last_error": 0,
+            "obs_versions": 0,
+            "mod_version": "",
+        }
+
+    @property
+    def max_action_frames(self) -> int:
+        return SOCKET_MAX_ACTION_FRAMES
+
+    def header(self) -> dict:
+        return dict(self._hdr)
+
+    def _sync_hdr(self) -> None:
+        h = self._hdr
+        h["mod_state"] = self.slot.state
+        h["end_reason"] = self.slot.end_reason
+        h["frames_done"] = self.slot.frames_done
+        h["last_error"] = self.slot.last_error
+        h["mod_seq"] = self.slot.mod_seq
+        self.last_mod_seq = self.slot.mod_seq
+
+    def wait_hello(self, timeout_s: float, process_handle=None) -> dict:
+        pid, vers, ver = self.slot.wait_hello(timeout_s=timeout_s)
+        self._sync_hdr()
+        self._hdr.update(mod_pid=pid, obs_versions=vers, mod_version=ver)
+        if self._hdr["mod_state"] == P.ModState.ERROR:
+            raise TransportError(f"game refused to run (last_error {self._hdr['last_error']}, see its log)")
+        return self.header()
+
+    def wait_obs(self, timeout_s: float | None, process_handle=None, poll_s: float = 0.25,
+                 final_grace_s: float = 2.0) -> bytes | None:
+        raw = self.slot.wait_obs(timeout_s=timeout_s)
+        self._sync_hdr()
+        if raw is None:
+            if self._hdr["mod_state"] in (P.ModState.ENDED, P.ModState.ERROR):
+                return None
+            raise PeerGone("game process closed the SHM channel")
+        return bytes(raw[OBS_HDR.size:])
+
+    def send_action(self, action: P.Action) -> int:
+        n = len(action.frames)
+        if n > self.max_action_frames:
+            raise ValueError(f"{n} frames exceed {self.max_action_frames}")
+        if action.repeat < 1:
+            raise ValueError("repeat must be >= 1")
+        self.slot.send_action(action)
+        self.py_seq = self.slot.py_seq
+        self._hdr["py_seq"] = self.py_seq
+        return self.py_seq
+
+    def close(self) -> None:
+        try:
+            self.slot.close()
+        finally:
+            self.mapping.close()
 

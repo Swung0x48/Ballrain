@@ -337,14 +337,15 @@ def conformal_disabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
-def _geom_cache_key(tracker: GameTracker) -> str:
+def _geom_cache_key(tracker: GameTracker, *, conformal: bool | None = None) -> str:
     """Exact content key for LevelGeometry: hashes GEOM_CACHE_VERSION, walkable/weld/grid/conformal constants,
     and every static entity's owner CK ID, rail membership, and float64 meshes in builder order."""
     import hashlib
     import struct
     lvl = tracker.level
     h = hashlib.sha256()
-    conf_flag = 0 if conformal_disabled() else 1
+    use_conf = (not conformal_disabled()) if conformal is None else bool(conformal)
+    conf_flag = 1 if use_conf else 0
     h.update(f"geom-v{GEOM_CACHE_VERSION}|up={G.UP_WALKABLE!r}|weld={G.WELD!r}|cell={G.RAY_CELL!r}|conformal={conf_flag}|".encode())
     for ck in lvl.static_entities():
         is_rail = 1 if lvl.in_group(ck, G_RAILS) else 0
@@ -365,7 +366,8 @@ def _geom_cache_key(tracker: GameTracker) -> str:
 class LevelGeometry:
     """Static collision triangles (stoppers excluded), walkable boundary edges, rail triangles."""
 
-    def __init__(self, tracker: GameTracker):
+    def __init__(self, tracker: GameTracker, *, conformal: bool | None = None):
+        use_conf = (not conformal_disabled()) if conformal is None else bool(conformal)
         lvl = tracker.level
         items, rail_items = [], []
         for ck in lvl.static_entities():
@@ -380,7 +382,7 @@ class LevelGeometry:
         self._rail_owners = np.asarray(rail_owners, np.int64)
         self._raw_tri_count = raw_count
 
-        if not conformal_disabled() and raw_count > 0:
+        if use_conf and raw_count > 0:
             from .conformal import conformal_merge_mesh
             is_rail = np.isin(raw_tris.owner, self._rail_owners) if len(self._rail_owners) else np.zeros(raw_count, bool)
             cm = conformal_merge_mesh(raw_tris, group_ids=is_rail)
@@ -668,20 +670,21 @@ _KEY_OF: dict = {}  # (id(LevelData), version) -> (LevelData, geom_cache_key, st
 
 
 def level_geometry(tracker: GameTracker, cache_size: int = 4, cache_dir=None,
-                   min_tris: int = _GEOM_MMAP_MIN_TRIS) -> LevelGeometry:
+                   min_tris: int = _GEOM_MMAP_MIN_TRIS, *, conformal: bool | None = None) -> LevelGeometry:
     import os
     from pathlib import Path
     from .mmapcache import get_or_build_mmap, mmap_disabled
 
     lvl = tracker.level
-    vk = (id(lvl), lvl.version, not conformal_disabled())
+    use_conf = (not conformal_disabled()) if conformal is None else bool(conformal)
+    vk = (id(lvl), lvl.version, use_conf)
     hit = _KEY_OF.get(vk)
     # the entry holds the object itself: a freed LevelData's id can be reused by a new one with the same version,
     # and an id-only key would then hand back the old level's content key (and its geometry)
     if hit is not None and hit[0] is lvl:
         gkey, skey = hit[1], hit[2]
     else:
-        gkey = _geom_cache_key(tracker)
+        gkey = _geom_cache_key(tracker, conformal=use_conf)
         skey = lvl.static_key()
         if len(_KEY_OF) > 16:
             _KEY_OF.clear()
@@ -702,7 +705,7 @@ def level_geometry(tracker: GameTracker, cache_size: int = 4, cache_dir=None,
             stashed: list[LevelGeometry] = []
 
             def _builder():
-                built = LevelGeometry(tracker)
+                built = LevelGeometry(tracker, conformal=use_conf)
                 stashed.append(built)
                 if built._raw_tri_count < min_tris:
                     return None, None  # tiny level: keep writeable in-memory, skip disk cache
@@ -714,9 +717,9 @@ def level_geometry(tracker: GameTracker, cache_size: int = 4, cache_dir=None,
                 if g is None:
                     bundle.close()
             if g is None:
-                g = stashed[-1] if stashed else LevelGeometry(tracker)
+                g = stashed[-1] if stashed else LevelGeometry(tracker, conformal=use_conf)
         else:
-            g = LevelGeometry(tracker)
+            g = LevelGeometry(tracker, conformal=use_conf)
         _GEOM_CACHE[ck] = g
         while len(_GEOM_CACHE) > cache_size:
             _GEOM_CACHE.popitem(last=False)

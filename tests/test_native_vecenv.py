@@ -667,3 +667,39 @@ def test_native_vecenv_live_rollout_and_worker(tmp_path):
         ctrl_q.put({"type": "stop"})
         th.join(timeout=15.0)
         assert not th.is_alive()
+
+
+def test_headless_launcher_shm_channel_roundtrip(tmp_path):
+    hl_bin = os.environ.get("BALLRAIN_HL_BIN")
+    hl_root = os.environ.get("BALLRAIN_HL_ROOT")
+    if not (hl_bin and hl_root and Path(hl_bin).is_file() and Path(hl_root).is_dir()):
+        pytest.skip("BALLRAIN_HL_BIN / BALLRAIN_HL_ROOT not set")
+
+    from ballrain.env import BallanceEnv
+    from ballrain.headless import HeadlessConfig, HeadlessLauncher
+    from ballrain.transport import ShmHeadlessChannel
+
+    fcfg = FX.FeatureConfig(version="f8", camera="world", path_source="checkpoints", hs_block=False)
+    ecfg = EnvConfig(level=1, backend="headless", action_repeat=2, world_actions=True, features=fcfg, out_root=str(tmp_path), copy="shm-test")
+    hl_cfg = HeadlessConfig(binary=hl_bin, root=hl_root, socket="shm")
+    launcher = HeadlessLauncher(hl_cfg)
+    chan = launcher.make_channel(ecfg)
+    try:
+        assert isinstance(chan, ShmHeadlessChannel)
+        assert chan.name.startswith("shm:br_hl_")
+    finally:
+        chan.close()
+
+    env = BallanceEnv(ecfg, launcher=launcher)
+    try:
+        obs, info = env.reset()
+        assert obs.shape == (FX.layout_size(fcfg),)
+        assert np.isfinite(obs).all()
+        assert env.session.chan.name.startswith("shm:br_hl_")
+        for a in (0, 1, 1, 2):
+            obs, rew, term, trunc, info = env.step(a)
+            assert np.isfinite(obs).all()
+            if term or trunc:
+                break
+    finally:
+        env.close()

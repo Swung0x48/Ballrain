@@ -2693,7 +2693,7 @@ class FastReach:
             fr = cls.load(path, expected_key=key)
             if fr.info.get("key") == key:
                 return fr
-        geo = level_geometry(tracker)
+        geo = level_geometry(tracker, conformal=False)
         fr = cls.build(geo.tris, geo.rails, lvl.depth, ub, verbose=verbose, fans=fan_boxes(lvl))
         fr.info["key"] = key
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -2810,7 +2810,7 @@ class FastReach:
         other ids and so another id order), and a key hashed in id order would differ with identical geometry.
         Returns (A, B, C (n, 3) float64, owner rank (n,) int64, is_rail (n,) bool)."""
         from .features import level_geometry
-        geo = level_geometry(tracker)
+        geo = level_geometry(tracker, conformal=False)
         lvl = tracker.level
         T = geo.tris
         X = np.c_[np.asarray(T.A, np.float64), np.asarray(T.B, np.float64), np.asarray(T.C, np.float64)]

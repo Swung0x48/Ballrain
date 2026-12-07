@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -331,7 +332,9 @@ const ReachBlock::LevelState &ReachBlock::level_state(const GameTracker &t, cons
     if (state_tracker_ != t.serial || state_version_ != t.level.version || state_level_no_ != t.level_no ||
         state_.key.empty()) {
         state_ = LevelState{};
-        CanonicalGeometry base_geom = canonical_geometry(t, geo);
+        std::optional<LevelGeometry> raw_geo;
+        const LevelGeometry &reach_geo = (geo.key == 0) ? raw_geo.emplace(t) : geo;
+        CanonicalGeometry base_geom = canonical_geometry(t, reach_geo);
         state_.key = reach_fields_key(t, base_geom);
         state_.zones = reach_zone_boxes(t.level);
         for (int k = 0; k < 3; ++k) state_.mech_keys[k] = state_.key;

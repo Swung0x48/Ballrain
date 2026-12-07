@@ -1326,9 +1326,28 @@ def main(argv=None) -> int:
     gpusim_env = None
     vecenv_pool = None
     if a.gpusim:
-        from ballrain.gpusim import GPUSimVecEnv
-        gpusim_env = GPUSimVecEnv(env_cfg, batch_steps=a.batch_steps, seed=a.seed, device=dev)
-        log.msg(f"run {a.run}: gpusim Track B engine, obs {n_obs}, seed {a.seed}, frontier {cu.frontier}, device {a.device}")
+        from ballrain.gpusim import GPUSimConfig, GPUSimVecEnv
+        from ballrain.path import resolve_path_dir
+
+        gpusim_envs = min(8192, max(1, a.batch_steps // 4))
+        gpusim_T = max(1, a.batch_steps // gpusim_envs)
+        rew_src = env_cfg.reward or {}
+        rw = (lambda k, d: rew_src.get(k, d) if isinstance(rew_src, dict) else getattr(rew_src, k, d))
+        gcfg = GPUSimConfig(
+            num_envs=gpusim_envs,
+            action_repeat=a.action_repeat,
+            seed=a.seed,
+            device=str(dev),
+            time_weight=float(rw("time_weight", GPUSimConfig.time_weight)),
+            finish_bonus=float(rw("finish_bonus", GPUSimConfig.finish_bonus)),
+            death_penalty=float(rw("death_penalty", GPUSimConfig.death_penalty)),
+            death_refund=float(rw("death_refund", GPUSimConfig.death_refund)),
+            pickup_weight=float(rw("pickup_weight", GPUSimConfig.pickup_weight)),
+        )
+        g_path_dir = str(resolve_path_dir(env_cfg.features.path_dir)) if env_cfg.features.path_dir else None
+        gpusim_env = GPUSimVecEnv(gcfg, path_dir=g_path_dir)
+        log.msg(f"run {a.run}: gpusim Track B engine ({gpusim_envs} envs x {gpusim_T} steps), obs {n_obs}, "
+                f"seed {a.seed}, frontier {cu.frontier}, device {a.device}")
     elif a.vecenv:
         from ballrain import vecenv as _vecenv_mod
         vec_cls = getattr(_vecenv_mod, "SHMVecEnv", getattr(_vecenv_mod, "VecEnv", None))
@@ -1998,13 +2017,13 @@ def main(argv=None) -> int:
                 if (run_dir / "STOP").is_file():
                     stop = True
                     break
-                gpu_rollout = (gpusim_env.rollout(model, rms.state_dict(), a.batch_steps)
+                gpu_rollout = (gpusim_env.rollout(model, gpusim_T, rms=rms.state_dict())
                                if hasattr(gpusim_env, "rollout") else gpusim_env.collect(a.batch_steps))
                 for e in gpu_rollout.get("episodes", ()):
                     handle_episode(e)
                 for r in gpu_rollout.get("runs", ()):
                     handle_run(r)
-                counters["frames"] += int(gpu_rollout.get("frames", 0))
+                counters["frames"] += int(gpu_rollout.get("frames", int(gpu_rollout["actions"].numel()) * int(a.action_repeat)))
                 n = int(gpu_rollout["actions"].numel())
             elif vecenv_pool is not None:
                 if (run_dir / "STOP").is_file():

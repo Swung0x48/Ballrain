@@ -21,6 +21,7 @@ parse_ball_order and docs/headless.md.
 from __future__ import annotations
 
 import os
+import itertools
 import random
 import re
 import subprocess
@@ -29,7 +30,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .transport import SocketChannel
+from .transport import ShmHeadlessChannel, SocketChannel
+
+_SHM_COUNTER = itertools.count(1)
 
 BACKEND = "headless"
 
@@ -224,8 +227,10 @@ class HeadlessLauncher:
         if not c.root or not (Path(c.root) / "base.cmo").is_file():
             raise FileNotFoundError(f"no base.cmo in the game root {c.root!r} (HeadlessConfig.root / BALLRAIN_HL_ROOT)")
 
-    def make_channel(self, session_cfg) -> SocketChannel:
+    def make_channel(self, session_cfg):
         kind = self.cfg.socket or None
+        if kind == "shm":
+            return ShmHeadlessChannel(f"br_hl_{os.getpid()}_{next(_SHM_COUNTER)}")
         return SocketChannel(kind, host=self.cfg.host, port=self.cfg.port)
 
     def arguments(self) -> list[str]:

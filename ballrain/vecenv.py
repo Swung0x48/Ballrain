@@ -296,11 +296,7 @@ def _conformal_arrays_from_geo(geo):
         rail_owner = np.ascontiguousarray(r.owner, dtype=np.int64)
         edge_s0 = np.ascontiguousarray(e.S0, dtype=np.float64)
         edge_s1 = np.ascontiguousarray(e.S1, dtype=np.float64)
-    raw_key = getattr(geo, "key", 0)
-    if isinstance(raw_key, str):
-        key = int(raw_key[:16], 16) if raw_key else 0
-    else:
-        key = int(raw_key) & 0xFFFFFFFFFFFFFFFF
+    key = 0
     return (tri_a, tri_b, tri_c, tri_owner, rail_a, rail_b, rail_c, rail_owner, edge_s0, edge_s1, key)
 
 
@@ -927,3 +923,70 @@ def collect_rollout(
         "runs": [],
     }
     return batch, venv.obs_buf.copy()
+
+
+class SHMVecEnv:
+    """Adapter around NativeVecEnv + BatchedCudaPolicy matching train_m2.py --vecenv."""
+
+    def __init__(
+        self,
+        env_cfg: EnvConfig,
+        *,
+        n_workers: int,
+        copy_offset: int = 0,
+        seed: int = 0,
+        chunk: int = 256,
+        hidden=(256, 256),
+        activation: str = "tanh",
+        actor_heads: str = "single",
+        device: str = "cuda",
+        use_shm: bool = True,
+        **kwargs,
+    ):
+        from .train.ppo import ActorCritic
+
+        self.venv = NativeVecEnv(env_cfg, n=int(n_workers), seed=int(seed), use_shm=use_shm, **kwargs)
+        self.model = ActorCritic(self.venv.obs_size, 9, tuple(hidden), activation, actor_heads)
+        use_cg = str(device).startswith("cuda")
+        self.policy = BatchedCudaPolicy(self.model, device=device, use_cudagraph=use_cg)
+        self._obs0 = None
+
+    def broadcast(self, msg: dict) -> None:
+        if "model" in msg and msg["model"] is not None:
+            import torch
+            sd = {k: (v if torch.is_tensor(v) else torch.as_tensor(v, device=self.policy.device))
+                  for k, v in msg["model"].items()}
+            self.policy.load_state_dict(sd)
+        if "rms" in msg and msg["rms"] is not None:
+            self.policy.set_rms(msg["rms"])
+
+    def collect(self, batch_steps: int) -> dict:
+        steps_per_env = max(1, (int(batch_steps) + self.venv.num_envs - 1) // self.venv.num_envs)
+        batch, self._obs0 = collect_rollout(self.venv, self.policy, steps_per_env, obs0=self._obs0)
+        end_names = {1: "LevelFinish", 2: "BallOff", 3: "stall", 4: "cap"}
+        episodes = []
+        for e in batch.get("episodes", ()):
+            code = int(e["end_code"])
+            is_fin = code == 1
+            sec = int(e["sector"])
+            episodes.append({
+                "kind": "level",
+                "start_frame": 0,
+                "start_sector": 1,
+                "end_sector": sec,
+                "sr_ms_end": float(e["sr_ms"] or 0.0),
+                "start_sr_ms": 0.0,
+                "s_start": 0.0,
+                "s_end": e["s"],
+                "terms": {},
+                "ret": e["ep_ret"],
+                "steps": e["ep_steps"],
+                "end": end_names.get(code, "Dead"),
+                "finish": is_fin,
+                "success_cp": is_fin or sec > 1,
+            })
+        batch["episodes"] = episodes
+        return batch
+
+    def close(self) -> None:
+        self.venv.close()
