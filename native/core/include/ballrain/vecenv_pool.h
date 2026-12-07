@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -83,6 +84,30 @@ struct VecEnvResetBuffers {
     int64_t *ep_id_out = nullptr;      // (N,) optional
 };
 
+struct VecEnvAsyncPollBuffers {
+    int32_t *slot_ids_out = nullptr;   // (N,)
+    uint8_t *has_step_out = nullptr;   // (N,)
+    uint8_t *has_obs_out = nullptr;    // (N,)
+    float *obs_out = nullptr;          // (N, n_obs) for rows with has_obs_out
+    float *trunc_obs_out = nullptr;    // (N, n_obs) for rows with has_step_out && trunc
+    float *rew_out = nullptr;          // (N,)
+    uint8_t *term_out = nullptr;       // (N,)
+    uint8_t *trunc_out = nullptr;      // (N,)
+    float *sr_out = nullptr;           // (N,)
+    float *s_out = nullptr;            // (N,)
+    int32_t *sector_out = nullptr;     // (N,)
+    int32_t *ball_type_out = nullptr;  // (N,)
+    int64_t *frames_out = nullptr;     // (N,)
+    double *ep_ret_out = nullptr;      // (N,)
+    int32_t *ep_steps_out = nullptr;   // (N,)
+    uint8_t *ep_end_out = nullptr;     // (N,)
+    uint8_t *new_proc_out = nullptr;   // (N,)
+    int64_t *ep_id_out = nullptr;      // (N,) step ep_id when has_step else next obs ep_id
+    int64_t *next_ep_id_out = nullptr; // (N,) next obs ep_id when has_obs
+    uint8_t *past_cp_out = nullptr;    // (N,)
+    int64_t *step_frames_out = nullptr; // (N,)
+};
+
 class VecEnvPool {
 public:
     explicit VecEnvPool(VecEnvConfig cfg);
@@ -105,10 +130,13 @@ public:
 
     void reset_all(const VecEnvResetBuffers &bufs, bool relaunch = true);
     void step_all(const VecEnvStepBuffers &bufs);
+    void async_start(bool relaunch = true);
+    int32_t async_poll(int32_t min_ready, int32_t coalesce_us, int32_t timeout_ms, const VecEnvAsyncPollBuffers &bufs);
+    void async_submit(int32_t count, const int32_t *slot_ids, const int32_t *actions);
     void close();
 
 private:
-    enum class Op : uint8_t { NONE = 0, RESET = 1, STEP = 2, STOP = 3 };
+    enum class Op : uint8_t { NONE = 0, RESET = 1, STEP = 2, STOP = 3, ASYNC_RESET = 4, ASYNC_STEP = 5 };
 
 public:
     struct WorkerSlot;
@@ -119,7 +147,15 @@ private:
     void ensure_env(int idx);
     void worker_reset(int idx);
     void worker_step(int idx);
+    void worker_async_reset(int idx);
+    void worker_async_step(int idx);
     void push_env_runs(int idx);
+
+    struct ReadyItem {
+        int idx = 0;
+        bool has_step = false;
+        bool has_obs = false;
+    };
 
     VecEnvConfig cfg_;
     int obs_size_ = 0;
@@ -141,10 +177,13 @@ private:
     std::vector<RunSummary> completed_runs_;
     std::vector<ActiveTag> started_tags_;
 
+    std::mutex ready_mu_;
+    std::condition_variable ready_cv_;
+    std::deque<ReadyItem> ready_q_;
+    std::atomic<bool> has_error_{false};
+
     std::mutex mu_;
-    std::condition_variable cv_work_;
     std::condition_variable cv_done_;
-    uint64_t epoch_ = 0;
     Op op_ = Op::NONE;
     bool reset_relaunch_ = true;
     VecEnvResetBuffers reset_bufs_{};

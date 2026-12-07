@@ -220,6 +220,17 @@ def _load_native_dll():
             _C_I64_P, _C_U8_P, _C_I64_P,
         ]
         lib.br_vecenv_step_ex.restype = ctypes.c_int32
+        lib.br_vecenv_async_start.argtypes = [_C_VOID_P, ctypes.c_int32]
+        lib.br_vecenv_async_start.restype = ctypes.c_int32
+        lib.br_vecenv_async_poll.argtypes = [
+            _C_VOID_P, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            _C_I32_P, _C_U8_P, _C_U8_P, _C_F32_P, _C_F32_P, _C_F32_P, _C_U8_P, _C_U8_P,
+            _C_F32_P, _C_F32_P, _C_I32_P, _C_I32_P, _C_I64_P, _C_F64_P, _C_I32_P, _C_U8_P,
+            _C_U8_P, _C_I64_P, _C_I64_P, _C_U8_P, _C_I64_P,
+        ]
+        lib.br_vecenv_async_poll.restype = ctypes.c_int32
+        lib.br_vecenv_async_submit.argtypes = [_C_VOID_P, ctypes.c_int32, _C_I32_P, _C_I32_P]
+        lib.br_vecenv_async_submit.restype = ctypes.c_int32
         lib.br_vecenv_drain_events.argtypes = [_C_VOID_P, _C_U32_P]
         lib.br_vecenv_drain_events.restype = _C_VOID_P
         lib.br_vecenv_close.argtypes = [_C_VOID_P]
@@ -713,6 +724,13 @@ class NativeVecEnv:
         self.ep_id_buf = np.empty((N,), dtype=np.int64)
         self.past_cp_buf = np.empty((N,), dtype=np.uint8)
         self.step_frames_buf = np.empty((N,), dtype=np.int64)
+        self.async_slot_ids_buf = np.empty((N,), dtype=np.int32)
+        self.async_has_step_buf = np.empty((N,), dtype=np.uint8)
+        self.async_has_obs_buf = np.empty((N,), dtype=np.uint8)
+        self.async_next_ep_id_buf = np.empty((N,), dtype=np.int64)
+        self.async_actions_buf = np.empty((N,), dtype=np.int32)
+        self.obs_buf.fill(0.0)
+        self.trunc_obs_buf.fill(0.0)
 
     def set_conformal_geometry(self, geo) -> None:
         ta, tb, tc, to, ra, rb, rc, ro, es0, es1, key = _conformal_arrays_from_geo(geo)
@@ -866,6 +884,57 @@ class NativeVecEnv:
             "new_process": self.new_proc_buf.astype(bool),
             "final_observation": self.trunc_obs_buf.copy(),
         }
+
+    def async_start(self, relaunch: bool = True) -> None:
+        if self._lib.br_vecenv_async_start(self._handle, 1 if relaunch else 0) < 0:
+            raise RuntimeError(_native_error(self._lib))
+
+    def async_poll(self, min_ready: int = 1, coalesce_us: int = 400, timeout_ms: int = 50) -> int:
+        rc = self._lib.br_vecenv_async_poll(
+            self._handle,
+            int(min_ready),
+            int(coalesce_us),
+            int(timeout_ms),
+            self.async_slot_ids_buf.ctypes.data_as(_C_I32_P),
+            self.async_has_step_buf.ctypes.data_as(_C_U8_P),
+            self.async_has_obs_buf.ctypes.data_as(_C_U8_P),
+            self.obs_buf.ctypes.data_as(_C_F32_P),
+            self.trunc_obs_buf.ctypes.data_as(_C_F32_P),
+            self.rew_buf.ctypes.data_as(_C_F32_P),
+            self.term_buf.ctypes.data_as(_C_U8_P),
+            self.trunc_buf.ctypes.data_as(_C_U8_P),
+            self.sr_buf.ctypes.data_as(_C_F32_P),
+            self.s_buf.ctypes.data_as(_C_F32_P),
+            self.sector_buf.ctypes.data_as(_C_I32_P),
+            self.ball_type_buf.ctypes.data_as(_C_I32_P),
+            self.frames_buf.ctypes.data_as(_C_I64_P),
+            self.ep_ret_buf.ctypes.data_as(_C_F64_P),
+            self.ep_steps_buf.ctypes.data_as(_C_I32_P),
+            self.ep_end_buf.ctypes.data_as(_C_U8_P),
+            self.new_proc_buf.ctypes.data_as(_C_U8_P),
+            self.ep_id_buf.ctypes.data_as(_C_I64_P),
+            self.async_next_ep_id_buf.ctypes.data_as(_C_I64_P),
+            self.past_cp_buf.ctypes.data_as(_C_U8_P),
+            self.step_frames_buf.ctypes.data_as(_C_I64_P),
+        )
+        if rc < 0:
+            raise RuntimeError(_native_error(self._lib))
+        return int(rc)
+
+    def async_submit(self, slot_ids, actions) -> None:
+        k = len(slot_ids)
+        if k <= 0:
+            return
+        s_arr = np.ascontiguousarray(slot_ids, dtype=np.int32)
+        a_arr = np.ascontiguousarray(actions, dtype=np.int32)
+        rc = self._lib.br_vecenv_async_submit(
+            self._handle,
+            int(k),
+            s_arr.ctypes.data_as(_C_I32_P),
+            a_arr.ctypes.data_as(_C_I32_P),
+        )
+        if rc < 0:
+            raise RuntimeError(_native_error(self._lib))
 
     def close(self) -> None:
         h = getattr(self, "_handle", None)
@@ -1063,6 +1132,18 @@ class BatchedCudaPolicy:
     def value_batch(self, raw_obs) -> np.ndarray:
         out_np, _ = self._run_batch(raw_obs, temperature=1.0, greedy=True)
         return out_np[2].copy()
+
+    def act_padded(self, raw_obs, k: int, temperature: float = 1.0, greedy: bool = False):
+        if not self.use_cudagraph:
+            return self.act_batch(raw_obs[:k], temperature=temperature, greedy=greedy)
+        out_np, _ = self._run_batch(raw_obs, temperature=temperature, greedy=greedy)
+        return out_np[0, :k].astype(np.int64), out_np[1, :k].copy(), out_np[2, :k].copy()
+
+    def value_padded(self, raw_obs, k: int) -> np.ndarray:
+        if not self.use_cudagraph:
+            return self.value_batch(raw_obs[:k])
+        out_np, _ = self._run_batch(raw_obs, temperature=1.0, greedy=True)
+        return out_np[2, :k].copy()
 
 
 def collect_rollout(

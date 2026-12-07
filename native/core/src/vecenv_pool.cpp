@@ -291,6 +291,55 @@ struct WorkerEpisode {
 
 }  // namespace
 
+struct AsyncStepOut {
+    std::vector<float> trunc_obs;
+    float rew = 0.0f;
+    uint8_t term = 0;
+    uint8_t trunc = 0;
+    uint8_t ep_end = 0;
+    uint8_t new_proc = 0;
+    uint8_t past_cp = 0;
+    float sr = 0.0f;
+    float s = 0.0f;
+    int32_t sector = 0;
+    int32_t ball_type = 0;
+    int32_t ep_steps = 0;
+    int64_t frames = 0;
+    int64_t ep_id = 0;
+    int64_t step_frames = 0;
+    double ep_ret = 0.0;
+};
+
+struct AsyncObsOut {
+    std::vector<float> obs;
+    int32_t sector = 0;
+    int32_t ball_type = 0;
+    int64_t frames = 0;
+    int64_t ep_id = 0;
+    uint8_t ok = 0;
+    uint8_t new_proc = 0;
+};
+
+struct StepWriteTarget {
+    float *obs = nullptr;
+    float *trunc_obs = nullptr;
+    float *rew = nullptr;
+    uint8_t *term = nullptr;
+    uint8_t *trunc = nullptr;
+    float *sr = nullptr;
+    float *s = nullptr;
+    int32_t *sector = nullptr;
+    int32_t *ball_type = nullptr;
+    int64_t *frames = nullptr;
+    double *ep_ret = nullptr;
+    int32_t *ep_steps = nullptr;
+    uint8_t *ep_end = nullptr;
+    uint8_t *new_proc = nullptr;
+    int64_t *ep_id = nullptr;
+    uint8_t *past_cp = nullptr;
+    int64_t *step_frames = nullptr;
+};
+
 struct VecEnvPool::WorkerSlot {
     int index = 0;
     std::unique_ptr<BallanceEnv> env;
@@ -300,6 +349,14 @@ struct VecEnvPool::WorkerSlot {
     WorkerEpisode ep;
     std::mt19937_64 respawn_rng{1};
     std::mt19937_64 counter_rng{1};
+    std::mutex slot_mu;
+    std::condition_variable slot_cv;
+    uint64_t slot_epoch = 0;
+    VecEnvPool::Op slot_op = VecEnvPool::Op::NONE;
+    int32_t pending_action = 0;
+    bool pending_relaunch = true;
+    AsyncStepOut step_out;
+    AsyncObsOut obs_out;
 };
 
 // Static helpers operating on WorkerRolloutCfg / TasStarts
@@ -814,30 +871,79 @@ void VecEnvPool::worker_reset(int idx) {
     }
 }
 
-void VecEnvPool::worker_step(int idx) {
+void VecEnvPool::worker_async_reset(int idx) {
+    ensure_env(idx);
     auto &slot = *slots_[size_t(idx)];
     BallanceEnv &env = *slot.env;
-    WorkerRolloutCfg wc = parse_worker_cfg(cfg_.worker_cfg, cfg_.feat_cfg);
+    slot.obs_out.obs.resize(size_t(obs_size_));
+    float *obs = slot.obs_out.obs.data();
+    StepInfo info;
+    bool ok = env.reset_into(obs, slot.pending_relaunch, &info);
+    push_env_runs(idx);
+    if (ok) {
+        WorkerRolloutCfg wc = parse_worker_cfg(cfg_.worker_cfg, cfg_.feat_cfg);
+        init_worker_episode(slot, wc, starts_.get(), info, version_.load(std::memory_order_acquire), obs, obs_size_);
+        if (wc.start_tags) {
+            std::lock_guard<std::mutex> lk(events_mu_);
+            started_tags_.push_back({idx, slot.ep.ep_id, build_start_tag(slot.ep)});
+        }
+    }
+    slot.obs_out.ok = ok ? 1 : 0;
+    slot.obs_out.new_proc = env.start_info().new_process ? 1 : 0;
+    slot.obs_out.ep_id = ok ? slot.ep.ep_id : 0;
+    if (ok && env.session()) {
+        const GameTracker &t = env.session()->tracker();
+        slot.obs_out.sector = int32_t(t.sector());
+        slot.obs_out.ball_type = int32_t(t.ball_type());
+        slot.obs_out.frames = int64_t(env.session()->frames_done());
+    } else {
+        slot.obs_out.sector = 0;
+        slot.obs_out.ball_type = 0;
+        slot.obs_out.frames = 0;
+    }
+    {
+        std::lock_guard<std::mutex> rlk(ready_mu_);
+        ready_q_.push_back({idx, false, true});
+    }
+    ready_cv_.notify_one();
+}
+
+static void step_slot_body(
+    int idx,
+    int action,
+    bool auto_reset,
+    bool defer_reset,
+    VecEnvPool::WorkerSlot &slot,
+    const WorkerRolloutCfg &wc,
+    const TasStarts *starts,
+    StartSampler &sampler,
+    int32_t version,
+    int obs_size,
+    const StepWriteTarget &dst,
+    bool &out_done,
+    bool &out_skip_rsp,
+    StepInfo &info
+) {
+    BallanceEnv &env = *slot.env;
     WorkerEpisode &ep = slot.ep;
 
     int64_t step_ep_id = ep.ep_id;
     bool past_cp = ep.max_sector > ep.start_sector;
-    if (step_bufs_.ep_id_out) step_bufs_.ep_id_out[idx] = step_ep_id;
-    if (step_bufs_.past_cp_out) step_bufs_.past_cp_out[idx] = past_cp ? 1 : 0;
+    if (dst.ep_id) *dst.ep_id = step_ep_id;
+    if (dst.past_cp) *dst.past_cp = past_cp ? 1 : 0;
 
-    float *obs = step_bufs_.obs_out + size_t(idx) * size_t(obs_size_);
-    int action = int(step_bufs_.actions[idx]);
+    float *obs = dst.obs;
     uint32_t f0 = env.session() ? env.session()->frames_done() : 0;
     std::optional<double> s_before = env.reward().s;
 
     bool terminated = false, truncated = false;
-    StepInfo info;
+    info = StepInfo();
     double rew = 0.0;
     env.step_into(action, obs, terminated, truncated, info, &rew);
-    apply_counter_ops(ep.cr_ops, obs, obs_size_);
+    apply_counter_ops(ep.cr_ops, obs, obs_size);
 
     int64_t step_frames = int64_t(info.frames_done) - int64_t(f0);
-    if (step_bufs_.step_frames_out) step_bufs_.step_frames_out[idx] = step_frames;
+    if (dst.step_frames) *dst.step_frames = step_frames;
 
     if (info.zone_penalty != 0.0) ep.terms["zone_penalty"] += info.zone_penalty;
     if (info.wall_push != 0.0) ep.terms["wall_push"] += info.wall_push;
@@ -851,7 +957,7 @@ void VecEnvPool::worker_step(int idx) {
     bool slow_failed = false;
     if ((wc.split_k != 0.0 || wc.has_slow_fail) &&
         (info.sector > ep.max_sector_seen || info.episode_end == "LevelFinish")) {
-        double sb = eval_split_bonus(ep, wc, starts_.get(), info, info.episode_end == "LevelFinish");
+        double sb = eval_split_bonus(ep, wc, starts, info, info.episode_end == "LevelFinish");
         if (sb != 0.0) {
             rew += sb;
             ep.terms["split_bonus"] += sb;
@@ -899,7 +1005,7 @@ void VecEnvPool::worker_step(int idx) {
     std::string end = (terminated || truncated) ? info.episode_end : std::string();
     if (slow_failed) end = "slow_fail";
     if (info.has_branch && ep.cap_branch != info.branch) {
-        ep.cap_frames = compute_cap_frames(wc, starts_.get(), env.start_info(), info, double(env.config().delta));
+        ep.cap_frames = compute_cap_frames(wc, starts, env.start_info(), info, double(env.config().delta));
         ep.cap_branch = info.branch;
     }
 
@@ -942,7 +1048,7 @@ void VecEnvPool::worker_step(int idx) {
             }
             if (sec_ok) {
                 int64_t below = wc.rail_gate_below;
-                if (wc.rail_gate_follow_frontier && starts_) below = std::min(below, sampler_.frontier());
+                if (wc.rail_gate_follow_frontier && starts) below = std::min(below, sampler.frontier());
                 if (ep.kind != "respawn" && ep.start_frame >= below) sec_ok = false;
             }
             rg_hit = sec_ok && (*s >= wc.rail_gate_s);
@@ -978,50 +1084,94 @@ void VecEnvPool::worker_step(int idx) {
     ep.ret += rew;
 
     const float nan_f = std::numeric_limits<float>::quiet_NaN();
-    if (step_bufs_.rew_out) step_bufs_.rew_out[idx] = float(rew);
-    if (step_bufs_.term_out) step_bufs_.term_out[idx] = terminated ? 1 : 0;
-    if (step_bufs_.trunc_out) step_bufs_.trunc_out[idx] = (truncated && !terminated) ? 1 : 0;
-    if (step_bufs_.sr_out) step_bufs_.sr_out[idx] = info.sr_ms ? float(*info.sr_ms) : nan_f;
-    if (step_bufs_.s_out) step_bufs_.s_out[idx] = info.feat.path ? float(info.feat.path->s) : nan_f;
-    if (step_bufs_.sector_out) step_bufs_.sector_out[idx] = int32_t(info.sector);
-    if (step_bufs_.ball_type_out) {
+    if (dst.rew) *dst.rew = float(rew);
+    if (dst.term) *dst.term = terminated ? 1 : 0;
+    if (dst.trunc) *dst.trunc = (truncated && !terminated) ? 1 : 0;
+    if (dst.sr) *dst.sr = info.sr_ms ? float(*info.sr_ms) : nan_f;
+    if (dst.s) *dst.s = info.feat.path ? float(info.feat.path->s) : nan_f;
+    if (dst.sector) *dst.sector = int32_t(info.sector);
+    if (dst.ball_type) {
         int bt = env.session() ? env.session()->tracker().ball_type() : 0;
-        step_bufs_.ball_type_out[idx] = int32_t(bt);
+        *dst.ball_type = int32_t(bt);
     }
-    if (step_bufs_.frames_out) step_bufs_.frames_out[idx] = int64_t(info.frames_done);
-    if (step_bufs_.ep_ret_out) step_bufs_.ep_ret_out[idx] = ep.ret;
-    if (step_bufs_.ep_steps_out) step_bufs_.ep_steps_out[idx] = int32_t(ep.steps);
-    if (step_bufs_.ep_end_out) step_bufs_.ep_end_out[idx] = encode_ep_end(end);
+    if (dst.frames) *dst.frames = int64_t(info.frames_done);
+    if (dst.ep_ret) *dst.ep_ret = ep.ret;
+    if (dst.ep_steps) *dst.ep_steps = int32_t(ep.steps);
+    if (dst.ep_end) *dst.ep_end = encode_ep_end(end);
 
-    uint8_t new_proc = 0;
-    if (terminated || truncated) {
-        if (step_bufs_.trunc_obs_out) {
-            float *tobs = step_bufs_.trunc_obs_out + size_t(idx) * size_t(obs_size_);
-            std::memcpy(tobs, obs, size_t(obs_size_) * sizeof(float));
-        }
-
-        bool skip_rsp = false;
+    out_done = (terminated || truncated);
+    out_skip_rsp = false;
+    if (out_done) {
+        if (dst.trunc_obs) std::memcpy(dst.trunc_obs, obs, size_t(obs_size) * sizeof(float));
         if (end == "BallOff" && env.after_death()) {
             if (wc.skip_respawn_from_sector > 0 && info.sector >= wc.skip_respawn_from_sector) {
-                skip_rsp = true;
-            } else if (wc.p_early_respawn < 1.0 && starts_) {
+                out_skip_rsp = true;
+            } else if (wc.p_early_respawn < 1.0 && starts) {
                 if (!(wc.respawn_level_starts && ep.process_start_frame == 0)) {
-                    auto cf = starts_->tas_cross_frame(info.sector);
-                    if (cf && *cf < sampler_.frontier()) {
+                    auto cf = starts->tas_cross_frame(info.sector);
+                    if (cf && *cf < sampler.frontier()) {
                         std::uniform_real_distribution<double> u01(0.0, 1.0);
-                        skip_rsp = (u01(slot.respawn_rng) >= wc.p_early_respawn);
+                        out_skip_rsp = (u01(slot.respawn_rng) >= wc.p_early_respawn);
                     }
                 }
             }
         }
         env.record_life_end(end.empty() ? "truncated" : end, ep.steps, ep.ret);
-        Json ep_j = build_episode_json(idx, wc, ep, env, info, end.empty() ? "truncated" : end, skip_rsp);
+        (void)version;
+    } else if (dst.new_proc) {
+        *dst.new_proc = 0;
+    }
+    (void)auto_reset;
+    (void)defer_reset;
+    (void)s_before;
+}
+
+void VecEnvPool::worker_step(int idx) {
+    auto &slot = *slots_[size_t(idx)];
+    BallanceEnv &env = *slot.env;
+    WorkerRolloutCfg wc = parse_worker_cfg(cfg_.worker_cfg, cfg_.feat_cfg);
+
+    float *obs = step_bufs_.obs_out + size_t(idx) * size_t(obs_size_);
+    StepWriteTarget dst;
+    dst.obs = obs;
+    dst.trunc_obs = step_bufs_.trunc_obs_out ? (step_bufs_.trunc_obs_out + size_t(idx) * size_t(obs_size_)) : nullptr;
+    dst.rew = step_bufs_.rew_out ? &step_bufs_.rew_out[idx] : nullptr;
+    dst.term = step_bufs_.term_out ? &step_bufs_.term_out[idx] : nullptr;
+    dst.trunc = step_bufs_.trunc_out ? &step_bufs_.trunc_out[idx] : nullptr;
+    dst.sr = step_bufs_.sr_out ? &step_bufs_.sr_out[idx] : nullptr;
+    dst.s = step_bufs_.s_out ? &step_bufs_.s_out[idx] : nullptr;
+    dst.sector = step_bufs_.sector_out ? &step_bufs_.sector_out[idx] : nullptr;
+    dst.ball_type = step_bufs_.ball_type_out ? &step_bufs_.ball_type_out[idx] : nullptr;
+    dst.frames = step_bufs_.frames_out ? &step_bufs_.frames_out[idx] : nullptr;
+    dst.ep_ret = step_bufs_.ep_ret_out ? &step_bufs_.ep_ret_out[idx] : nullptr;
+    dst.ep_steps = step_bufs_.ep_steps_out ? &step_bufs_.ep_steps_out[idx] : nullptr;
+    dst.ep_end = step_bufs_.ep_end_out ? &step_bufs_.ep_end_out[idx] : nullptr;
+    dst.new_proc = step_bufs_.new_proc_out ? &step_bufs_.new_proc_out[idx] : nullptr;
+    dst.ep_id = step_bufs_.ep_id_out ? &step_bufs_.ep_id_out[idx] : nullptr;
+    dst.past_cp = step_bufs_.past_cp_out ? &step_bufs_.past_cp_out[idx] : nullptr;
+    dst.step_frames = step_bufs_.step_frames_out ? &step_bufs_.step_frames_out[idx] : nullptr;
+
+    bool done = false, skip_rsp = false;
+    int32_t ver = version_.load(std::memory_order_acquire);
+    StepInfo end_info;
+    step_slot_body(idx, int(step_bufs_.actions[idx]), cfg_.auto_reset, false, slot, wc, starts_.get(), sampler_,
+                   ver, obs_size_, dst, done, skip_rsp, end_info);
+
+    if (done) {
+        std::string end_str = (dst.ep_end && *dst.ep_end != EP_NONE) ? end_info.episode_end : std::string("truncated");
+        if (dst.ep_end && *dst.ep_end == EP_STALL) end_str = "stall";
+        else if (dst.ep_end && *dst.ep_end == EP_CAP) end_str = "cap";
+        else if (dst.ep_end && *dst.ep_end == EP_SLOW_FAIL) end_str = "slow_fail";
+        else if (dst.ep_end && *dst.ep_end == EP_GATE_TRUNCATE) end_str = "gate_truncate";
+        if (end_str.empty()) end_str = "truncated";
+        Json ep_j = build_episode_json(idx, wc, slot.ep, env, end_info, end_str, skip_rsp);
         {
             std::lock_guard<std::mutex> lk(events_mu_);
             completed_episodes_.push_back(std::move(ep_j));
         }
         push_env_runs(idx);
 
+        uint8_t new_proc = 0;
         if (cfg_.auto_reset) {
             StepInfo rinfo;
             env.reset_into(obs, true, &rinfo, skip_rsp);
@@ -1034,50 +1184,165 @@ void VecEnvPool::worker_step(int idx) {
             }
             new_proc = env.start_info().new_process ? 1 : 0;
         }
+        if (dst.new_proc) *dst.new_proc = new_proc;
     } else {
         push_env_runs(idx);
     }
-    if (step_bufs_.new_proc_out) step_bufs_.new_proc_out[idx] = new_proc;
-    (void)s_before;
+}
+
+void VecEnvPool::worker_async_step(int idx) {
+    auto &slot = *slots_[size_t(idx)];
+    BallanceEnv &env = *slot.env;
+    WorkerRolloutCfg wc = parse_worker_cfg(cfg_.worker_cfg, cfg_.feat_cfg);
+
+    slot.obs_out.obs.resize(size_t(obs_size_));
+    slot.step_out.trunc_obs.resize(size_t(obs_size_));
+    float *obs = slot.obs_out.obs.data();
+
+    StepWriteTarget dst;
+    dst.obs = obs;
+    dst.trunc_obs = slot.step_out.trunc_obs.data();
+    dst.rew = &slot.step_out.rew;
+    dst.term = &slot.step_out.term;
+    dst.trunc = &slot.step_out.trunc;
+    dst.sr = &slot.step_out.sr;
+    dst.s = &slot.step_out.s;
+    dst.sector = &slot.step_out.sector;
+    dst.ball_type = &slot.step_out.ball_type;
+    dst.frames = &slot.step_out.frames;
+    dst.ep_ret = &slot.step_out.ep_ret;
+    dst.ep_steps = &slot.step_out.ep_steps;
+    dst.ep_end = &slot.step_out.ep_end;
+    dst.new_proc = &slot.step_out.new_proc;
+    dst.ep_id = &slot.step_out.ep_id;
+    dst.past_cp = &slot.step_out.past_cp;
+    dst.step_frames = &slot.step_out.step_frames;
+
+    bool done = false, skip_rsp = false;
+    int32_t ver = version_.load(std::memory_order_acquire);
+    StepInfo end_info;
+    step_slot_body(idx, int(slot.pending_action), cfg_.auto_reset, true, slot, wc, starts_.get(), sampler_,
+                   ver, obs_size_, dst, done, skip_rsp, end_info);
+
+    if (!done) {
+        push_env_runs(idx);
+        slot.obs_out.ok = 1;
+        slot.obs_out.new_proc = 0;
+        slot.obs_out.ep_id = slot.ep.ep_id;
+        slot.obs_out.sector = slot.step_out.sector;
+        slot.obs_out.ball_type = slot.step_out.ball_type;
+        slot.obs_out.frames = slot.step_out.frames;
+        {
+            std::lock_guard<std::mutex> rlk(ready_mu_);
+            ready_q_.push_back({idx, true, true});
+        }
+        ready_cv_.notify_one();
+        return;
+    }
+
+    std::string end_str = (slot.step_out.ep_end != EP_NONE) ? end_info.episode_end : std::string("truncated");
+    if (slot.step_out.ep_end == EP_STALL) end_str = "stall";
+    else if (slot.step_out.ep_end == EP_CAP) end_str = "cap";
+    else if (slot.step_out.ep_end == EP_SLOW_FAIL) end_str = "slow_fail";
+    else if (slot.step_out.ep_end == EP_GATE_TRUNCATE) end_str = "gate_truncate";
+    if (end_str.empty()) end_str = "truncated";
+    Json ep_j = build_episode_json(idx, wc, slot.ep, env, end_info, end_str, skip_rsp);
+    {
+        std::lock_guard<std::mutex> lk(events_mu_);
+        completed_episodes_.push_back(std::move(ep_j));
+    }
+    push_env_runs(idx);
+
+    // Immediately deliver completed transition without waiting for auto_reset / process respawn.
+    {
+        std::lock_guard<std::mutex> rlk(ready_mu_);
+        ready_q_.push_back({idx, true, false});
+    }
+    ready_cv_.notify_one();
+
+    if (cfg_.auto_reset && !closed_.load(std::memory_order_acquire)) {
+        StepInfo rinfo;
+        bool ok = env.reset_into(obs, true, &rinfo, skip_rsp);
+        push_env_runs(idx);
+        if (ok) {
+            init_worker_episode(slot, wc, starts_.get(), rinfo, version_.load(std::memory_order_acquire), obs,
+                                obs_size_);
+            if (wc.start_tags) {
+                std::lock_guard<std::mutex> lk(events_mu_);
+                started_tags_.push_back({idx, slot.ep.ep_id, build_start_tag(slot.ep)});
+            }
+        }
+        slot.obs_out.ok = ok ? 1 : 0;
+        slot.obs_out.new_proc = env.start_info().new_process ? 1 : 0;
+        slot.obs_out.ep_id = ok ? slot.ep.ep_id : 0;
+        if (ok && env.session()) {
+            const GameTracker &t = env.session()->tracker();
+            slot.obs_out.sector = int32_t(t.sector());
+            slot.obs_out.ball_type = int32_t(t.ball_type());
+            slot.obs_out.frames = int64_t(env.session()->frames_done());
+        } else {
+            slot.obs_out.sector = 0;
+            slot.obs_out.ball_type = 0;
+            slot.obs_out.frames = 0;
+        }
+        if (!closed_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> rlk(ready_mu_);
+            ready_q_.push_back({idx, false, true});
+            ready_cv_.notify_one();
+        }
+    }
 }
 
 void VecEnvPool::worker_loop(int idx) {
     if (cfg_.affinity_mask != 0) platform::set_current_thread_affinity(cfg_.affinity_mask);
 
+    auto &slot = *slots_[size_t(idx)];
     uint64_t seen = 0;
     for (;;) {
         Op op = Op::NONE;
         {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_work_.wait(lk, [&] { return epoch_ != seen || closed_.load(std::memory_order_acquire); });
-            if (epoch_ != seen) {
-                seen = epoch_;
-                op = op_;
+            std::unique_lock<std::mutex> lk(slot.slot_mu);
+            slot.slot_cv.wait(lk, [&] { return slot.slot_epoch != seen || closed_.load(std::memory_order_acquire); });
+            if (slot.slot_epoch != seen) {
+                seen = slot.slot_epoch;
+                op = slot.slot_op;
             } else {
                 op = Op::STOP;
             }
         }
         if (op == Op::STOP) break;
 
-        slots_[size_t(idx)]->error.clear();
+        slot.error.clear();
         try {
             if (op == Op::RESET) worker_reset(idx);
             else if (op == Op::STEP) worker_step(idx);
+            else if (op == Op::ASYNC_RESET) worker_async_reset(idx);
+            else if (op == Op::ASYNC_STEP) worker_async_step(idx);
         } catch (const std::exception &e) {
-            slots_[size_t(idx)]->error = e.what();
+            slot.error = e.what();
+            if (op == Op::ASYNC_RESET || op == Op::ASYNC_STEP) {
+                has_error_.store(true, std::memory_order_release);
+                ready_cv_.notify_all();
+            }
         } catch (...) {
-            slots_[size_t(idx)]->error = "unknown native VecEnvPool worker error";
+            slot.error = "unknown native VecEnvPool worker error";
+            if (op == Op::ASYNC_RESET || op == Op::ASYNC_STEP) {
+                has_error_.store(true, std::memory_order_release);
+                ready_cv_.notify_all();
+            }
         }
 
-        if (done_count_.fetch_add(1, std::memory_order_acq_rel) + 1 == cfg_.n_envs) {
-            std::lock_guard<std::mutex> lk(mu_);
-            cv_done_.notify_one();
+        if (op == Op::RESET || op == Op::STEP) {
+            if (done_count_.fetch_add(1, std::memory_order_acq_rel) + 1 == cfg_.n_envs) {
+                std::lock_guard<std::mutex> lk(mu_);
+                cv_done_.notify_one();
+            }
         }
     }
-    if (slots_[size_t(idx)]->env) {
-        slots_[size_t(idx)]->env->close();
+    if (slot.env) {
+        slot.env->close();
         push_env_runs(idx);
-        slots_[size_t(idx)]->env.reset();
+        slot.env.reset();
     }
 }
 
@@ -1087,9 +1352,16 @@ void VecEnvPool::run_op(Op op) {
         std::lock_guard<std::mutex> lk(mu_);
         done_count_.store(0, std::memory_order_relaxed);
         op_ = op;
-        ++epoch_;
     }
-    cv_work_.notify_all();
+    for (int i = 0; i < cfg_.n_envs; ++i) {
+        auto &slot = *slots_[size_t(i)];
+        {
+            std::lock_guard<std::mutex> slk(slot.slot_mu);
+            slot.slot_op = op;
+            ++slot.slot_epoch;
+        }
+        slot.slot_cv.notify_one();
+    }
 
     for (int i = 0; i < 400; ++i) {
         if (done_count_.load(std::memory_order_acquire) >= cfg_.n_envs) break;
@@ -1120,15 +1392,160 @@ void VecEnvPool::step_all(const VecEnvStepBuffers &bufs) {
     run_op(Op::STEP);
 }
 
+void VecEnvPool::async_start(bool relaunch) {
+    if (closed_.load(std::memory_order_acquire)) throw Error("VecEnvPool is closed");
+    {
+        std::lock_guard<std::mutex> rlk(ready_mu_);
+        ready_q_.clear();
+    }
+    has_error_.store(false, std::memory_order_release);
+    for (int i = 0; i < cfg_.n_envs; ++i) {
+        auto &slot = *slots_[size_t(i)];
+        {
+            std::lock_guard<std::mutex> slk(slot.slot_mu);
+            slot.pending_relaunch = relaunch;
+            slot.slot_op = Op::ASYNC_RESET;
+            ++slot.slot_epoch;
+        }
+        slot.slot_cv.notify_one();
+    }
+}
+
+int32_t VecEnvPool::async_poll(int32_t min_ready, int32_t coalesce_us, int32_t timeout_ms,
+                               const VecEnvAsyncPollBuffers &bufs) {
+    if (closed_.load(std::memory_order_acquire)) return 0;
+    if (has_error_.load(std::memory_order_acquire)) {
+        for (int i = 0; i < cfg_.n_envs; ++i) {
+            if (!slots_[size_t(i)]->error.empty()) {
+                throw Error("worker " + std::to_string(i) + ": " + slots_[size_t(i)]->error);
+            }
+        }
+    }
+    int min_r = std::max(1, std::min(int(min_ready), cfg_.n_envs));
+    std::vector<ReadyItem> items;
+    {
+        std::unique_lock<std::mutex> rlk(ready_mu_);
+        auto check_ready = [&] {
+            return int(ready_q_.size()) >= min_r || has_error_.load(std::memory_order_acquire) ||
+                   closed_.load(std::memory_order_acquire);
+        };
+        if (timeout_ms < 0) {
+            ready_cv_.wait(rlk, check_ready);
+        } else {
+            ready_cv_.wait_for(rlk, std::chrono::milliseconds(timeout_ms), check_ready);
+        }
+        if (has_error_.load(std::memory_order_acquire)) {
+            for (int i = 0; i < cfg_.n_envs; ++i) {
+                if (!slots_[size_t(i)]->error.empty()) {
+                    throw Error("worker " + std::to_string(i) + ": " + slots_[size_t(i)]->error);
+                }
+            }
+        }
+        if (closed_.load(std::memory_order_acquire) || ready_q_.empty()) return 0;
+        if (coalesce_us > 0 && int(ready_q_.size()) < cfg_.n_envs) {
+            auto coal_dl = std::chrono::steady_clock::now() + std::chrono::microseconds(coalesce_us);
+            ready_cv_.wait_until(rlk, coal_dl, [&] {
+                return int(ready_q_.size()) >= cfg_.n_envs || has_error_.load(std::memory_order_acquire) ||
+                       closed_.load(std::memory_order_acquire);
+            });
+            if (has_error_.load(std::memory_order_acquire)) {
+                for (int i = 0; i < cfg_.n_envs; ++i) {
+                    if (!slots_[size_t(i)]->error.empty()) {
+                        throw Error("worker " + std::to_string(i) + ": " + slots_[size_t(i)]->error);
+                    }
+                }
+            }
+        }
+        items.assign(ready_q_.begin(), ready_q_.end());
+        ready_q_.clear();
+    }
+
+    std::vector<int32_t> pos_of(size_t(cfg_.n_envs), -1);
+    int32_t count = 0;
+    for (const ReadyItem &it : items) {
+        int32_t r = pos_of[size_t(it.idx)];
+        if (r < 0) {
+            r = count++;
+            pos_of[size_t(it.idx)] = r;
+            if (bufs.slot_ids_out) bufs.slot_ids_out[r] = int32_t(it.idx);
+            if (bufs.has_step_out) bufs.has_step_out[r] = 0;
+            if (bufs.has_obs_out) bufs.has_obs_out[r] = 0;
+        }
+        const auto &slot = *slots_[size_t(it.idx)];
+        if (it.has_step) {
+            const AsyncStepOut &so = slot.step_out;
+            if (bufs.has_step_out) bufs.has_step_out[r] = 1;
+            if (bufs.trunc_obs_out && (so.term || so.trunc) && !so.trunc_obs.empty()) {
+                std::memcpy(bufs.trunc_obs_out + size_t(r) * size_t(obs_size_), so.trunc_obs.data(),
+                            size_t(obs_size_) * sizeof(float));
+            }
+            if (bufs.rew_out) bufs.rew_out[r] = so.rew;
+            if (bufs.term_out) bufs.term_out[r] = so.term;
+            if (bufs.trunc_out) bufs.trunc_out[r] = so.trunc;
+            if (bufs.sr_out) bufs.sr_out[r] = so.sr;
+            if (bufs.s_out) bufs.s_out[r] = so.s;
+            if (bufs.ep_ret_out) bufs.ep_ret_out[r] = so.ep_ret;
+            if (bufs.ep_steps_out) bufs.ep_steps_out[r] = so.ep_steps;
+            if (bufs.ep_end_out) bufs.ep_end_out[r] = so.ep_end;
+            if (bufs.ep_id_out) bufs.ep_id_out[r] = so.ep_id;
+            if (bufs.past_cp_out) bufs.past_cp_out[r] = so.past_cp;
+            if (bufs.step_frames_out) bufs.step_frames_out[r] = so.step_frames;
+            if (!it.has_obs) {
+                if (bufs.sector_out) bufs.sector_out[r] = so.sector;
+                if (bufs.ball_type_out) bufs.ball_type_out[r] = so.ball_type;
+                if (bufs.frames_out) bufs.frames_out[r] = so.frames;
+                if (bufs.new_proc_out) bufs.new_proc_out[r] = so.new_proc;
+            }
+        }
+        if (it.has_obs) {
+            const AsyncObsOut &oo = slot.obs_out;
+            if (bufs.has_obs_out) bufs.has_obs_out[r] = 1;
+            if (bufs.obs_out && !oo.obs.empty()) {
+                std::memcpy(bufs.obs_out + size_t(r) * size_t(obs_size_), oo.obs.data(),
+                            size_t(obs_size_) * sizeof(float));
+            }
+            if (bufs.sector_out) bufs.sector_out[r] = oo.sector;
+            if (bufs.ball_type_out) bufs.ball_type_out[r] = oo.ball_type;
+            if (bufs.frames_out) bufs.frames_out[r] = oo.frames;
+            if (bufs.new_proc_out) bufs.new_proc_out[r] = oo.new_proc;
+            if (bufs.next_ep_id_out) bufs.next_ep_id_out[r] = oo.ep_id;
+            if (!it.has_step && !(bufs.has_step_out && bufs.has_step_out[r])) {
+                if (bufs.ep_id_out) bufs.ep_id_out[r] = oo.ep_id;
+            }
+        }
+    }
+    return count;
+}
+
+void VecEnvPool::async_submit(int32_t count, const int32_t *slot_ids, const int32_t *actions) {
+    if (closed_.load(std::memory_order_acquire)) throw Error("VecEnvPool is closed");
+    for (int32_t i = 0; i < count; ++i) {
+        int idx = int(slot_ids[i]);
+        if (idx < 0 || idx >= cfg_.n_envs) throw Error("async_submit: invalid slot id");
+        auto &slot = *slots_[size_t(idx)];
+        {
+            std::lock_guard<std::mutex> slk(slot.slot_mu);
+            slot.pending_action = actions[i];
+            slot.slot_op = Op::ASYNC_STEP;
+            ++slot.slot_epoch;
+        }
+        slot.slot_cv.notify_one();
+    }
+}
+
 void VecEnvPool::close() {
     bool expected = false;
     if (!closed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        op_ = Op::STOP;
-        ++epoch_;
+    for (auto &s : slots_) {
+        if (!s) continue;
+        {
+            std::lock_guard<std::mutex> slk(s->slot_mu);
+            s->slot_op = Op::STOP;
+            ++s->slot_epoch;
+        }
+        s->slot_cv.notify_all();
     }
-    cv_work_.notify_all();
+    ready_cv_.notify_all();
     for (auto &s : slots_) {
         if (s && s->thread.joinable()) s->thread.join();
     }

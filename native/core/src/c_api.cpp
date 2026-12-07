@@ -589,6 +589,68 @@ int32_t br_vecenv_step(void *pool, const int32_t *actions,
                              new_proc_out, nullptr, nullptr, nullptr);
 }
 
+int32_t br_vecenv_async_start(void *pool, int32_t relaunch) {
+    try {
+        if (!pool) throw Error("null pool");
+        static_cast<VecEnvPool *>(pool)->async_start(relaunch != 0);
+        return 0;
+    } catch (const std::exception &e) {
+        set_err(e.what());
+        return -1;
+    }
+}
+
+int32_t br_vecenv_async_poll(void *pool, int32_t min_ready, int32_t coalesce_us, int32_t timeout_ms,
+                             int32_t *slot_ids_out, uint8_t *has_step_out, uint8_t *has_obs_out,
+                             float *obs_out, float *trunc_obs_out, float *rew_out,
+                             uint8_t *term_out, uint8_t *trunc_out, float *sr_out, float *s_out,
+                             int32_t *sector_out, int32_t *ball_type_out, int64_t *frames_out,
+                             double *ep_ret_out, int32_t *ep_steps_out,
+                             uint8_t *ep_end_out, uint8_t *new_proc_out,
+                             int64_t *ep_id_out, int64_t *next_ep_id_out,
+                             uint8_t *past_cp_out, int64_t *step_frames_out) {
+    try {
+        if (!pool) throw Error("null pool");
+        VecEnvAsyncPollBuffers b;
+        b.slot_ids_out = slot_ids_out;
+        b.has_step_out = has_step_out;
+        b.has_obs_out = has_obs_out;
+        b.obs_out = obs_out;
+        b.trunc_obs_out = trunc_obs_out;
+        b.rew_out = rew_out;
+        b.term_out = term_out;
+        b.trunc_out = trunc_out;
+        b.sr_out = sr_out;
+        b.s_out = s_out;
+        b.sector_out = sector_out;
+        b.ball_type_out = ball_type_out;
+        b.frames_out = frames_out;
+        b.ep_ret_out = ep_ret_out;
+        b.ep_steps_out = ep_steps_out;
+        b.ep_end_out = ep_end_out;
+        b.new_proc_out = new_proc_out;
+        b.ep_id_out = ep_id_out;
+        b.next_ep_id_out = next_ep_id_out;
+        b.past_cp_out = past_cp_out;
+        b.step_frames_out = step_frames_out;
+        return static_cast<VecEnvPool *>(pool)->async_poll(min_ready, coalesce_us, timeout_ms, b);
+    } catch (const std::exception &e) {
+        set_err(e.what());
+        return -1;
+    }
+}
+
+int32_t br_vecenv_async_submit(void *pool, int32_t count, const int32_t *slot_ids, const int32_t *actions) {
+    try {
+        if (!pool) throw Error("null pool");
+        static_cast<VecEnvPool *>(pool)->async_submit(count, slot_ids, actions);
+        return 0;
+    } catch (const std::exception &e) {
+        set_err(e.what());
+        return -1;
+    }
+}
+
 const char *br_vecenv_drain_events(void *pool, uint32_t *len_out) {
     try {
         if (!pool) throw Error("null pool");

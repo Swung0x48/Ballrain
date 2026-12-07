@@ -86,6 +86,17 @@ BR_API int32_t br_vecenv_step_ex(void *pool, const int32_t *actions,
                                  double *ep_ret_out, int32_t *ep_steps_out,
                                  uint8_t *ep_end_out, uint8_t *new_proc_out,
                                  int64_t *ep_id_out, uint8_t *past_cp_out, int64_t *step_frames_out);
+BR_API int32_t br_vecenv_async_start(void *pool, int32_t relaunch);
+BR_API int32_t br_vecenv_async_poll(void *pool, int32_t min_ready, int32_t coalesce_us, int32_t timeout_ms,
+                                      int32_t *slot_ids_out, uint8_t *has_step_out, uint8_t *has_obs_out,
+                                      float *obs_out, float *trunc_obs_out, float *rew_out,
+                                      uint8_t *term_out, uint8_t *trunc_out, float *sr_out, float *s_out,
+                                      int32_t *sector_out, int32_t *ball_type_out, int64_t *frames_out,
+                                      double *ep_ret_out, int32_t *ep_steps_out,
+                                      uint8_t *ep_end_out, uint8_t *new_proc_out,
+                                      int64_t *ep_id_out, int64_t *next_ep_id_out,
+                                      uint8_t *past_cp_out, int64_t *step_frames_out);
+BR_API int32_t br_vecenv_async_submit(void *pool, int32_t count, const int32_t *slot_ids, const int32_t *actions);
 BR_API const char *br_vecenv_drain_events(void *pool, uint32_t *len_out);
 BR_API void br_vecenv_close(void *pool);
 

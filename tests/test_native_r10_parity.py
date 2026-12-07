@@ -425,3 +425,261 @@ def test_r10_collect_rollout_sil_metadata_and_handle_episode(tmp_path):
         assert len(final_runs) >= 2
     finally:
         venv.close()
+
+
+def test_r10_async_native_vecenv_worker_streaming(tmp_path):
+    """Verify per-slot async NativeRolloutWorker streams valid single-worker r10 chunks & SIL/episode/run data."""
+    hl_bin, hl_root, ck = _require_r10()
+    import queue
+    import threading
+    import torch
+    from ballrain.train import anchor, ppo
+    from ballrain.train.worker import NativeRolloutWorker
+
+    ecfg = _make_r10_env_cfg(ck)
+    venv = NativeVecEnv(
+        ecfg, n=2, use_shm=True, run_root=str(tmp_path / "async_stream"),
+        hl_binary=hl_bin, hl_root=hl_root, seed=17,
+        stall_s=0.05, stall_max_s=0.05, stall_speed=100.0, stall_progress=500.0,
+        stall_terminal=True, stall_compensate=True,
+        zones=json.loads(ck["args"]["zones"]),
+        gates=json.loads(ck["args"]["gates"]),
+        split_k=5.0, split_min_ref_s=5.0,
+        counter_rand=json.loads(ck["args"]["counter_rand"]),
+        start_tags=True,
+        version=5,
+    )
+    hidden = tuple(int(x) for x in ck["args"]["hidden"].split(","))
+    model = ppo.ActorCritic(venv.obs_size, 9, hidden, ck["args"]["activation"], ck["args"]["actor_heads"])
+    model.load_state_dict(ck["model"])
+    policy = BatchedCudaPolicy(model, rms=ck["rms"], device="cuda:0" if torch.cuda.is_available() else "cpu")
+
+    cmd_q: queue.Queue = queue.Queue()
+    data_q: queue.Queue = queue.Queue()
+    sp = WorkerSpec(
+        wid=0,
+        copy="async-0",
+        seed=17,
+        chunk=16,
+        env=ecfg,
+        gamma=0.995,
+        hidden=hidden,
+        activation=ck["args"]["activation"],
+        actor_heads=ck["args"]["actor_heads"],
+        extra={"n_envs": 2, "venv_factory": lambda _sp: venv, "copy_names": ["async-00", "async-01"]},
+    )
+    worker = NativeRolloutWorker(sp, cmd_q, data_q)
+    t = threading.Thread(target=worker.run, daemon=True)
+    t.start()
+    cmd_q.put({"model": model.state_dict(), "rms": ck["rms"], "version": 7, "temperature": 1.0})
+
+    chunks_by_uid: dict[str, list[dict]] = {}
+    episodes: list[dict] = []
+    runs: list[dict] = []
+    closed_msg = None
+    try:
+        while sum(1 for v in chunks_by_uid.values() if len(v) >= 2) < 2:
+            m = data_q.get(timeout=60)
+            episodes.extend(m.get("episodes") or ())
+            runs.extend(m.get("runs") or ())
+            if "raw" in m:
+                assert "chunk_lens" not in m
+                assert m["raw"].shape == (16, 349) and m["raw"].dtype == np.float32
+                assert np.all(np.isfinite(m["raw"]))
+                assert isinstance(m["last_value"], float) and np.isfinite(m["last_value"])
+                assert m["version"] == 7
+                assert m["frames"] > 0
+                assert len(m["start_tags"]) >= 1
+                assert np.all((m["start_ref"] >= 0) & (m["start_ref"] < len(m["start_tags"])))
+                fams = anchor.row_families(
+                    [m],
+                    lambda tag: anchor.family_key(tag, band_frames=500, base_frame=936),
+                )
+                assert len(fams) == 16 and all(f is not None for f in fams)
+                uid = m["worker_uid"]
+                seq_list = chunks_by_uid.setdefault(uid, [])
+                assert m["chunk_seq"] == len(seq_list) + 1
+                seq_list.append(m)
+
+        cmd_q.put({"cmd": "stop"})
+        while True:
+            m = data_q.get(timeout=15)
+            episodes.extend(m.get("episodes") or ())
+            runs.extend(m.get("runs") or ())
+            if m.get("closed"):
+                closed_msg = m
+                break
+        t.join(timeout=15)
+        assert not t.is_alive()
+
+        assert closed_msg is not None
+        assert len(episodes) >= 2
+        assert len(runs) >= 2
+        for e in episodes:
+            for req in ("kind", "start_frame", "sr_ms_end", "terms", "ret", "end", "finish", "copy", "wid"):
+                assert req in e
+
+        sec_col = FX.layout_slices(ecfg.features)["sector"].start
+        sil = SILBuffer(capacity=256, adv_min=0.0, sector_col=sec_col)
+        all_chunks = [c for lst in chunks_by_uid.values() for c in lst]
+        for c in all_chunks:
+            added = sil.offer(
+                [{**c, "len": 16}],
+                c["raw"],
+                c["actions"],
+                np.ones(16, np.float32),
+                np.ones(16, np.float32) * 5.0,
+                adv_std=1.0,
+            )
+            assert added >= 0
+    finally:
+        cmd_q.put({"cmd": "stop"})
+        t.join(timeout=5)
+        venv.close()
+
+
+def test_native_async_nonblocking_sibling_progress():
+    """Verify slow reset on slot 0 never blocks slot 1 from streaming chunks in NativeRolloutWorker."""
+    import collections
+    import queue
+    import threading
+    import time
+    from ballrain.train.worker import NativeRolloutWorker
+
+    D = 8
+    N = 2
+    T = 4
+
+    class _FakeAsyncVecEnv:
+        def __init__(self):
+            self.num_envs = N
+            self.obs_size = D
+            self.backend = "shm"
+            self._start_tags_enabled = False
+            self._ep_start_tags = {}
+            self.async_slot_ids_buf = np.zeros(N, np.int32)
+            self.async_has_step_buf = np.zeros(N, np.uint8)
+            self.async_has_obs_buf = np.zeros(N, np.uint8)
+            self.obs_buf = np.zeros((N, D), np.float32)
+            self.trunc_obs_buf = np.zeros((N, D), np.float32)
+            self.rew_buf = np.zeros(N, np.float32)
+            self.term_buf = np.zeros(N, np.uint8)
+            self.trunc_buf = np.zeros(N, np.uint8)
+            self.ep_end_buf = np.zeros(N, np.uint8)
+            self.ep_id_buf = np.zeros(N, np.int64)
+            self.async_next_ep_id_buf = np.zeros(N, np.int64)
+            self.past_cp_buf = np.zeros(N, np.uint8)
+            self.step_frames_buf = np.zeros(N, np.int64)
+            self._q = collections.deque()
+            self._cv = threading.Condition()
+            self._stopped = False
+            self._steps = [0, 0]
+            self._eids = [1, 100]
+
+        def set_version(self, v):
+            pass
+
+        def drain_events(self):
+            return [], []
+
+        def async_start(self, relaunch=True):
+            with self._cv:
+                for i in (0, 1):
+                    self._q.append((i, False, True, 0.0, False, False, 0, self._eids[i], self._eids[i], i + 1.0))
+                self._cv.notify_all()
+
+        def async_poll(self, min_ready=1, coalesce_us=400, timeout_ms=50):
+            with self._cv:
+                if not self._q and not self._stopped:
+                    self._cv.wait(timeout=timeout_ms / 1000.0)
+                k = 0
+                while self._q and k < N:
+                    slot, hs, ho, rew, term, trunc, ep_end, eid, neid, obs_v = self._q.popleft()
+                    self.async_slot_ids_buf[k] = slot
+                    self.async_has_step_buf[k] = 1 if hs else 0
+                    self.async_has_obs_buf[k] = 1 if ho else 0
+                    self.rew_buf[k] = rew
+                    self.term_buf[k] = 1 if term else 0
+                    self.trunc_buf[k] = 1 if trunc else 0
+                    self.ep_end_buf[k] = ep_end
+                    self.ep_id_buf[k] = eid
+                    self.async_next_ep_id_buf[k] = neid
+                    self.step_frames_buf[k] = 1
+                    self.obs_buf[k, :] = obs_v
+                    self.trunc_obs_buf[k, :] = obs_v
+                    k += 1
+                return k
+
+        def async_submit(self, slot_ids, actions):
+            for s in slot_ids:
+                i = int(s)
+                self._steps[i] += 1
+                if i == 0 and self._steps[0] == 1:
+                    # Emit terminal step immediately, then delay slot 0 reset by 0.25s on a background thread.
+                    with self._cv:
+                        self._q.append((0, True, False, -1.0, True, False, 1, self._eids[0], self._eids[0], 0.0))
+                        self._cv.notify_all()
+
+                    def _slow_reset():
+                        time.sleep(0.25)
+                        with self._cv:
+                            if not self._stopped:
+                                self._eids[0] += 1
+                                self._q.append((0, False, True, 0.0, False, False, 0, self._eids[0], self._eids[0], 9.0))
+                                self._cv.notify_all()
+
+                    threading.Thread(target=_slow_reset, daemon=True).start()
+                else:
+                    with self._cv:
+                        self._q.append((i, True, True, 1.0, False, False, 0, self._eids[i], self._eids[i], float(self._steps[i])))
+                        self._cv.notify_all()
+
+        def stop(self):
+            with self._cv:
+                self._stopped = True
+                self._cv.notify_all()
+
+        def close(self):
+            self.stop()
+
+    class _FakePolicy:
+        is_cuda = False
+
+        def act_padded(self, obs, k, temperature=1.0):
+            return (
+                np.ones(k, np.int64),
+                np.full(k, -0.5, np.float32),
+                np.full(k, 0.25, np.float32),
+            )
+
+        def value_padded(self, obs, k):
+            return np.full(k, 0.1, np.float32)
+
+    venv = _FakeAsyncVecEnv()
+    cmd_q: queue.Queue = queue.Queue()
+    data_q: queue.Queue = queue.Queue()
+    sp = WorkerSpec(
+        wid=0, copy="stub", seed=1, chunk=T,
+        env=EnvConfig(features=("f8",)), gamma=0.995, hidden=(32,),
+        extra={"n_envs": N, "venv_factory": lambda _sp: venv, "copy_names": ["stub-00", "stub-01"], "use_cudagraph": False},
+    )
+    worker = NativeRolloutWorker(sp, cmd_q, data_q)
+    worker.policy = _FakePolicy()
+    t = threading.Thread(target=worker.run, daemon=True)
+    t.start()
+    cmd_q.put({"version": 1, "temperature": 1.0})
+
+    slot1_chunks = 0
+    try:
+        t0 = time.perf_counter()
+        while slot1_chunks < 3:
+            m = data_q.get(timeout=5)
+            if m.get("copy") == "stub-01":
+                slot1_chunks += 1
+        elapsed = time.perf_counter() - t0
+        # 3 chunks from slot 1 must arrive well before slot 0's 0.25s reset would finish sequentially (e.g. <0.2s).
+        assert slot1_chunks >= 3
+        assert elapsed < 0.22
+    finally:
+        cmd_q.put({"cmd": "stop"})
+        t.join(timeout=5)

@@ -658,11 +658,16 @@ def test_native_vecenv_live_rollout_and_worker(tmp_path):
     th.start()
     try:
         ctrl_q.put({"type": "weights", "state_dict": model.state_dict(), "rms": rms, "version": 1, "temperature": 1.0})
-        b0 = data_q.get(timeout=30.0)
-        assert "fatal" not in b0, b0.get("fatal")
-        assert b0["raw"].shape == (16, model.pi[0].in_features)
-        assert b0["version"] == 1
-        assert b0["chunk_lens"].tolist() == [8, 8]
+        seen_slots = set()
+        while len(seen_slots) < 2:
+            b0 = data_q.get(timeout=30.0)
+            assert "fatal" not in b0, b0.get("fatal")
+            if "raw" not in b0:
+                continue
+            assert "chunk_lens" not in b0
+            assert b0["raw"].shape == (8, model.pi[0].in_features)
+            assert b0["version"] == 1
+            seen_slots.add(b0["worker_uid"])
     finally:
         ctrl_q.put({"type": "stop"})
         th.join(timeout=15.0)

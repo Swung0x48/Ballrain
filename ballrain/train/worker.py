@@ -1246,6 +1246,12 @@ _NATIVE_END_NAMES = {
     3: "GameOver",
     4: "truncated",
     5: "camera_off_quarter",
+    6: "stall",
+    7: "cap",
+    8: "zone_terminal",
+    9: "slow_fail",
+    10: "gate_truncate",
+    11: "error",
 }
 
 
@@ -1502,8 +1508,266 @@ class NativeRolloutWorker:
             off = end
         return chunks
 
+    def _drain_async_events(self, pending_eps: list, pending_runs: list,
+                            copy_names, sp, backend: str, action_repeat: int) -> None:
+        if not hasattr(self.venv, "drain_events"):
+            return
+        res = self.venv.drain_events()
+        if isinstance(res, tuple) and len(res) == 2:
+            raw_eps, raw_runs = res
+        elif isinstance(res, dict):
+            raw_eps, raw_runs = res.get("episodes") or (), res.get("runs") or ()
+        else:
+            raw_eps, raw_runs = (), ()
+        if raw_runs:
+            pending_runs.extend(raw_runs)
+        if not raw_eps:
+            return
+        ep_tag_cache = getattr(self.venv, "_ep_start_tags", None)
+        n_envs = int(getattr(self.venv, "num_envs", 1))
+        ver = self.version
+        for e in raw_eps:
+            env_i = int(e.get("env", 0))
+            c_i = copy_names[env_i] if (copy_names and 0 <= env_i < len(copy_names)) else f"{sp.copy}-{env_i:02d}"
+            wid_i = sp.wid + env_i if n_envs > 1 else sp.wid
+            norm_e = _normalize_native_episode(e, wid_i, c_i, backend, ver, action_repeat)
+            norm_e["wid"] = wid_i
+            pending_eps.append(norm_e)
+            if ep_tag_cache is not None:
+                tag = e.get("start_tag")
+                eid = e.get("episode_id")
+                if tag is not None and eid is not None:
+                    ep_tag_cache.setdefault((env_i, int(eid)), tag)
+
+    def _run_async_slots(self, sp, T: int, copy_names, backend: str, action_repeat: int) -> None:
+        import torch
+
+        venv = self.venv
+        N = int(getattr(venv, "num_envs", 1))
+        D = int(getattr(venv, "obs_size", venv.obs_buf.shape[1]))
+        use_start_tags = bool(getattr(venv, "_start_tags_enabled", False))
+        ep_tag_cache = getattr(venv, "_ep_start_tags", None)
+        if ep_tag_cache is None:
+            ep_tag_cache = {}
+        pin = bool(getattr(self.policy, "is_cuda", False) and torch.cuda.is_available())
+        obs_pad = torch.zeros((N, D), dtype=torch.float32, pin_memory=pin)
+        obs_pad_np = obs_pad.numpy()
+        tval_pad = torch.zeros((N, D), dtype=torch.float32, pin_memory=pin)
+        tval_pad_np = tval_pad.numpy()
+
+        def _alloc_slot_buf():
+            b = {
+                "raw": np.empty((T, D), np.float32),
+                "actions": np.empty(T, np.int64),
+                "logp": np.empty(T, np.float32),
+                "values": np.empty(T, np.float32),
+                "rewards": np.empty(T, np.float32),
+                "terminated": np.zeros(T, bool),
+                "truncated": np.zeros(T, bool),
+                "trunc_values": np.zeros(T, np.float32),
+                "episode_id": np.zeros(T, np.int64),
+                "end_reasons": {},
+            }
+            if use_start_tags:
+                b["past_cp"] = np.zeros(T, bool)
+            return b
+
+        slot_bufs = [_alloc_slot_buf() for _ in range(N)]
+        slot_pos = [0] * N
+        slot_frames = [0] * N
+        slot_ver = [self.version] * N
+        slot_t0 = [time.perf_counter()] * N
+        slot_cseq = [0] * N
+        slot_copies = [
+            copy_names[i] if (copy_names and i < len(copy_names)) else f"{sp.copy}-{i:02d}"
+            for i in range(N)
+        ]
+        pending_eps: list = []
+        pending_runs: list = []
+
+        def _emit_slot_chunk(i: int, last_val: float, still_alive: bool) -> None:
+            nonlocal pending_eps, pending_runs
+            buf = slot_bufs[i]
+            if use_start_tags:
+                eids = buf["episode_id"]
+                if any((i, int(eid)) not in ep_tag_cache for eid in eids):
+                    self._drain_async_events(pending_eps, pending_runs, copy_names, sp, backend, action_repeat)
+                tags_i = []
+                ref_map = {}
+                start_ref = np.full(T, -1, np.int16)
+                for t_i in range(T):
+                    eid = int(eids[t_i])
+                    tag = ep_tag_cache.get((i, eid))
+                    if tag is not None:
+                        r_idx = ref_map.get(eid)
+                        if r_idx is None:
+                            r_idx = len(tags_i)
+                            tags_i.append(tag)
+                            ref_map[eid] = r_idx
+                        start_ref[t_i] = r_idx
+                buf["start_tags"] = tags_i
+                buf["start_ref"] = start_ref
+                if T > 0:
+                    last_eid = int(eids[T - 1])
+                    stale = [
+                        k for k in ep_tag_cache
+                        if k[0] == i and (k[1] < last_eid or (not still_alive and k[1] == last_eid))
+                    ]
+                    for k in stale:
+                        ep_tag_cache.pop(k, None)
+
+            slot_cseq[i] += 1
+            self._chunk_seq += 1
+            now = time.perf_counter()
+            errs = list(self.errors)
+            self.errors = []
+            buf.update(
+                obs=None,
+                last_value=float(last_val),
+                wid=sp.wid + i if N > 1 else sp.wid,
+                copy=slot_copies[i],
+                version=slot_ver[i],
+                backend=backend,
+                worker_uid=f"{self._worker_uid}-{i}",
+                chunk_seq=slot_cseq[i],
+                episodes=pending_eps,
+                runs=pending_runs,
+                errors=errs,
+                t_chunk=now - slot_t0[i],
+                t_reset=0.0,
+                frames=slot_frames[i],
+            )
+            pending_eps = []
+            pending_runs = []
+            self.data_q.put(buf)
+            slot_bufs[i] = _alloc_slot_buf()
+            slot_pos[i] = 0
+            slot_frames[i] = 0
+            slot_ver[i] = self.version
+            slot_t0[i] = now
+
+        if hasattr(venv, "set_version"):
+            venv.set_version(self.version)
+        venv.async_start(relaunch=True)
+        coalesce_us = int(sp.extra.get("async_coalesce_us", 200))
+
+        slot_ids = venv.async_slot_ids_buf
+        has_step = venv.async_has_step_buf
+        has_obs = venv.async_has_obs_buf
+        obs_buf = venv.obs_buf
+        trunc_obs_buf = venv.trunc_obs_buf
+        rew_buf = venv.rew_buf
+        term_buf = venv.term_buf
+        trunc_buf = venv.trunc_buf
+        ep_end_buf = venv.ep_end_buf
+        next_ep_id_buf = venv.async_next_ep_id_buf
+        past_cp_buf = venv.past_cp_buf
+        step_frames_buf = venv.step_frames_buf
+
+        while not self.stop:
+            self._drain()
+            if self.stop:
+                break
+            k = venv.async_poll(min_ready=1, coalesce_us=coalesce_us, timeout_ms=50)
+            if k <= 0:
+                if not Worker.parent_alive():
+                    self.stop = True
+                continue
+
+            trunc_rows = []
+            need_drain = False
+            for r in range(k):
+                if has_step[r]:
+                    term_r = bool(term_buf[r])
+                    trunc_r = bool(trunc_buf[r])
+                    if term_r or trunc_r:
+                        need_drain = True
+                        if trunc_r and not term_r:
+                            trunc_rows.append(r)
+                else:
+                    need_drain = True
+
+            tvals = None
+            if trunc_rows:
+                m_t = len(trunc_rows)
+                tval_pad_np[:m_t] = trunc_obs_buf[trunc_rows]
+                if hasattr(self.policy, "value_padded"):
+                    tvals = self.policy.value_padded(tval_pad, m_t)
+                else:
+                    tvals = self.policy.value_batch(tval_pad_np[:m_t])
+            tval_map = {r: float(tvals[j]) for j, r in enumerate(trunc_rows)} if trunc_rows else {}
+
+            if need_drain:
+                self._drain_async_events(pending_eps, pending_runs, copy_names, sp, backend, action_repeat)
+
+            for r in range(k):
+                if not has_step[r]:
+                    continue
+                i = int(slot_ids[r])
+                t = slot_pos[i]
+                buf = slot_bufs[i]
+                term_r = bool(term_buf[r])
+                trunc_r = bool(trunc_buf[r])
+                buf["rewards"][t] = float(rew_buf[r])
+                buf["terminated"][t] = term_r
+                buf["truncated"][t] = trunc_r and not term_r
+                if trunc_r and not term_r:
+                    buf["trunc_values"][t] = tval_map[r]
+                if term_r or trunc_r:
+                    buf["end_reasons"][t] = _NATIVE_END_NAMES.get(int(ep_end_buf[r]), "truncated")
+                if use_start_tags:
+                    buf["past_cp"][t] = bool(past_cp_buf[r])
+                slot_frames[i] += int(step_frames_buf[r])
+                slot_pos[i] = t + 1
+                if slot_pos[i] == T and (term_r or trunc_r):
+                    _emit_slot_chunk(i, 0.0, False)
+
+            obs_rows = [r for r in range(k) if has_obs[r]]
+            if obs_rows:
+                m = len(obs_rows)
+                obs_pad_np[:m] = obs_buf[obs_rows]
+                if hasattr(self.policy, "act_padded"):
+                    acts, logps, vals = self.policy.act_padded(obs_pad, m, temperature=self.temperature)
+                else:
+                    acts, logps, vals = self.policy.act_batch(obs_pad_np[:m], temperature=self.temperature)
+
+                sub_slots = np.empty(m, np.int32)
+                for j, r in enumerate(obs_rows):
+                    i = int(slot_ids[r])
+                    if slot_pos[i] == T:
+                        _emit_slot_chunk(i, float(vals[j]), True)
+                    t = slot_pos[i]
+                    if t == 0:
+                        slot_ver[i] = self.version
+                        slot_t0[i] = time.perf_counter()
+                    buf = slot_bufs[i]
+                    buf["raw"][t] = obs_buf[r]
+                    buf["actions"][t] = int(acts[j])
+                    buf["logp"][t] = float(logps[j])
+                    buf["values"][t] = float(vals[j])
+                    buf["episode_id"][t] = int(next_ep_id_buf[r])
+                    sub_slots[j] = i
+
+                venv.async_submit(sub_slots, acts[:m])
+
+            if not Worker.parent_alive():
+                self.stop = True
+
+        if pending_runs or pending_eps:
+            self.data_q.put({
+                "wid": sp.wid,
+                "episodes": pending_eps,
+                "runs": pending_runs,
+                "errors": [],
+            })
+
     def run(self):
         collect_fn = self.spec.extra.get("collect_fn")
+        use_async = (
+            collect_fn is None
+            and hasattr(self.venv, "async_start")
+            and not bool(self.spec.extra.get("sync_vecenv", False))
+        )
         if collect_fn is None:
             from ..vecenv import collect_rollout as collect_fn
 
@@ -1528,50 +1792,53 @@ class NativeRolloutWorker:
         try:
             self._drain(block=True)
             if not self.stop:
-                if hasattr(self.venv, "reset_into"):
-                    obs_cur, _ = self.venv.reset_into()
-                    obs_cur = obs_cur.copy()
+                if use_async:
+                    self._run_async_slots(sp, T, copy_names, backend, action_repeat)
                 else:
-                    obs_cur, _ = self.venv.reset()
-                while not self.stop:
-                    self._drain()
-                    if self.stop:
-                        break
-                    version = self.version
-                    t0 = time.perf_counter()
-                    cr_kw = {"obs0": obs_cur, "temperature": self.temperature}
-                    if accept_wid:
-                        cr_kw["wid"] = sp.wid
-                    if accept_ver:
-                        cr_kw["version"] = version
-                    batch, obs_cur = collect_fn(self.venv, self.policy, T, **cr_kw)
-                    self._chunk_seq += 1
-                    raw_eps = batch.get("episodes") or ()
-                    norm_eps = []
-                    for e in raw_eps:
-                        env_i = int(e.get("env", 0))
-                        c_i = copy_names[env_i] if (copy_names and env_i < len(copy_names)) else f"{sp.copy}-{env_i:02d}"
-                        norm_eps.append(_normalize_native_episode(e, sp.wid, c_i, backend, version, action_repeat))
-                    batch["episodes"] = norm_eps
-                    if "chunks" not in batch or batch["chunks"] is None:
-                        batch["chunks"] = self._build_fallback_chunks(batch, norm_eps, version)
-                    batch.setdefault("obs", None)
-                    batch.setdefault("runs", [])
-                    batch.setdefault("errors", [])
-                    batch.update(
-                        wid=sp.wid,
-                        copy=sp.copy,
-                        version=version,
-                        backend=backend,
-                        worker_uid=self._worker_uid,
-                        chunk_seq=self._chunk_seq,
-                        t_chunk=time.perf_counter() - t0,
-                        t_reset=0.0,
-                    )
-                    self.data_q.put(batch)
-                    self._drain()
-                    if not Worker.parent_alive():
-                        self.stop = True
+                    if hasattr(self.venv, "reset_into"):
+                        obs_cur, _ = self.venv.reset_into()
+                        obs_cur = obs_cur.copy()
+                    else:
+                        obs_cur, _ = self.venv.reset()
+                    while not self.stop:
+                        self._drain()
+                        if self.stop:
+                            break
+                        version = self.version
+                        t0 = time.perf_counter()
+                        cr_kw = {"obs0": obs_cur, "temperature": self.temperature}
+                        if accept_wid:
+                            cr_kw["wid"] = sp.wid
+                        if accept_ver:
+                            cr_kw["version"] = version
+                        batch, obs_cur = collect_fn(self.venv, self.policy, T, **cr_kw)
+                        self._chunk_seq += 1
+                        raw_eps = batch.get("episodes") or ()
+                        norm_eps = []
+                        for e in raw_eps:
+                            env_i = int(e.get("env", 0))
+                            c_i = copy_names[env_i] if (copy_names and env_i < len(copy_names)) else f"{sp.copy}-{env_i:02d}"
+                            norm_eps.append(_normalize_native_episode(e, sp.wid, c_i, backend, version, action_repeat))
+                        batch["episodes"] = norm_eps
+                        if "chunks" not in batch or batch["chunks"] is None:
+                            batch["chunks"] = self._build_fallback_chunks(batch, norm_eps, version)
+                        batch.setdefault("obs", None)
+                        batch.setdefault("runs", [])
+                        batch.setdefault("errors", [])
+                        batch.update(
+                            wid=sp.wid,
+                            copy=sp.copy,
+                            version=version,
+                            backend=backend,
+                            worker_uid=self._worker_uid,
+                            chunk_seq=self._chunk_seq,
+                            t_chunk=time.perf_counter() - t0,
+                            t_reset=0.0,
+                        )
+                        self.data_q.put(batch)
+                        self._drain()
+                        if not Worker.parent_alive():
+                            self.stop = True
         finally:
             if hasattr(self.venv, "stop"):
                 try:

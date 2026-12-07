@@ -969,12 +969,16 @@ def test_live_native_rollout_worker_shm_smoke(tmp_path):
         m0 = ActorCritic(n_obs, 9)
         rms0 = RunningMeanStd(n_obs)
         ctrl_q.put({"version": 1, "model": m0.state_dict(), "rms": rms0.state_dict()})
-        b0 = data_q.get(timeout=30.0)
-        assert "fatal" not in b0, b0.get("fatal")
-        assert b0["raw"].shape == (16, n_obs)
-        assert len(b0["chunks"]) == 2
-        chunks = train_m2.unpack_vecenv_batch(b0)
-        assert len(chunks) == 2 and all(len(c["rewards"]) == 8 for c in chunks)
+        seen_slots = set()
+        while len(seen_slots) < 2:
+            b0 = data_q.get(timeout=30.0)
+            assert "fatal" not in b0, b0.get("fatal")
+            if "raw" not in b0:
+                continue
+            assert "chunk_lens" not in b0
+            assert b0["raw"].shape == (8, n_obs)
+            assert len(b0["rewards"]) == 8
+            seen_slots.add(b0["worker_uid"])
     finally:
         ctrl_q.put({"cmd": "stop"})
         while True:
