@@ -103,20 +103,32 @@ class SILBuffer:
         before = self.added
         committed = []
         off = 0
+        sec_col = self.sector_col
+        horizon = self.horizon
+        cand_all = np.flatnonzero(adv > thr).tolist() if np.isfinite(thr) else []
+        n_cand_all = len(cand_all)
+        all_c_ptr = 0
+        pending = self.pending
+        sec_col_arr = raw[:, sec_col] if (sec_col is not None and len(raw)) else None
         for c in chunks:
-            T = len(c["actions"])
+            T = len(c["actions"]) if "actions" in c else int(c["len"])
+            end_off = off + T
+            c_start = all_c_ptr
+            while all_c_ptr < n_cand_all and cand_all[all_c_ptr] < end_off:
+                all_c_ptr += 1
+            n_cand = all_c_ptr - c_start
             key = (c.get("wid"), c.get("copy"))
-            st = self.pending.get(key)
-            cand_arr = np.flatnonzero(adv[off:off + T] > thr)
-            if st is None and len(cand_arr) == 0:
-                off += T
+            st = pending.get(key)
+            if st is None and n_cand == 0:
+                off = end_off
                 continue
             if st is None:
                 st = {"n": 0, "rows": [], "worker_uid": None, "chunk_seq": None, "ep_id": None}
-                self.pending[key] = st
+                pending[key] = st
             wuid = c.get("worker_uid")
             cseq = c.get("chunk_seq")
-            if st["rows"]:
+            rows = st["rows"]
+            if rows:
                 if wuid != st.get("worker_uid"):
                     self._discard_rows(st)
                 elif cseq is not None or st.get("chunk_seq") is not None:
@@ -128,85 +140,226 @@ class SILBuffer:
 
             raw_ep_id = c.get("episode_id")
             if raw_ep_id is None:
-                ep_ids = None
-                if st["rows"] and st.get("ep_id") is not None:
+                ep_arr = None
+                ep_scalar = None
+                if rows and st.get("ep_id") is not None:
                     self._discard_rows(st)
             else:
-                if st["rows"] and st.get("ep_id") is None:
+                if rows and st.get("ep_id") is None:
                     self._discard_rows(st)
                 if np.ndim(raw_ep_id) == 0:
-                    ep_val = raw_ep_id.item() if isinstance(raw_ep_id, np.generic) else raw_ep_id
-                    ep_ids = [ep_val] * T
+                    ep_scalar = raw_ep_id.item() if isinstance(raw_ep_id, np.generic) else raw_ep_id
+                    ep_arr = None
                 else:
-                    ep_arr = np.asarray(raw_ep_id)
-                    if len(ep_arr) != T:
+                    tmp_ep = np.asarray(raw_ep_id)
+                    if len(tmp_ep) != T:
                         self._discard_rows(st)
-                        ep_ids = None
+                        ep_arr = None
+                        ep_scalar = None
                     else:
-                        ep_ids = ep_arr.tolist()
+                        ep_arr = tmp_ep
+                        ep_scalar = None
 
-            rows = st["rows"]
-            if not rows and len(cand_arr) == 0:
-                self.pending.pop(key, None)
-                off += T
+            if not rows and n_cand == 0:
+                pending.pop(key, None)
+                off = end_off
                 continue
 
-            ends = np.flatnonzero(np.asarray(c.get("terminated", np.zeros(T, bool)))
-                                  | np.asarray(c.get("truncated", np.zeros(T, bool))))
-            if "end_reasons" in c and c["end_reasons"] is not None:
-                er = c["end_reasons"]
-                end_at = {int(idx): er.get(int(idx)) for idx in ends.tolist()}
+            term_c = c.get("terminated")
+            trunc_c = c.get("truncated")
+            has_term = term_c is not None and bool(np.any(term_c))
+            has_trunc = trunc_c is not None and bool(np.any(trunc_c))
+            if not has_term and not has_trunc:
+                end_list = []
+            elif has_term and not has_trunc:
+                end_list = np.nonzero(np.asarray(term_c, dtype=bool))[0].tolist()
+            elif has_trunc and not has_term:
+                end_list = np.nonzero(np.asarray(trunc_c, dtype=bool))[0].tolist()
             else:
-                eps = c.get("episodes") or []
-                reasons = [e.get("end") for e in eps] if len(eps) == len(ends) else [None] * len(ends)
-                end_at = dict(zip(ends.tolist(), reasons))
-            cand = set(cand_arr.tolist())
-            for t in range(T):
-                ep_t = None if ep_ids is None else ep_ids[t]
-                if rows and ep_t is not None and st.get("ep_id") is not None and ep_t != st["ep_id"]:
-                    self._discard_rows(st)
-                st["n"] += 1
-                i = off + t
-                if t in cand:
-                    key_t = float(raw[i, self.sector_col]) if self.sector_col is not None else st["n"] + self.horizon
-                    # Store compact owned float32 copies so pending rows never pin the full batch raw array.
-                    rows.append([key_t, np.array(raw[i], dtype=np.float32, copy=True), int(act[i]), float(ret[i]),
-                                 float(adv[i] / adv_std)])
-                    if ep_t is not None:
-                        st["ep_id"] = ep_t
-                if t in end_at:  # the life ends at this row: its candidates are confirmed or dropped together
-                    if rows:
-                        if end_at[t] == "LevelFinish":
-                            self.confirmed += len(rows)
-                            committed.extend(rows)
-                        else:
-                            self.discarded += len(rows)
-                        rows.clear()
-                    st["ep_id"] = None
-                    continue
-                k = 0
-                if self.sector_col is not None:  # confirmed once the life is in a later sector than the candidate
-                    sec = float(raw[i, self.sector_col])
-                    while k < len(rows) and rows[k][0] < sec - 1e-6:
-                        k += 1
+                end_list = np.nonzero(np.asarray(term_c, dtype=bool) | np.asarray(trunc_c, dtype=bool))[0].tolist()
+            n_end = len(end_list)
+            if n_end:
+                if "end_reasons" in c and c["end_reasons"] is not None:
+                    er = c["end_reasons"]
+                    end_reasons = [er.get(idx) for idx in end_list]
                 else:
-                    while k < len(rows) and rows[k][0] <= st["n"]:
-                        k += 1
-                if k:
-                    self.confirmed += k
-                    committed.extend(rows[:k])
-                    del rows[:k]
-                    if not rows:
+                    eps = c.get("episodes") or []
+                    end_reasons = [e.get("end") for e in eps] if len(eps) == n_end else [None] * n_end
+            else:
+                end_reasons = []
+
+            if T > 0:
+                sec_c = sec_col_arr[off:end_off] if sec_col_arr is not None else None
+                if ep_arr is not None and T > 1:
+                    ep_diff = ep_arr[1:] != ep_arr[:-1]
+                    ep_ch = (np.nonzero(ep_diff)[0] + 1) if bool(np.any(ep_diff)) else ()
+                else:
+                    ep_ch = ()
+                if len(ep_ch) == 0 and n_end == 0:
+                    pts = (0, T)
+                else:
+                    pts_set = {0, T}
+                    for x in ep_ch:
+                        pts_set.add(int(x))
+                    for x in end_list:
+                        pts_set.add(x + 1)
+                    pts = sorted(pts_set)
+                c_ptr = c_start
+                e_ptr = 0
+
+                for s_idx in range(len(pts) - 1):
+                    a, b = pts[s_idx], pts[s_idx + 1]
+                    if ep_arr is not None:
+                        v_ep = ep_arr[a]
+                        ep_seg = v_ep.item() if isinstance(v_ep, np.generic) else v_ep
+                    else:
+                        ep_seg = ep_scalar
+                    if rows and ep_seg is not None and st.get("ep_id") is not None and ep_seg != st["ep_id"]:
+                        self._discard_rows(st)
+
+                    is_end = e_ptr < n_end and end_list[e_ptr] == b - 1
+                    non_end_hi = b - 1 if is_end else b
+
+                    if non_end_hi > a:
+                        n_pre = non_end_hi - a
+                        if sec_c is not None:
+                            seg_max = float(sec_c[a:non_end_hi].max()) if (rows or c_ptr < all_c_ptr) else -np.inf
+                            prev_t = a
+                            while c_ptr < all_c_ptr and cand_all[c_ptr] - off < non_end_hi:
+                                i = cand_all[c_ptr]
+                                t = i - off
+                                c_ptr += 1
+                                if rows and t > prev_t and rows[0][0] < seg_max - 1e-6:
+                                    limit = float(sec_c[prev_t:t].max()) - 1e-6
+                                    k = 0
+                                    nr = len(rows)
+                                    while k < nr and rows[k][0] < limit:
+                                        k += 1
+                                    if k:
+                                        self.confirmed += k
+                                        committed.extend(rows[:k])
+                                        del rows[:k]
+                                        if not rows:
+                                            st["ep_id"] = None
+                                key_t = float(sec_c[t])
+                                rows.append([key_t, i, int(act[i]), float(ret[i]), float(adv[i] / adv_std)])
+                                if ep_seg is not None:
+                                    st["ep_id"] = ep_seg
+                                if len(rows) > 1 and rows[0][0] < key_t - 1e-6:
+                                    limit = key_t - 1e-6
+                                    k = 0
+                                    nr = len(rows)
+                                    while k < nr and rows[k][0] < limit:
+                                        k += 1
+                                    if k:
+                                        self.confirmed += k
+                                        committed.extend(rows[:k])
+                                        del rows[:k]
+                                        if not rows:
+                                            st["ep_id"] = None
+                                prev_t = t + 1
+                            if rows and non_end_hi > prev_t and rows[0][0] < seg_max - 1e-6:
+                                limit = float(sec_c[prev_t:non_end_hi].max()) - 1e-6
+                                k = 0
+                                nr = len(rows)
+                                while k < nr and rows[k][0] < limit:
+                                    k += 1
+                                if k:
+                                    self.confirmed += k
+                                    committed.extend(rows[:k])
+                                    del rows[:k]
+                                    if not rows:
+                                        st["ep_id"] = None
+                            st["n"] += n_pre
+                        else:
+                            prev_t = a
+                            n_base = st["n"]
+                            while c_ptr < all_c_ptr and cand_all[c_ptr] - off < non_end_hi:
+                                i = cand_all[c_ptr]
+                                t = i - off
+                                c_ptr += 1
+                                if rows and t > prev_t:
+                                    n_cur = n_base + (t - a)
+                                    k = 0
+                                    nr = len(rows)
+                                    while k < nr and rows[k][0] <= n_cur:
+                                        k += 1
+                                    if k:
+                                        self.confirmed += k
+                                        committed.extend(rows[:k])
+                                        del rows[:k]
+                                        if not rows:
+                                            st["ep_id"] = None
+                                n_at = n_base + (t - a) + 1
+                                rows.append([n_at + horizon, i, int(act[i]), float(ret[i]), float(adv[i] / adv_std)])
+                                if ep_seg is not None:
+                                    st["ep_id"] = ep_seg
+                                k = 0
+                                nr = len(rows)
+                                while k < nr and rows[k][0] <= n_at:
+                                    k += 1
+                                if k:
+                                    self.confirmed += k
+                                    committed.extend(rows[:k])
+                                    del rows[:k]
+                                    if not rows:
+                                        st["ep_id"] = None
+                                prev_t = t + 1
+                            n_end_seg = n_base + n_pre
+                            if rows and non_end_hi > prev_t:
+                                k = 0
+                                nr = len(rows)
+                                while k < nr and rows[k][0] <= n_end_seg:
+                                    k += 1
+                                if k:
+                                    self.confirmed += k
+                                    committed.extend(rows[:k])
+                                    del rows[:k]
+                                    if not rows:
+                                        st["ep_id"] = None
+                            st["n"] = n_end_seg
+
+                    if is_end:
+                        t_end = b - 1
+                        st["n"] += 1
+                        if c_ptr < all_c_ptr and cand_all[c_ptr] - off == t_end:
+                            i = cand_all[c_ptr]
+                            c_ptr += 1
+                            key_t = float(sec_c[t_end]) if sec_c is not None else st["n"] + horizon
+                            rows.append([key_t, i, int(act[i]), float(ret[i]), float(adv[i] / adv_std)])
+                            if ep_seg is not None:
+                                st["ep_id"] = ep_seg
+                        if rows:
+                            if end_reasons[e_ptr] == "LevelFinish":
+                                self.confirmed += len(rows)
+                                committed.extend(rows)
+                            else:
+                                self.discarded += len(rows)
+                            rows.clear()
                         st["ep_id"] = None
+                        e_ptr += 1
+
             if len(rows) > self.max_pending:  # a worker that stopped sending: forget its oldest candidates
                 self.discarded += len(rows) - self.max_pending
                 del rows[:len(rows) - self.max_pending]
+            for r in rows:
+                if isinstance(r[1], int):
+                    # Store compact owned float32 copies so pending rows never pin the full batch raw array.
+                    r[1] = np.array(raw[r[1]], dtype=np.float32, copy=True)
             if not rows:
-                self.pending.pop(key, None)
-            off += T
+                pending.pop(key, None)
+            off = end_off
         if committed:
-            self._append(np.stack([r[1] for r in committed]), [r[2] for r in committed], [r[3] for r in committed],
-                         [r[4] for r in committed])
+            if all(isinstance(r[1], int) for r in committed):
+                c_raw = raw[np.asarray([r[1] for r in committed], dtype=np.intp)]
+            else:
+                c_raw = np.stack([raw[r[1]] if isinstance(r[1], int) else r[1] for r in committed])
+            self._append(
+                c_raw,
+                [r[2] for r in committed],
+                [r[3] for r in committed],
+                [r[4] for r in committed],
+            )
         return self.added - before
 
     def _commit(self, rows):

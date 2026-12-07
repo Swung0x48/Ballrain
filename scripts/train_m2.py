@@ -22,12 +22,15 @@ episode succeeds when, within that life, it reaches the next checkpoint (the sec
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import copy
 import csv
 import json
 import multiprocessing as mp
 import os
 import queue
 import sys
+import threading
 import time
 from collections import Counter, defaultdict, deque
 from dataclasses import asdict
@@ -177,6 +180,288 @@ def build_broadcast_msg(version: int, rms, cu, model=None) -> dict:
             for k, v in model.state_dict().items()
         }
     return msg
+
+
+class PinnedBatchBuffer:
+    """Double-buffered pinned host + device staging for zero-concatenate async H2D rollout uploads."""
+
+    def __init__(self, dev: torch.device, n_obs: int):
+        import torch
+        self.dev = dev
+        self.n_obs = int(n_obs)
+        self.h2d_stream = torch.cuda.Stream(device=dev)
+        self.slots = [None, None]
+        self.slot_idx = 0
+
+    def _ensure_slot(self, idx: int, n: int, c: int) -> dict:
+        import torch
+        s = self.slots[idx]
+        if s is not None:
+            if s["ev_done"] is not None:
+                s["ev_done"].synchronize()
+            if s["cap_n"] >= n and s["cap_c"] >= c:
+                return s
+        cap_n = max(n, s["cap_n"] if s is not None else 0, 16384)
+        cap_c = max(c, s["cap_c"] if s is not None else 0, 128)
+        pin_raw = torch.empty((cap_n, self.n_obs), dtype=torch.float32, pin_memory=True)
+        pin_act = torch.empty((cap_n,), dtype=torch.int64, pin_memory=True)
+        pin_logp = torch.empty((cap_n,), dtype=torch.float32, pin_memory=True)
+        pin_rew = torch.empty((cap_n,), dtype=torch.float32, pin_memory=True)
+        pin_val = torch.empty((cap_n,), dtype=torch.float32, pin_memory=True)
+        pin_term = torch.empty((cap_n,), dtype=torch.bool, pin_memory=True)
+        pin_trunc = torch.empty((cap_n,), dtype=torch.bool, pin_memory=True)
+        pin_tval = torch.empty((cap_n,), dtype=torch.float32, pin_memory=True)
+        pin_lval = torch.empty((cap_c,), dtype=torch.float32, pin_memory=True)
+        pin_adv = torch.empty((cap_n,), dtype=torch.float32, pin_memory=True)
+        pin_ret = torch.empty((cap_n,), dtype=torch.float32, pin_memory=True)
+        s = {
+            "cap_n": cap_n, "cap_c": cap_c,
+            "pin_raw": pin_raw, "pin_raw_np": pin_raw.numpy(),
+            "pin_act": pin_act, "pin_act_np": pin_act.numpy(),
+            "pin_logp": pin_logp, "pin_logp_np": pin_logp.numpy(),
+            "pin_rew": pin_rew, "pin_rew_np": pin_rew.numpy(),
+            "pin_val": pin_val, "pin_val_np": pin_val.numpy(),
+            "pin_term": pin_term, "pin_term_np": pin_term.numpy(),
+            "pin_trunc": pin_trunc, "pin_trunc_np": pin_trunc.numpy(),
+            "pin_tval": pin_tval, "pin_tval_np": pin_tval.numpy(),
+            "pin_lval": pin_lval, "pin_lval_np": pin_lval.numpy(),
+            "pin_adv": pin_adv, "pin_adv_np": pin_adv.numpy(),
+            "pin_ret": pin_ret, "pin_ret_np": pin_ret.numpy(),
+            "gpu_raw": torch.empty((cap_n, self.n_obs), dtype=torch.float32, device=self.dev),
+            "gpu_act": torch.empty((cap_n,), dtype=torch.int64, device=self.dev),
+            "gpu_logp": torch.empty((cap_n,), dtype=torch.float32, device=self.dev),
+            "gpu_rew": torch.empty((cap_n,), dtype=torch.float32, device=self.dev),
+            "gpu_val": torch.empty((cap_n,), dtype=torch.float32, device=self.dev),
+            "gpu_term": torch.empty((cap_n,), dtype=torch.bool, device=self.dev),
+            "gpu_trunc": torch.empty((cap_n,), dtype=torch.bool, device=self.dev),
+            "gpu_tval": torch.empty((cap_n,), dtype=torch.float32, device=self.dev),
+            "gpu_lval": torch.empty((cap_c,), dtype=torch.float32, device=self.dev),
+            "gpu_adv": torch.empty((cap_n,), dtype=torch.float32, device=self.dev),
+            "gpu_ret": torch.empty((cap_n,), dtype=torch.float32, device=self.dev),
+            "ev_h2d": torch.cuda.Event(),
+            "ev_done": None,
+        }
+        self.slots[idx] = s
+        return s
+
+    def upload_chunks(self, chunks: list, n: int) -> dict:
+        import torch
+        idx = self.slot_idx
+        self.slot_idx ^= 1
+        c_cnt = len(chunks)
+        s = self._ensure_slot(idx, n, c_cnt)
+        raw_np, act_np, lp_np = s["pin_raw_np"], s["pin_act_np"], s["pin_logp_np"]
+        rew_np, val_np, term_np = s["pin_rew_np"], s["pin_val_np"], s["pin_term_np"]
+        trunc_np, tval_np, lval_np = s["pin_trunc_np"], s["pin_tval_np"], s["pin_lval_np"]
+        off = 0
+        for ci, c in enumerate(chunks):
+            T_c = len(c["rewards"])
+            end = off + T_c
+            raw_np[off:end] = c["raw"]
+            act_np[off:end] = c["actions"]
+            lp_np[off:end] = c["logp"]
+            rew_np[off:end] = c["rewards"]
+            val_np[off:end] = c["values"]
+            term_np[off:end] = c["terminated"]
+            trunc_np[off:end] = c["truncated"]
+            tval_np[off:end] = c["trunc_values"]
+            lval_np[ci] = float(c["last_value"])
+            off = end
+        with torch.cuda.stream(self.h2d_stream):
+            s["gpu_raw"][:n].copy_(s["pin_raw"][:n], non_blocking=True)
+            s["gpu_act"][:n].copy_(s["pin_act"][:n], non_blocking=True)
+            s["gpu_logp"][:n].copy_(s["pin_logp"][:n], non_blocking=True)
+            s["gpu_rew"][:n].copy_(s["pin_rew"][:n], non_blocking=True)
+            s["gpu_val"][:n].copy_(s["pin_val"][:n], non_blocking=True)
+            s["gpu_term"][:n].copy_(s["pin_term"][:n], non_blocking=True)
+            s["gpu_trunc"][:n].copy_(s["pin_trunc"][:n], non_blocking=True)
+            s["gpu_tval"][:n].copy_(s["pin_tval"][:n], non_blocking=True)
+            s["gpu_lval"][:c_cnt].copy_(s["pin_lval"][:c_cnt], non_blocking=True)
+            s["ev_h2d"].record(self.h2d_stream)
+        torch.cuda.current_stream(self.dev).wait_event(s["ev_h2d"])
+        return s
+
+    def upload_flat(self, batch: dict, n: int, c_cnt: int) -> dict:
+        """Upload contiguous pinned host tensors or numpy arrays from a vecenv batch."""
+        import torch
+        idx = self.slot_idx
+        self.slot_idx ^= 1
+        s = self._ensure_slot(idx, n, c_cnt)
+
+        def _stage(key: str, pin_t: torch.Tensor, pin_np: np.ndarray, sz: int):
+            src = batch[key]
+            if torch.is_tensor(src) and src.is_pinned():
+                return src.reshape((-1, self.n_obs) if key == "raw" else (-1,))[:sz]
+            pin_np[:sz] = np.asarray(src).reshape((-1, self.n_obs) if key == "raw" else (-1,))[:sz]
+            return pin_t[:sz]
+
+        src_raw = _stage("raw", s["pin_raw"], s["pin_raw_np"], n)
+        src_act = _stage("actions", s["pin_act"], s["pin_act_np"], n)
+        src_lp = _stage("logp", s["pin_logp"], s["pin_logp_np"], n)
+        src_rew = _stage("rewards", s["pin_rew"], s["pin_rew_np"], n)
+        src_val = _stage("values", s["pin_val"], s["pin_val_np"], n)
+        src_term = _stage("terminated", s["pin_term"], s["pin_term_np"], n)
+        src_trunc = _stage("truncated", s["pin_trunc"], s["pin_trunc_np"], n)
+        src_tval = _stage("trunc_values", s["pin_tval"], s["pin_tval_np"], n)
+        lv_key = "last_values" if "last_values" in batch else "last_value"
+        src_lv = _stage(lv_key, s["pin_lval"], s["pin_lval_np"], c_cnt)
+        with torch.cuda.stream(self.h2d_stream):
+            s["gpu_raw"][:n].copy_(src_raw, non_blocking=True)
+            s["gpu_act"][:n].copy_(src_act, non_blocking=True)
+            s["gpu_logp"][:n].copy_(src_lp, non_blocking=True)
+            s["gpu_rew"][:n].copy_(src_rew, non_blocking=True)
+            s["gpu_val"][:n].copy_(src_val, non_blocking=True)
+            s["gpu_term"][:n].copy_(src_term, non_blocking=True)
+            s["gpu_trunc"][:n].copy_(src_trunc, non_blocking=True)
+            s["gpu_tval"][:n].copy_(src_tval, non_blocking=True)
+            s["gpu_lval"][:c_cnt].copy_(src_lv, non_blocking=True)
+            s["ev_h2d"].record(self.h2d_stream)
+        torch.cuda.current_stream(self.dev).wait_event(s["ev_h2d"])
+        return s
+
+    def mark_done(self, s: dict) -> None:
+        import torch
+        if s["ev_done"] is None:
+            s["ev_done"] = torch.cuda.Event()
+        s["ev_done"].record(torch.cuda.current_stream(self.dev))
+
+
+def subsample_demo(demo: dict, rms_sd: dict, rms_gpu, sample_n: int = 16384, gen=None, dev=None) -> dict:
+    """Subsample up to `sample_n` demo rows BEFORE normalize_tensor to avoid 288k-row normalization."""
+    import torch
+    from ballrain.train.ppo import normalize, normalize_tensor
+    if "raw_t" in demo:
+        raw_t, act_t = demo["raw_t"], demo["act_t"]
+        if len(act_t) > sample_n:
+            idx = torch.randint(0, len(act_t), (sample_n,), generator=gen, device=dev or raw_t.device)
+            raw_t = raw_t.index_select(0, idx)
+            act_t = act_t.index_select(0, idx)
+        return {"demo_obs": normalize_tensor(raw_t, rms_sd, stats=rms_gpu), "demo_act": act_t}
+    return {"demo_obs": normalize(demo["raw"], rms_sd), "demo_act": demo["act"]}
+
+
+class TeacherEvaluator:
+    """Frozen teacher inference with CUDAGraph capture and sync-free GPU routing."""
+
+    def __init__(self, teacher: dict, teacher_needs_tas_cam: bool, teacher_camera: str,
+                 cam_view, cam_view_tensor, n_obs: int, n_act: int, dev):
+        self.teacher = teacher
+        self.needs_tas_cam = bool(teacher_needs_tas_cam)
+        self.camera = teacher_camera
+        self.cam_view = cam_view
+        self.cam_view_tensor = cam_view_tensor
+        self.n_obs = int(n_obs)
+        self.n_act = int(n_act)
+        self.dev = dev
+        self._graphs: dict = {}
+
+    def _run_gpu_eager(self, raw_t):
+        import torch
+        from ballrain.train.ppo import normalize_tensor
+        t = self.teacher
+        extras = t.get("extra") or ()
+        s_col = raw_t[:, t["col"]]
+        mask_t = s_col >= t["lo"]
+        if t.get("hi") is not None:
+            mask_t = mask_t & (s_col <= t["hi"])
+        owner_t = torch.where(mask_t, 0, -1)
+        has_weights = any(e.get("weight", 1.0) != 1.0 for e in extras)
+        w_t = torch.ones((raw_t.shape[0],), dtype=torch.float32, device=self.dev) if has_weights else None
+        for k, e in enumerate(extras, start=1):
+            m = (s_col >= e["lo"]) & (s_col <= e["hi"])
+            if has_weights:
+                w_t = torch.where(m, float(e.get("weight", 1.0)), w_t)
+            owner_t = torch.where(m, k, owner_t)
+            mask_t = mask_t | m
+
+        raw_tas_t = self.cam_view_tensor(raw_t) if self.needs_tas_cam else raw_t
+        with torch.no_grad():
+            r0_t = raw_tas_t if self.camera == "tas" else raw_t
+            x0 = normalize_tensor(r0_t[:, :t["n_obs"]], t["rms"], stats=t.get("rms_gpu"))
+            lt0 = torch.log_softmax(t["model"].actor_logits(x0), -1)
+            lt_t = torch.where((owner_t == 0).unsqueeze(-1), lt0, 0.0)
+            for k, e in enumerate(extras, start=1):
+                re_t = raw_tas_t if e.get("camera", "tas") == "tas" else raw_t
+                xe = normalize_tensor(re_t[:, :e["n_obs"]], e["rms"], stats=e.get("rms_gpu"))
+                ltk = torch.log_softmax(e["model"].actor_logits(xe), -1)
+                lt_t = torch.where((owner_t == k).unsqueeze(-1), ltk, lt_t)
+        return lt_t, mask_t, w_t
+
+    def eval_gpu(self, raw_t, use_cuda_graph: bool = True):
+        import torch
+        n_rows = int(raw_t.shape[0])
+        if not use_cuda_graph or self.dev.type != "cuda" or not raw_t.is_cuda:
+            return self._run_gpu_eager(raw_t)
+        entry = self._graphs.get(n_rows)
+        if entry is None:
+            buf_raw = torch.empty((n_rows, self.n_obs), dtype=torch.float32, device=self.dev)
+            buf_raw.copy_(raw_t)
+            has_weights = any(e.get("weight", 1.0) != 1.0 for e in (self.teacher.get("extra") or ()))
+            out_lt = torch.empty((n_rows, self.n_act), dtype=torch.float32, device=self.dev)
+            out_mask = torch.empty((n_rows,), dtype=torch.bool, device=self.dev)
+            out_w = torch.empty((n_rows,), dtype=torch.float32, device=self.dev) if has_weights else None
+            s = torch.cuda.Stream(device=self.dev)
+            s.wait_stream(torch.cuda.current_stream(self.dev))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    lt, mask, w = self._run_gpu_eager(buf_raw)
+                    out_lt.copy_(lt)
+                    out_mask.copy_(mask)
+                    if out_w is not None:
+                        out_w.copy_(w)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=s):
+                    lt, mask, w = self._run_gpu_eager(buf_raw)
+                    out_lt.copy_(lt)
+                    out_mask.copy_(mask)
+                    if out_w is not None:
+                        out_w.copy_(w)
+            torch.cuda.current_stream(self.dev).wait_stream(s)
+            if len(self._graphs) >= 4:
+                self._graphs.pop(next(iter(self._graphs)))
+            entry = (g, buf_raw, out_lt, out_mask, out_w)
+            self._graphs[n_rows] = entry
+        else:
+            g, buf_raw, out_lt, out_mask, out_w = entry
+            buf_raw.copy_(raw_t)
+            g.replay()
+        return out_lt, out_mask, out_w
+
+    def eval_cpu(self, raw):
+        import torch
+        from ballrain.train.ppo import normalize
+        t = self.teacher
+        n_rows = len(raw)
+        s_col = raw[:, t["col"]]
+        mask = s_col >= t["lo"]
+        if t.get("hi") is not None:
+            mask &= s_col <= t["hi"]
+        owner = np.where(mask, 0, -1).astype(np.int32)
+        w = None
+        extras = t.get("extra") or ()
+        for k, e in enumerate(extras, start=1):
+            m = (s_col >= e["lo"]) & (s_col <= e["hi"])
+            if e.get("weight", 1.0) != 1.0 or w is not None:
+                w = np.ones(n_rows, np.float32) if w is None else w
+                w[m] = e.get("weight", 1.0)
+            if m.any():
+                owner[m] = k
+                mask = mask | m
+        raw_tas = self.cam_view(raw) if self.needs_tas_cam else raw
+        lt = np.zeros((n_rows, self.n_act), dtype=np.float32)
+        with torch.no_grad():
+            idx0 = np.flatnonzero(owner == 0)
+            if idx0.size:
+                r0 = raw_tas if self.camera == "tas" else raw
+                x0 = torch.as_tensor(normalize(r0[idx0, :t["n_obs"]], t["rms"]), device=self.dev)
+                lt[idx0] = torch.log_softmax(t["model"].actor_logits(x0), -1).cpu().numpy()
+            for k, e in enumerate(extras, start=1):
+                idxk = np.flatnonzero(owner == k)
+                if idxk.size:
+                    re_ = raw_tas if e.get("camera", "tas") == "tas" else raw
+                    xe = torch.as_tensor(normalize(re_[idxk, :e["n_obs"]], e["rms"]), device=self.dev)
+                    lt[idxk] = torch.log_softmax(e["model"].actor_logits(xe), -1).cpu().numpy()
+        return lt, mask, w
 
 
 def parse(argv=None):
@@ -490,6 +775,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prune", default="finish")
     p.add_argument("--trace-sample", type=float, default=0.0,
                    help="fraction of game processes traced and kept for export spot-checks (scripts/sim2real_m2.py)")
+    p.add_argument("--vecenv", action="store_true",
+                   help="opt-in zero-copy SHM vecenv rollout collection (ballrain.vecenv)")
+    p.add_argument("--gpusim", action="store_true",
+                   help="opt-in Track B GPU-resident rollout engine (ballrain.gpusim)")
+    p.add_argument("--fused-ppo", action="store_true",
+                   help="opt-in custom CUDA fused MLP+PPO+Adam backend (ballrain.train.fused_ppo_cuda)")
+    p.add_argument("--no-tf32", action="store_true",
+                   help="disable TF32 tensor cores on CUDA")
     return p
 
 
@@ -503,39 +796,43 @@ class Logger:
         self.cols = {"episodes": EP_COLS, "runs": RUN_COLS}
         self.resume = resume
         self.log = open(run_dir / "train.log", "a", encoding="utf-8")
+        self._lock = threading.RLock()
 
     def row(self, name: str, d: dict, cols=None):
-        if name not in self.writers:
-            f = self.dir / f"{name}.csv"
-            cols = cols or self.cols.get(name) or list(d.keys())
-            i = 1
-            while f.is_file():  # an existing file with fewer columns (older trainer): continue in <name>.<i>.csv
-                with open(f, encoding="utf-8") as fh:
-                    old_cols = next(csv.reader(fh), [])
-                if set(cols) <= set(old_cols):
-                    cols = old_cols
-                    break
-                f = self.dir / f"{name}.{i}.csv"
-                i += 1
-            new = not f.is_file()
-            fh = open(f, "a", newline="", encoding="utf-8")
-            w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
-            if new:
-                w.writeheader()
-            self.files[name], self.writers[name] = fh, w
-        self.writers[name].writerow(d)
+        with self._lock:
+            if name not in self.writers:
+                f = self.dir / f"{name}.csv"
+                cols = cols or self.cols.get(name) or list(d.keys())
+                i = 1
+                while f.is_file():  # an existing file with fewer columns (older trainer): continue in <name>.<i>.csv
+                    with open(f, encoding="utf-8") as fh:
+                        old_cols = next(csv.reader(fh), [])
+                    if set(cols) <= set(old_cols):
+                        cols = old_cols
+                        break
+                    f = self.dir / f"{name}.{i}.csv"
+                    i += 1
+                new = not f.is_file()
+                fh = open(f, "a", newline="", encoding="utf-8")
+                w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+                if new:
+                    w.writeheader()
+                self.files[name], self.writers[name] = fh, w
+            self.writers[name].writerow(d)
 
     def flush(self):
-        for fh in self.files.values():
-            fh.flush()
-        self.tb.flush()
-        self.log.flush()
+        with self._lock:
+            for fh in self.files.values():
+                fh.flush()
+            self.tb.flush()
+            self.log.flush()
 
     def msg(self, s: str):
         line = f"{clock.stamp()} {s}"
-        print(line, flush=True)
-        self.log.write(line + "\n")
-        self.log.flush()
+        with self._lock:
+            print(line, flush=True)
+            self.log.write(line + "\n")
+            self.log.flush()
 
 
 def saved_args(a) -> dict:
@@ -695,8 +992,8 @@ def main(argv=None) -> int:
     from ballrain import instances
     from ballrain.curriculum import CurriculumConfig, ReverseCurriculum, TasStarts
     from ballrain.train.nonfinite import NonFiniteError, NonFiniteGuard, nonfinite_keys
-    from ballrain.train.ppo import (ActorCritic, RunningMeanStd, explained_variance, gae, normalize, normalize_tensor,
-                                    ppo_update, vtrace)
+    from ballrain.train.ppo import (ActorCritic, RunningMeanStd, explained_variance, gae, gae_batch_gpu, normalize,
+                                    normalize_tensor, ppo_update, rms_stats_tensors, vtrace)
     from ballrain.train.worker import WorkerSpec, worker_main
 
     run_dir = instances.runtime_dir() / "m2-train" / a.run
@@ -792,6 +1089,14 @@ def main(argv=None) -> int:
     n_act = 9
     dev = torch.device(a.device)
     is_cuda = dev.type == "cuda"
+    if is_cuda and not a.no_tf32:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    cuda_gen = torch.Generator(device=dev).manual_seed(a.seed) if is_cuda else None
+    update_fn = ppo_update
+    if a.fused_ppo:
+        from ballrain.train.fused_ppo_cuda import fused_ppo_update
+        update_fn = fused_ppo_update
     model = ActorCritic(n_obs, n_act, hidden, a.activation, a.actor_heads).to(dev)
     opt_fused_ok = False
     if is_cuda:
@@ -953,8 +1258,15 @@ def main(argv=None) -> int:
     def broadcast(qs=None, with_model=True):
         if cu.cfg.weighted:
             cu.set_bin_fail({b: 1.0 - float(np.mean(v)) for b, v in cu_bins.items() if len(v) >= 10})
+        if gpusim_env is not None and qs is None:
+            if hasattr(gpusim_env, "set_policy"):
+                gpusim_env.set_policy(model if with_model else None, rms.state_dict(), cu.state_dict(),
+                                      counters["update"])
+                return
         msg = build_broadcast_msg(counters["update"], rms, cu, model if with_model else None)
         require_finite("publish", {k: msg[k] for k in ("model", "rms") if k in msg})
+        if vecenv_pool is not None and qs is None and hasattr(vecenv_pool, "broadcast"):
+            vecenv_pool.broadcast(msg)
         for q in (qs or ctrl_qs):
             q.put(msg)
         if hub is not None and qs is None and with_model:
@@ -1011,13 +1323,30 @@ def main(argv=None) -> int:
             template["branch_assets"] = env_cfg.branch_assets
         hub = RemoteHub(parse_addr(a.remote_listen), key, in_q, template, log=log.msg)
         log.msg(f"remote hub listening on {a.remote_listen} (remote backend {a.remote_backend})")
-    for i in range(a.workers):
-        s, q, p = start_worker(i)
-        specs.append(s), ctrl_qs.append(q), procs.append(p)
-    (run_dir / "pids.json").write_text(json.dumps({"learner": os.getpid(), "workers": [p.pid for p in procs],
-                                                   "copies": names}), encoding="utf-8")
-    log.msg(f"run {a.run}: {a.workers} workers on {names[0] if names else '-'}..{names[-1] if names else '-'}, obs {n_obs}, seed {a.seed}, "
-            f"frontier {cu.frontier}, device {a.device}")
+    gpusim_env = None
+    vecenv_pool = None
+    if a.gpusim:
+        from ballrain.gpusim import GPUSimVecEnv
+        gpusim_env = GPUSimVecEnv(env_cfg, batch_steps=a.batch_steps, seed=a.seed, device=dev)
+        log.msg(f"run {a.run}: gpusim Track B engine, obs {n_obs}, seed {a.seed}, frontier {cu.frontier}, device {a.device}")
+    elif a.vecenv:
+        from ballrain import vecenv as _vecenv_mod
+        vec_cls = getattr(_vecenv_mod, "SHMVecEnv", getattr(_vecenv_mod, "VecEnv", None))
+        if vec_cls is None:
+            raise SystemExit("--vecenv: ballrain.vecenv has no SHMVecEnv / VecEnv class")
+        vecenv_pool = vec_cls(env_cfg, n_workers=a.workers, copy_offset=a.copy_offset, seed=a.seed,
+                              chunk=a.chunk, hidden=hidden, activation=a.activation, actor_heads=a.actor_heads,
+                              device=a.device)
+        log.msg(f"run {a.run}: vecenv SHM pool ({a.workers} workers), obs {n_obs}, seed {a.seed}, "
+                f"frontier {cu.frontier}, device {a.device}")
+    else:
+        for i in range(a.workers):
+            s, q, p = start_worker(i)
+            specs.append(s), ctrl_qs.append(q), procs.append(p)
+        (run_dir / "pids.json").write_text(json.dumps({"learner": os.getpid(), "workers": [p.pid for p in procs],
+                                                       "copies": names}), encoding="utf-8")
+        log.msg(f"run {a.run}: {a.workers} workers on {names[0] if names else '-'}..{names[-1] if names else '-'}, obs {n_obs}, seed {a.seed}, "
+                f"frontier {cu.frontier}, device {a.device}")
     broadcast()
 
     # rolling statistics
@@ -1108,34 +1437,76 @@ def main(argv=None) -> int:
             counters["first_finish"] = counters["update"]
             log.msg(f"MILESTONE first finish: start frame {r['start_frame']}, SR {r['sr_ms']}")
 
-    def save_ckpt():
-        require_finite("save", learner_state())  # latest.pt stays the last finite checkpoint
-        state = {"model": model.state_dict(), "opt": opt.state_dict(), "rms": rms.state_dict(),
-                 "curriculum": cu.state_dict(), "counters": dict(counters, wall_s=counters["wall_s"] + time.time() - t_start),
-                 "best": best, "args": saved_args(a), "n_obs": n_obs, "n_act": n_act, **checkpoint_config(env_cfg)}
-        if anchor is not None:  # family statistics and teacher snapshots (--resume continues them)
-            state["anchor"] = anchor.state_dict()
-        f = run_dir / f"ckpt_{counters['update']:06d}.pt"
-        torch.save(state, f)
-        tmp = run_dir / "latest.pt.tmp"
-        torch.save(state, tmp)
+    _ckpt_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-save")
+    _ckpt_future: concurrent.futures.Future | None = None
+
+    def flush_ckpt():
+        nonlocal _ckpt_future
+        if _ckpt_future is not None:
+            fut = _ckpt_future
+            _ckpt_future = None
+            fut.result()
+
+    def _clone_cpu_tree(tree):
+        if torch.is_tensor(tree):
+            return tree.detach().cpu().clone() if tree.device.type == "cpu" else tree.detach().cpu()
+        if isinstance(tree, dict):
+            return {k: _clone_cpu_tree(v) for k, v in tree.items()}
+        if isinstance(tree, list):
+            return [_clone_cpu_tree(v) for v in tree]
+        if isinstance(tree, tuple):
+            return tuple(_clone_cpu_tree(v) for v in tree)
+        return copy.deepcopy(tree)
+
+    def _replace_retry(src_path: Path, dst_path: Path, warn_prefix: str) -> bool:
         for attempt in range(12):
             try:
-                os.replace(tmp, ckpt_path)
-                break
+                os.replace(src_path, dst_path)
+                return True
             except PermissionError as e:
                 if attempt == 11:
-                    log.msg(f"WARNING: latest.pt replace skipped after 12 retries (file busy: {e}); {f.name} saved")
-                else:
-                    time.sleep(min(0.5, 0.05 * (attempt + 1)))
+                    log.msg(f"WARNING: {warn_prefix} replace skipped after 12 retries (file busy: {e})")
+                    return False
+                time.sleep(min(0.5, 0.05 * (attempt + 1)))
+        return False
+
+    def _write_ckpt_task(state: dict, u_ckpt: int) -> None:
+        f = run_dir / f"ckpt_{u_ckpt:06d}.pt"
+        f_tmp = run_dir / f"ckpt_{u_ckpt:06d}.pt.tmp"
+        torch.save(state, f_tmp)
+        _replace_retry(f_tmp, f, f.name)
+        tmp = run_dir / "latest.pt.tmp"
+        torch.save(state, tmp)
+        if not _replace_retry(tmp, ckpt_path, "latest.pt"):
+            log.msg(f"WARNING: {f.name} saved while latest.pt was busy")
         old = sorted(run_dir.glob("ckpt_*.pt"))
         for o in old[:-5]:
-            u = int(o.stem.split("_")[1])
-            if u % a.ckpt_keep_every != 0:
+            u_old = int(o.stem.split("_")[1])
+            if u_old % a.ckpt_keep_every != 0:
                 try:
                     o.unlink(missing_ok=True)
                 except PermissionError:
                     pass
+
+    def save_ckpt(sync: bool = False):
+        nonlocal _ckpt_future
+        model_cpu = {k: (v.detach().cpu().clone() if v.device.type == "cpu" else v.detach().cpu())
+                     for k, v in model.state_dict().items()}
+        opt_cpu = _clone_cpu_tree(opt.state_dict())
+        rms_cpu = rms.state_dict()
+        require_finite("save", {"model": model_cpu, "opt": opt_cpu, "rms": rms_cpu})  # latest.pt stays finite
+        u_ckpt = int(counters["update"])
+        state = {"model": model_cpu, "opt": opt_cpu, "rms": rms_cpu,
+                 "curriculum": copy.deepcopy(cu.state_dict()),
+                 "counters": dict(counters, wall_s=counters["wall_s"] + time.time() - t_start),
+                 "best": dict(best), "args": saved_args(a), "n_obs": n_obs, "n_act": n_act, **checkpoint_config(env_cfg)}
+        if anchor is not None:  # family statistics and teacher snapshots (--resume continues them)
+            state["anchor"] = copy.deepcopy(anchor.state_dict())
+        flush_ckpt()
+        if sync:
+            _write_ckpt_task(state, u_ckpt)
+        else:
+            _ckpt_future = _ckpt_executor.submit(_write_ckpt_task, state, u_ckpt)
 
     guard = None
     if a.auto_rollback:
@@ -1313,7 +1684,8 @@ def main(argv=None) -> int:
             raise SystemExit(f"--teacher-s-max {a.teacher_s_max}: must be above --teacher-s-min and within the line ({length:.1f})")
         teacher = {"model": tmodel, "rms": tck["rms"], "col": sl.start, "lo": a.teacher_s_min / length,
                    "hi": None if a.teacher_s_max is None else a.teacher_s_max / length,
-                   "u0": counters["update"], "n_obs": t_obs}
+                   "u0": counters["update"], "n_obs": t_obs,
+                   "rms_gpu": rms_stats_tensors(tck["rms"], dev) if is_cuda else None}
         log.msg(f"teacher {a.teacher} (update {tck['counters']['update']}): KL coef {a.teacher_coef}"
                 + (f" -> {a.teacher_coef_floor} over {a.teacher_decay_updates} updates" if a.teacher_decay_updates else "")
                 + f" on route s >= {a.teacher_s_min:g}"
@@ -1343,7 +1715,8 @@ def main(argv=None) -> int:
             if not ew >= 0:
                 raise SystemExit(f"--teacher-extra {e['ckpt']}: weight {e.get('weight')!r} is not >= 0")
             teacher["extra"].append({"model": emodel, "rms": eck["rms"], "lo": lo / length, "hi": hi / length,
-                                     "n_obs": e_obs, "camera": e.get("camera", "tas"), "weight": ew})
+                                     "n_obs": e_obs, "camera": e.get("camera", "tas"), "weight": ew,
+                                     "rms_gpu": rms_stats_tensors(eck["rms"], dev) if is_cuda else None})
             log.msg(f"teacher-extra {e['ckpt']} (update {eck.get('counters', {}).get('update')}): "
                     + ("same KL coef" if ew == 1.0 else f"KL coef x {ew:g}") + f" on route s {lo:g}-{hi:g}")
 
@@ -1518,75 +1891,38 @@ def main(argv=None) -> int:
         and (a.teacher_camera == "tas" or any(e.get("camera", "tas") == "tas" for e in (teacher.get("extra") or ())))
     )
 
+    teacher_eval = (
+        TeacherEvaluator(teacher, teacher_needs_tas_cam, a.teacher_camera, cam_view, cam_view_tensor, n_obs, n_act, dev)
+        if teacher is not None else None
+    )
+
     def teacher_terms(raw, raw_t=None):
         """Teacher log-probabilities on the batch (the teacher's own observation statistics), the route mask, the
         coefficient of this update, per-state KL multipliers (None when every --teacher-extra weight is 1).
-
-        Computes the winning teacher per row (later --teacher-extra entries override earlier ones and the main teacher)
-        before running any forward pass, skips dead cam_view when no teacher uses 'tas', and keeps everything on GPU
-        when raw_t is provided.
         """
-        n_rows = len(raw)
-        s_col = raw[:, teacher["col"]]
-        mask = s_col >= teacher["lo"]
-        if teacher.get("hi") is not None:
-            mask &= s_col <= teacher["hi"]
-        owner = np.where(mask, 0, -1).astype(np.int32)
-        w = None
-        extras = teacher.get("extra") or ()
-        for k, e in enumerate(extras, start=1):
-            m = (s_col >= e["lo"]) & (s_col <= e["hi"])
-            if e.get("weight", 1.0) != 1.0 or w is not None:
-                w = np.ones(n_rows, np.float32) if w is None else w
-                w[m] = e.get("weight", 1.0)
-            if m.any():
-                owner[m] = k
-                mask = mask | m
-
         coef = a.teacher_coef
         if a.teacher_decay_updates and a.teacher_coef_floor is not None:
             f = min(1.0, (counters["update"] - teacher["u0"]) / a.teacher_decay_updates)
             coef = a.teacher_coef + (a.teacher_coef_floor - a.teacher_coef) * f
-
         if raw_t is not None:
-            raw_tas_t = cam_view_tensor(raw_t) if teacher_needs_tas_cam else raw_t
-            lt_t = torch.zeros((n_rows, n_act), dtype=torch.float32, device=dev)
-            with torch.no_grad():
-                idx0 = np.flatnonzero(owner == 0)
-                if idx0.size:
-                    r0_t = raw_tas_t if a.teacher_camera == "tas" else raw_t
-                    i0_t = torch.as_tensor(idx0, dtype=torch.long, device=dev)
-                    x0 = normalize_tensor(r0_t.index_select(0, i0_t)[:, :teacher["n_obs"]], teacher["rms"])
-                    lt_t.index_copy_(0, i0_t, torch.log_softmax(teacher["model"].actor_logits(x0), -1))
-                for k, e in enumerate(extras, start=1):
-                    idxk = np.flatnonzero(owner == k)
-                    if idxk.size:
-                        re_t = raw_tas_t if e.get("camera", "tas") == "tas" else raw_t
-                        ik_t = torch.as_tensor(idxk, dtype=torch.long, device=dev)
-                        xe = normalize_tensor(re_t.index_select(0, ik_t)[:, :e["n_obs"]], e["rms"])
-                        lt_t.index_copy_(0, ik_t, torch.log_softmax(e["model"].actor_logits(xe), -1))
-            mask_t = torch.as_tensor(mask, dtype=torch.bool, device=dev)
-            w_t = None if w is None else torch.as_tensor(w, dtype=torch.float32, device=dev)
+            lt_t, mask_t, w_t = teacher_eval.eval_gpu(raw_t, use_cuda_graph=(dev.type == "cuda"))
             return lt_t, mask_t, coef, w_t
-
-        raw_tas = cam_view(raw) if teacher_needs_tas_cam else raw
-        lt = np.zeros((n_rows, n_act), dtype=np.float32)
-        with torch.no_grad():
-            idx0 = np.flatnonzero(owner == 0)
-            if idx0.size:
-                r0 = raw_tas if a.teacher_camera == "tas" else raw
-                x0 = torch.as_tensor(normalize(r0[idx0, :teacher["n_obs"]], teacher["rms"]), device=a.device)
-                lt[idx0] = torch.log_softmax(teacher["model"].actor_logits(x0), -1).cpu().numpy()
-            for k, e in enumerate(extras, start=1):
-                idxk = np.flatnonzero(owner == k)
-                if idxk.size:
-                    re_ = raw_tas if e.get("camera", "tas") == "tas" else raw
-                    xe = torch.as_tensor(normalize(re_[idxk, :e["n_obs"]], e["rms"]), device=a.device)
-                    lt[idxk] = torch.log_softmax(e["model"].actor_logits(xe), -1).cpu().numpy()
+        lt, mask, w = teacher_eval.eval_cpu(raw)
         return lt, mask, coef, w
 
-    def watch_entropy(obs_n, raw, obs_n_t=None):
+    def watch_entropy(obs_n, raw, obs_n_t=None, raw_t=None):
         """Entropy of the current (behaviour) policy on the batch states inside the watched route window."""
+        if obs_n_t is not None and raw_t is not None:
+            m_t = (raw_t[:, watch[0]] >= watch[1]) & (raw_t[:, watch[0]] <= watch[2])
+            idx_t = torch.nonzero(m_t, as_tuple=False).squeeze(-1)
+            n_w = int(idx_t.numel())
+            if n_w == 0:
+                return {"watch_entropy": float("nan"), "watch_n": 0.0}
+            with torch.no_grad():
+                x = obs_n_t.index_select(0, idx_t)
+                lp = torch.log_softmax(model.actor_logits(x), -1)
+                ent = float(-(lp.exp() * lp).sum(-1).mean())
+            return {"watch_entropy": ent, "watch_n": float(n_w)}
         m = (raw[:, watch[0]] >= watch[1]) & (raw[:, watch[0]] <= watch[2])
         n = int(m.sum())
         if n == 0:
@@ -1614,6 +1950,7 @@ def main(argv=None) -> int:
             log.msg(msg + f"; no checkpoint of a bin with reach >= {guard.good} (candidates {cands[:5]}), not rolled back")
             guard.rolled_back(u)
         else:
+            flush_ckpt()
             src = torch.load(f, weights_only=False)
             load_policy(src, load_opt=True)  # a checkpoint from before a growth is grown again (optimiser included)
             for g in opt.param_groups:
@@ -1637,6 +1974,7 @@ def main(argv=None) -> int:
         drop_hist: dict = {}  # "local|remote:lag" -> dropped chunks since the last log line
         wait_hist: list = []  # seconds blocked waiting for data per batch, since the last log line
         sil_gpu = {"rev": -1, "raw_t": None, "act_t": None, "ret_t": None}
+        pinned_buf = PinnedBatchBuffer(dev, n_obs) if (is_cuda and gpusim_env is None) else None
 
         def sync_sil_gpu():
             """Keep GPU copies of SILBuffer arrays synced only when the buffer's revision advances."""
@@ -1654,106 +1992,165 @@ def main(argv=None) -> int:
             n = 0
             tc = time.perf_counter()
             t_wait = 0.0  # time blocked in data_q.get this batch (data arriving slower than the learner takes it)
-            while n < a.batch_steps:
+            vec_batch = None
+            gpu_rollout = None
+            if gpusim_env is not None:
                 if (run_dir / "STOP").is_file():
                     stop = True
                     break
-                try:
-                    tw0 = time.perf_counter()
-                    m = in_q.get(timeout=30)
-                    t_wait += time.perf_counter() - tw0
-                except queue.Empty:
-                    dead = [i for i, p in enumerate(procs) if not p.is_alive()]
-                    if dead:
-                        log.msg(f"workers not alive: {dead}")
-                    continue
-                if "fatal" in m and m.get("remote"):
-                    if sil is not None:
-                        sil.drop_worker(m["wid"])
-                    log.msg(f"remote worker {m['wid']} fatal: {m['fatal'][-800:]}")
-                    continue
-                if "fatal" in m:
-                    i = m["wid"]
-                    if sil is not None:
-                        sil.drop_worker(i, names[i])
-                    restarts[i] += 1
-                    counters["worker_restarts"] += 1
-                    log.msg(f"worker {i} fatal (restart {restarts[i]}): {m['fatal'][-1500:]}")
-                    procs[i].join(timeout=30)
-                    if not a.fake and a.backend == "retail":
-                        stop_copies([names[i]], log.msg)
-                    if restarts[i] > 20:
-                        raise RuntimeError(f"worker {i} keeps failing")
-                    s, q, p = start_worker(i, restarts[i])
-                    specs[i], ctrl_qs[i], procs[i] = s, q, p
-                    broadcast([q])
-                    continue
-                for e in m.get("errors", []):
-                    log.msg(f"worker {m['wid']} error: {e[-800:]}")
-                for r in m.get("runs", []):
+                gpu_rollout = (gpusim_env.rollout(model, rms.state_dict(), a.batch_steps)
+                               if hasattr(gpusim_env, "rollout") else gpusim_env.collect(a.batch_steps))
+                for e in gpu_rollout.get("episodes", ()):
+                    handle_episode(e)
+                for r in gpu_rollout.get("runs", ()):
                     handle_run(r)
-                if "obs" not in m:
-                    continue
-                be = m.get("backend", a.backend)
-                if m.get("pool"):  # volunteer-pool data (ballrain.pool.learner_link): its own flag and lag bound; nothing
-                    # of a refused / dropped pool chunk reaches the statistics (frames, reset_frac, the remote watchdog)
-                    lag = counters["update"] - int(m["version"])
-                    if not a.pool_ingest:
-                        counters["pool_refused"] = counters.get("pool_refused", 0) + 1
-                        if not pool_warned[0]:
-                            log.msg("pool chunks arrive but --pool-ingest is off: dropped (counted in pool_refused)")
-                            pool_warned[0] = True
+                counters["frames"] += int(gpu_rollout.get("frames", 0))
+                n = int(gpu_rollout["actions"].numel())
+            elif vecenv_pool is not None:
+                if (run_dir / "STOP").is_file():
+                    stop = True
+                    break
+                vec_batch = vecenv_pool.collect(a.batch_steps)
+                for e in vec_batch.get("episodes", ()):
+                    handle_episode(e)
+                for r in vec_batch.get("runs", ()):
+                    handle_run(r)
+                counters["frames"] += int(vec_batch.get("frames", 0))
+                chunks = vec_batch.get("chunks") or []
+                n = int(len(vec_batch["actions"]))
+            else:
+                while n < a.batch_steps:
+                    if (run_dir / "STOP").is_file():
+                        stop = True
+                        break
+                    try:
+                        tw0 = time.perf_counter()
+                        m = in_q.get(timeout=30)
+                        t_wait += time.perf_counter() - tw0
+                    except queue.Empty:
+                        dead = [i for i, p in enumerate(procs) if not p.is_alive()]
+                        if dead:
+                            log.msg(f"workers not alive: {dead}")
                         continue
-                    if m["raw"].shape[1] != n_obs or lag > a.pool_max_lag or lag < 0:
-                        counters["pool_dropped"] = counters.get("pool_dropped", 0) + 1
-                        counters["pool_dropped_steps"] = counters.get("pool_dropped_steps", 0) + len(m["rewards"])
+                    if "fatal" in m and m.get("remote"):
+                        if sil is not None:
+                            sil.drop_worker(m["wid"])
+                        log.msg(f"remote worker {m['wid']} fatal: {m['fatal'][-800:]}")
                         continue
-                    counters["steps_pool"] = counters.get("steps_pool", 0) + len(m["rewards"])
+                    if "fatal" in m:
+                        i = m["wid"]
+                        if sil is not None:
+                            sil.drop_worker(i, names[i])
+                        restarts[i] += 1
+                        counters["worker_restarts"] += 1
+                        log.msg(f"worker {i} fatal (restart {restarts[i]}): {m['fatal'][-1500:]}")
+                        procs[i].join(timeout=30)
+                        if not a.fake and a.backend == "retail":
+                            stop_copies([names[i]], log.msg)
+                        if restarts[i] > 20:
+                            raise RuntimeError(f"worker {i} keeps failing")
+                        s, q, p = start_worker(i, restarts[i])
+                        specs[i], ctrl_qs[i], procs[i] = s, q, p
+                        broadcast([q])
+                        continue
+                    for e in m.get("errors", []):
+                        log.msg(f"worker {m['wid']} error: {e[-800:]}")
+                    for r in m.get("runs", []):
+                        handle_run(r)
+                    if "obs" not in m:
+                        continue
+                    be = m.get("backend", a.backend)
+                    if m.get("pool"):  # volunteer-pool data (ballrain.pool.learner_link): its own flag and lag bound; nothing
+                        # of a refused / dropped pool chunk reaches the statistics (frames, reset_frac, the remote watchdog)
+                        lag = counters["update"] - int(m["version"])
+                        if not a.pool_ingest:
+                            counters["pool_refused"] = counters.get("pool_refused", 0) + 1
+                            if not pool_warned[0]:
+                                log.msg("pool chunks arrive but --pool-ingest is off: dropped (counted in pool_refused)")
+                                pool_warned[0] = True
+                            continue
+                        if m["raw"].shape[1] != n_obs or lag > a.pool_max_lag or lag < 0:
+                            counters["pool_dropped"] = counters.get("pool_dropped", 0) + 1
+                            counters["pool_dropped_steps"] = counters.get("pool_dropped_steps", 0) + len(m["rewards"])
+                            continue
+                        counters["steps_pool"] = counters.get("steps_pool", 0) + len(m["rewards"])
+                        counters["frames"] += m["frames"]
+                        pool_lags.append(lag)
+                        chunks.append(m)
+                        n += len(m["rewards"])
+                        continue
+                    for e in m["episodes"]:
+                        e["wid"] = m["wid"]
+                        e["backend"] = be
+                        handle_episode(e)
+                    counters[f"steps_{be}"] = counters.get(f"steps_{be}", 0) + len(m["rewards"])
+                    if m.get("remote"):
+                        remote_last[0] = time.time()
+                        remote_chunks[0] += 1
                     counters["frames"] += m["frames"]
-                    pool_lags.append(lag)
+                    reset_frac.append(m["t_reset"] / max(m["t_chunk"], 1e-9))
+                    if m["raw"].shape[1] != n_obs:  # a worker still on an older observation layout (remote, before its restart)
+                        if sil is not None:
+                            sil.drop_worker(m.get("wid"), m.get("copy"))
+                        counters["dropped_chunks"] += 1
+                        continue
+                    if counters["update"] - m["version"] > (a.max_stale_remote if m.get("remote") else a.max_stale):
+                        # by source and lag (versions behind), for the log line: are drops a backlog or late arrivals?
+                        if sil is not None:
+                            sil.drop_worker(m.get("wid"), m.get("copy"))
+                        dk = f"{'remote' if m.get('remote') else 'local'}:{min(counters['update'] - m['version'], 9)}"
+                        drop_hist[dk] = drop_hist.get(dk, 0) + 1
+                        counters["dropped_chunks"] += 1
+                        counters[f"dropped_{be}"] = counters.get(f"dropped_{be}", 0) + 1
+                        counters[f"dropped_steps_{be}"] = counters.get(f"dropped_steps_{be}", 0) + len(m["rewards"])
+                        continue
                     chunks.append(m)
                     n += len(m["rewards"])
-                    continue
-                for e in m["episodes"]:
-                    e["wid"] = m["wid"]
-                    e["backend"] = be
-                    handle_episode(e)
-                counters[f"steps_{be}"] = counters.get(f"steps_{be}", 0) + len(m["rewards"])
-                if m.get("remote"):
-                    remote_last[0] = time.time()
-                    remote_chunks[0] += 1
-                counters["frames"] += m["frames"]
-                reset_frac.append(m["t_reset"] / max(m["t_chunk"], 1e-9))
-                if m["raw"].shape[1] != n_obs:  # a worker still on an older observation layout (remote, before its restart)
-                    if sil is not None:
-                        sil.drop_worker(m.get("wid"), m.get("copy"))
-                    counters["dropped_chunks"] += 1
-                    continue
-                if counters["update"] - m["version"] > (a.max_stale_remote if m.get("remote") else a.max_stale):
-                    # by source and lag (versions behind), for the log line: are drops a backlog or late arrivals?
-                    if sil is not None:
-                        sil.drop_worker(m.get("wid"), m.get("copy"))
-                    dk = f"{'remote' if m.get('remote') else 'local'}:{min(counters['update'] - m['version'], 9)}"
-                    drop_hist[dk] = drop_hist.get(dk, 0) + 1
-                    counters["dropped_chunks"] += 1
-                    counters[f"dropped_{be}"] = counters.get(f"dropped_{be}", 0) + 1
-                    counters[f"dropped_steps_{be}"] = counters.get(f"dropped_steps_{be}", 0) + len(m["rewards"])
-                    continue
-                chunks.append(m)
-                n += len(m["rewards"])
-            if stop or not chunks:
+            if stop or n == 0 or (gpu_rollout is None and vec_batch is None and not chunks):
                 break
             collect_times.append(time.perf_counter() - tc)
             wait_hist.append(t_wait)
-            raw = np.concatenate([c["raw"] for c in chunks])
+
             # Non-finite guard (ballrain.train.nonfinite): a batch with a non-finite value, or an update whose loss /
             # gradient turns non-finite, is skipped: model, optimiser and observation statistics stay as before it. It
             # still counts as an update, like the first batch (version, broadcast, log / checkpoint cadence unchanged).
             u_next = counters["update"] + 1
             rms_prev = rms.state_dict()
             raw_t = None
-            if is_cuda:
-                raw_t = torch.as_tensor(raw, dtype=torch.float32, device=dev)
+            raw = None
+            pin_slot = None
+            if gpu_rollout is not None:
+                raw_t = gpu_rollout["raw"].reshape(-1, n_obs)
+                if bool(torch.isfinite(raw_t).all()):
+                    skipped = False
+                    rms.update_tensor(raw_t)
+                else:
+                    skipped = True
+                    counters["nonfinite_skipped"] += 1
+                    nf_guard.consecutive += 1
+                    if nf_guard.consecutive > nf_guard.max_consecutive:
+                        raise NonFiniteError("non-finite raw observations from gpusim")
+            elif vec_batch is not None:
+                if is_cuda:
+                    clens = np.asarray(vec_batch["chunk_lens"], dtype=np.int64)
+                    pin_slot = pinned_buf.upload_flat(vec_batch, n, len(clens))
+                    raw_t = pin_slot["gpu_raw"][:n]
+                    raw = pin_slot["pin_raw_np"][:n]
+                    if bool(torch.isfinite(raw_t).all()):
+                        skipped = False
+                        rms.update_tensor(raw_t)
+                    else:
+                        nf_guard.check(u_next, chunks, {"raw": np.asarray(raw, dtype=np.float32)}, model, opt)
+                        skipped = True
+                else:
+                    raw = np.asarray(vec_batch["raw"], dtype=np.float32).reshape(-1, n_obs)
+                    skipped = nf_guard.check(u_next, chunks, {"raw": raw}, model, opt)
+                    if not skipped:
+                        rms.update(raw)
+            elif is_cuda:
+                pin_slot = pinned_buf.upload_chunks(chunks, n)
+                raw_t = pin_slot["gpu_raw"][:n]
+                raw = pin_slot["pin_raw_np"][:n]
                 if bool(torch.isfinite(raw_t).all()):
                     skipped = False
                 else:
@@ -1763,10 +2160,11 @@ def main(argv=None) -> int:
                 if not skipped:
                     rms.update_tensor(raw_t)
             else:
+                raw = np.concatenate([c["raw"] for c in chunks])
                 skipped = nf_guard.check(u_next, chunks, {"raw": raw}, model, opt)  # before it reaches the statistics
                 if not skipped:
                     rms.update(raw)
-            counters["steps"] += len(raw)
+            counters["steps"] += n
             tu = time.perf_counter()
             ustats, astats = {}, {}
             if skipped:
@@ -1777,35 +2175,114 @@ def main(argv=None) -> int:
                 first = False
             else:
                 rms_sd = rms.state_dict()
+                rms_gpu = rms_stats_tensors(rms_sd, dev) if is_cuda else None
                 if is_cuda:
-                    obs_n_t = normalize_tensor(raw_t, rms_sd)
+                    obs_n_t = normalize_tensor(raw_t, rms_sd, stats=rms_gpu)
                     obs_n = None
-                    pool_terms = pool_correction(chunks, obs_n_t) if a.pool_correction == "vtrace" else {}
+                    pool_terms = pool_correction(chunks, obs_n_t) if (chunks and a.pool_correction == "vtrace") else {}
                 else:
                     obs_n_t = None
                     obs_n = normalize(raw, rms_sd)
-                    pool_terms = pool_correction(chunks, obs_n) if a.pool_correction == "vtrace" else {}
-                advs, rets, logps, vals = [], [], [], []
-                for i, c in enumerate(chunks):
-                    if i in pool_terms:
-                        adv_i, ret_i, lp_i, v_i = pool_terms[i]
+                    pool_terms = pool_correction(chunks, obs_n) if (chunks and a.pool_correction == "vtrace") else {}
+
+                act_t = logp_t = adv_t = ret_t = vals_t = None
+                act_np = logp_np = adv_np = ret_np = vals_np = None
+
+                if gpu_rollout is not None:
+                    r_g = gpu_rollout["rewards"]
+                    v_g = gpu_rollout["values"]
+                    term_g = gpu_rollout["terminated"]
+                    trunc_g = gpu_rollout["truncated"]
+                    tv_g = gpu_rollout["trunc_values"]
+                    lv_g = gpu_rollout.get("last_values", gpu_rollout.get("last_value"))
+                    if r_g.dim() == 1:
+                        B_g = int(lv_g.numel())
+                        T_g = int(r_g.numel()) // B_g
+                        r_g, v_g = r_g.view(B_g, T_g), v_g.view(B_g, T_g)
+                        term_g, trunc_g = term_g.view(B_g, T_g), trunc_g.view(B_g, T_g)
+                        tv_g = tv_g.view(B_g, T_g)
+                    adv_t, ret_t = gae_batch_gpu(r_g, v_g, term_g, trunc_g, tv_g, lv_g,
+                                                 a.gamma, a.lam, a.reward_scale)
+                    adv_t = adv_t.reshape(-1)
+                    ret_t = ret_t.reshape(-1)
+                    act_t = gpu_rollout["actions"].reshape(-1)
+                    logp_t = gpu_rollout["logp"].reshape(-1)
+                    vals_t = gpu_rollout["values"].reshape(-1)
+                elif is_cuda and not pool_terms:
+                    if vec_batch is not None:
+                        clens = np.asarray(vec_batch["chunk_lens"], dtype=np.int64)
+                        c_cnt = len(clens)
+                        uniform_len = int(clens[0]) if c_cnt > 0 and bool((clens == clens[0]).all()) else 0
                     else:
-                        adv_i, ret_i = gae(c, a.gamma, a.lam, a.reward_scale)
-                        lp_i, v_i = c["logp"], c["values"]
-                    advs.append(adv_i), rets.append(ret_i), logps.append(lp_i), vals.append(v_i)
-                act_np = np.concatenate([c["actions"] for c in chunks])
-                logp_np = np.concatenate(logps).astype(np.float32)
-                adv_np = np.concatenate(advs)
-                ret_np = np.concatenate(rets)
-                vals_np = np.concatenate(vals)
+                        c_cnt = len(chunks)
+                        t0_len = len(chunks[0]["rewards"]) if chunks else 0
+                        uniform_len = t0_len if (t0_len > 0 and all(len(c["rewards"]) == t0_len for c in chunks)) else 0
+                    if uniform_len > 0:
+                        adv_2d, ret_2d = gae_batch_gpu(
+                            pin_slot["gpu_rew"][:n].view(c_cnt, uniform_len),
+                            pin_slot["gpu_val"][:n].view(c_cnt, uniform_len),
+                            pin_slot["gpu_term"][:n].view(c_cnt, uniform_len),
+                            pin_slot["gpu_trunc"][:n].view(c_cnt, uniform_len),
+                            pin_slot["gpu_tval"][:n].view(c_cnt, uniform_len),
+                            pin_slot["gpu_lval"][:c_cnt],
+                            a.gamma, a.lam, a.reward_scale,
+                        )
+                        adv_t = adv_2d.reshape(-1)
+                        ret_t = ret_2d.reshape(-1)
+                        act_t = pin_slot["gpu_act"][:n]
+                        logp_t = pin_slot["gpu_logp"][:n]
+                        vals_t = pin_slot["gpu_val"][:n]
+                        act_np = pin_slot["pin_act_np"][:n]
+                        logp_np = pin_slot["pin_logp_np"][:n]
+                        vals_np = pin_slot["pin_val_np"][:n]
+
+                if adv_t is None and adv_np is None:
+                    advs, rets, logps, vals = [], [], [], []
+                    for i, c in enumerate(chunks):
+                        if i in pool_terms:
+                            adv_i, ret_i, lp_i, v_i = pool_terms[i]
+                        else:
+                            adv_i, ret_i = gae(c, a.gamma, a.lam, a.reward_scale)
+                            lp_i, v_i = c["logp"], c["values"]
+                        advs.append(adv_i), rets.append(ret_i), logps.append(lp_i), vals.append(v_i)
+                    act_np = pin_slot["pin_act_np"][:n] if pin_slot is not None else np.concatenate([c["actions"] for c in chunks])
+                    logp_np = np.concatenate(logps).astype(np.float32)
+                    adv_np = np.concatenate(advs)
+                    ret_np = np.concatenate(rets)
+                    vals_np = np.concatenate(vals)
+                    if is_cuda:
+                        act_t = pin_slot["gpu_act"][:n]
+                        pin_slot["pin_logp_np"][:n] = logp_np
+                        pin_slot["pin_adv_np"][:n] = adv_np
+                        pin_slot["pin_ret_np"][:n] = ret_np
+                        pin_slot["pin_val_np"][:n] = vals_np
+                        pin_slot["gpu_logp"][:n].copy_(pin_slot["pin_logp"][:n], non_blocking=True)
+                        pin_slot["gpu_adv"][:n].copy_(pin_slot["pin_adv"][:n], non_blocking=True)
+                        pin_slot["gpu_ret"][:n].copy_(pin_slot["pin_ret"][:n], non_blocking=True)
+                        pin_slot["gpu_val"][:n].copy_(pin_slot["pin_val"][:n], non_blocking=True)
+                        logp_t = pin_slot["gpu_logp"][:n]
+                        adv_t = pin_slot["gpu_adv"][:n]
+                        ret_t = pin_slot["gpu_ret"][:n]
+                        vals_t = pin_slot["gpu_val"][:n]
+
                 batch = {"obs": obs_n_t if is_cuda else obs_n, "actions": act_np,
                          "logp": logp_np, "adv": adv_np, "ret": ret_np}
                 skw, sstats = {}, {}
-                if sil is not None and updates_this_process >= a.value_warmup:
+                if gpu_rollout is not None and "sil_obs" in gpu_rollout and updates_this_process >= a.value_warmup:
+                    adv_std = float(adv_t.std(correction=0))
+                    if len(gpu_rollout["sil_act"]) > 0:
+                        skw = {"sil_obs": normalize_tensor(gpu_rollout["sil_obs"], rms_sd, stats=rms_gpu),
+                               "sil_act": gpu_rollout["sil_act"], "sil_ret": gpu_rollout["sil_ret"],
+                               "sil_coef": a.sil_coef, "sil_scale": adv_std, "sil_batch": a.sil_batch,
+                               "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax}
+                elif sil is not None and updates_this_process >= a.value_warmup and (chunks or raw is not None):
+                    if adv_np is None:
+                        adv_np = adv_t.cpu().numpy()
+                        ret_np = ret_t.cpu().numpy()
                     adv_std = float(adv_np.std())
                     if is_cuda:
                         sync_sil_gpu()
-                        sil_obs_t = normalize_tensor(sil_gpu["raw_t"], rms_sd) if len(sil) else None
+                        sil_obs_t = normalize_tensor(sil_gpu["raw_t"], rms_sd, stats=rms_gpu) if len(sil) else None
                         rev_before = sil._rev
                         sstats["sil_dropped"] = sil.refresh(sil_value_fn(model, a.device), sil_obs_t, adv_std)
                         sstats["sil_added"] = sil.offer(chunks, raw, act_np, ret_np, adv_np, adv_std)
@@ -1814,7 +2291,7 @@ def main(argv=None) -> int:
                         if len(sil):
                             if sil._rev != rev_before or sil_obs_t is None:
                                 sync_sil_gpu()
-                                sil_obs_t = normalize_tensor(sil_gpu["raw_t"], rms_sd)
+                                sil_obs_t = normalize_tensor(sil_gpu["raw_t"], rms_sd, stats=rms_gpu)
                             skw = {"sil_obs": sil_obs_t, "sil_act": sil_gpu["act_t"], "sil_ret": sil_gpu["ret_t"],
                                    "sil_coef": a.sil_coef, "sil_scale": adv_std, "sil_batch": a.sil_batch,
                                    "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax}
@@ -1829,7 +2306,7 @@ def main(argv=None) -> int:
                                    "sil_coef": a.sil_coef, "sil_scale": adv_std, "sil_batch": a.sil_batch,
                                    "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax}
                     sstats["sil_size"] = len(sil)
-                wstats = watch_entropy(obs_n, raw, obs_n_t=obs_n_t) if watch is not None else {}
+                wstats = watch_entropy(obs_n, raw, obs_n_t=obs_n_t, raw_t=raw_t) if watch is not None else {}
                 model.train()
                 value_only = updates_this_process < a.value_warmup
                 tl, tm, tc, tw = (teacher_terms(raw, raw_t=raw_t)
@@ -1838,27 +2315,19 @@ def main(argv=None) -> int:
                 if anchor is not None:
                     ta0 = time.perf_counter()
                     obs_n_anchor = obs_n_t.cpu().numpy() if is_cuda else obs_n
-                    al, aw, astats = anchor_terms(chunks, raw, obs_n_anchor, rms_prev)
+                    raw_anchor = raw if raw is not None else raw_t.cpu().numpy()
+                    al, aw, astats = anchor_terms(chunks, raw_anchor, obs_n_anchor, rms_prev)
                     astats["terms_s"] = time.perf_counter() - ta0
                     if al is not None:
                         akw = {"anchor_logp": al, "anchor_weight": aw, "anchor_coef": a.anchor_coef}
                 tu_ppo = time.perf_counter()
                 dkw = {}
                 if demo is not None and not value_only:
-                    if "raw_t" in demo:
-                        dkw = {"demo_obs": normalize_tensor(demo["raw_t"], rms_sd),
-                               "demo_act": demo["act_t"], "demo_coef": demo_coef_now()}
-                    else:
-                        dkw = {"demo_obs": normalize(demo["raw"], rms_sd), "demo_act": demo["act"],
-                               "demo_coef": demo_coef_now()}
+                    dkw = subsample_demo(demo, rms_sd, rms_gpu, sample_n=16384, gen=cuda_gen, dev=dev)
+                    dkw["demo_coef"] = demo_coef_now()
                 if is_cuda:
                     # Single GPU finiteness pre-check avoids scanning 23 MiB arrays on CPU and avoids copying obs_n_t
                     # back to host unless a non-finite batch/update actually occurs.
-                    act_t = torch.as_tensor(act_np, dtype=torch.long, device=dev)
-                    logp_t = torch.as_tensor(logp_np, dtype=torch.float32, device=dev)
-                    adv_t = torch.as_tensor(adv_np, dtype=torch.float32, device=dev)
-                    ret_t = torch.as_tensor(ret_np, dtype=torch.float32, device=dev)
-                    vals_t = torch.as_tensor(vals_np, dtype=torch.float32, device=dev)
                     fin_checks = [torch.isfinite(obs_n_t).all(), torch.isfinite(logp_t).all(),
                                   torch.isfinite(adv_t).all(), torch.isfinite(ret_t).all(),
                                   torch.isfinite(vals_t).all()]
@@ -1868,6 +2337,13 @@ def main(argv=None) -> int:
                         fin_checks.append(torch.isfinite(torch.as_tensor(akw["anchor_logp"], device=dev)).all())
                         fin_checks.append(torch.isfinite(torch.as_tensor(akw["anchor_weight"], device=dev)).all())
                     if not bool(torch.stack(fin_checks).all()):
+                        if adv_np is None:
+                            adv_np = adv_t.cpu().numpy()
+                            ret_np = ret_t.cpu().numpy()
+                        if act_np is None:
+                            act_np = act_t.cpu().numpy()
+                            logp_np = logp_t.cpu().numpy()
+                            vals_np = vals_t.cpu().numpy()
                         cpu_batch = {"obs": obs_n_t.cpu().numpy(), "actions": act_np,
                                      "logp": logp_np, "adv": adv_np, "ret": ret_np}
                         tl_cpu = tl.cpu().numpy() if torch.is_tensor(tl) else tl
@@ -1880,15 +2356,22 @@ def main(argv=None) -> int:
                                                  **dkw, **akw, **skw)
                     else:
                         gpu_batch = {"obs": obs_n_t, "actions": act_t, "logp": logp_t, "adv": adv_t, "ret": ret_t}
-                        ustats = ppo_update(model, opt, gpu_batch, a.epochs, a.minibatch, a.clip, a.vf_coef, a.ent_coef,
-                                            a.max_grad_norm, a.device, gen, a.target_kl, teacher_logp=tl,
-                                            teacher_mask=tm, teacher_coef=tc, teacher_weight=tw,
-                                            value_only=value_only, **dkw, **akw, **skw)
+                        ustats = update_fn(model, opt, gpu_batch, a.epochs, a.minibatch, a.clip, a.vf_coef, a.ent_coef,
+                                           a.max_grad_norm, a.device, cuda_gen, a.target_kl, teacher_logp=tl,
+                                           teacher_mask=tm, teacher_coef=tc, teacher_weight=tw,
+                                           value_only=value_only, **dkw, **akw, **skw)
                         nf = ustats.pop("nonfinite", None)
                         if nf is None:
                             nf_guard.consecutive = 0
                         else:
                             # Materialize CPU arrays only on rare non-finite update so NonFiniteGuard writes exact dump.
+                            if adv_np is None:
+                                adv_np = adv_t.cpu().numpy()
+                                ret_np = ret_t.cpu().numpy()
+                            if act_np is None:
+                                act_np = act_t.cpu().numpy()
+                                logp_np = logp_t.cpu().numpy()
+                                vals_np = vals_t.cpu().numpy()
                             cpu_arrays = {"obs": obs_n_t.cpu().numpy(), "actions": act_np, "logp": logp_np,
                                           "adv": adv_np, "ret": ret_np, "values": vals_np}
                             if tl is not None:
@@ -1902,7 +2385,10 @@ def main(argv=None) -> int:
                             detail = {"epoch": nf.pop("epoch"), "minibatch": nf.pop("minibatch"),
                                       **({} if rows is None else {"minibatch_rows": rows}),
                                       **{f"term_{k}": v for k, v in nf.items() if k != "term"}}
-                            nf_guard._skip(u_next, "update", nf["term"], chunks, cpu_arrays, detail, model, opt)
+                            if chunks:
+                                nf_guard._skip(u_next, "update", nf["term"], chunks, cpu_arrays, detail, model, opt)
+                            else:
+                                nf_guard.consecutive += 1
                             ustats = None
                 else:
                     ustats = nf_guard.update(u_next, chunks, {"values": vals_np}, model, opt, batch, a.epochs,
@@ -1927,12 +2413,21 @@ def main(argv=None) -> int:
                     skipped, ustats = True, {}
                     rms.load_state_dict(rms_prev)
                 else:
-                    ustats["explained_var"] = explained_variance(vals_np, ret_np)
+                    if is_cuda and adv_np is None:
+                        vt = torch.var(ret_t, correction=0)
+                        ustats["explained_var"] = float("nan") if float(vt) == 0.0 else float(
+                            1.0 - torch.var(ret_t - vals_t, correction=0) / vt)
+                        ustats["adv_std"] = float(adv_t.std(correction=0))
+                        ustats["ret_mean"] = float(ret_t.mean())
+                    else:
+                        ustats["explained_var"] = explained_variance(vals_np, ret_np)
+                        ustats["adv_std"] = float(adv_np.std())
+                        ustats["ret_mean"] = float(ret_np.mean())
                     for k, v in pool_stats(chunks).items():  # TensorBoard only: updates.csv keeps its columns
                         log.tb.add_scalar(f"pool/{k}", v, counters["steps"])
-                    ustats["adv_std"] = float(adv_np.std())
-                    ustats["ret_mean"] = float(ret_np.mean())
                     ustats.update(wstats)
+            if pin_slot is not None:
+                pinned_buf.mark_done(pin_slot)
             if skipped:  # counted in counters["nonfinite_skipped"] by the guard
                 pool_lags.clear()  # the skipped batch's pool statistics do not enter the next update's
                 pool_rho.clear()
@@ -2110,6 +2605,10 @@ def main(argv=None) -> int:
         raise
     finally:
         log.msg("stopping workers")
+        if gpusim_env is not None and hasattr(gpusim_env, "close"):
+            gpusim_env.close()
+        if vecenv_pool is not None and hasattr(vecenv_pool, "close"):
+            vecenv_pool.close()
         if hub is not None:
             hub.close()
         for q in ctrl_qs:
@@ -2142,9 +2641,10 @@ def main(argv=None) -> int:
             if st:
                 log.msg(f"stopped leftover game processes: {st}")
         try:
-            save_ckpt()
+            save_ckpt(sync=True)
         except Exception as e:  # noqa: BLE001
             log.msg(f"final checkpoint failed: {e}")
+        _ckpt_executor.shutdown(wait=True)
         log.msg(f"stopped at update {counters['update']}, steps {counters['steps']}")
         log.flush()
         for q in ctrl_qs + [data_q]:  # unread messages (e.g. to dead workers) must not block the exit
