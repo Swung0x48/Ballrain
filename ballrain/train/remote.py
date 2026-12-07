@@ -24,16 +24,231 @@ from pathlib import Path
 import os
 import queue
 import socket
+import struct
 import threading
 import time
 import traceback
 from multiprocessing.connection import Client, Listener
 from multiprocessing.reduction import ForkingPickler
 
+import numpy as np
+
 from ..branch_assets import uses_custom_rules, uses_entry_context
 from ..branch_move import uses_branch_move
 
 PROTOCOL = 1
+
+COMPRESS_MAGIC = b"BRZ1"
+COMPRESS_THRESHOLD = 4096  # only compress payloads larger than 4 KiB
+COMPRESS_MIN_SAVING_RATIO = 0.98  # fall back to raw pickle unless framed bytes < 98% of raw
+_CODEC_ORDER = ("zstd", "lz4_block", "lz4_frame", "zlib")
+_CODEC_IDS = {"zstd": 1, "lz4_block": 2, "lz4_frame": 3, "zlib": 4}
+_ID_TO_CODEC = {v: k for k, v in _CODEC_IDS.items()}
+_FRAME_HDR = struct.Struct("<4sBBHQ")  # magic, codec_id, flags, reserved, uncompressed_len
+_FLAG_PACKED_ARRAYS = 0x01
+
+
+class _ArrRef:
+    """Pickle-safe placeholder for an extracted numpy array inside a compressed frame."""
+    __slots__ = ("idx",)
+
+    def __init__(self, idx: int):
+        self.idx = idx
+
+    def __reduce__(self):
+        return (_ArrRef, (self.idx,))
+
+
+def _probe_codecs() -> dict[str, tuple]:
+    """Return {codec_name: (compress_fn, decompress_fn)} for codecs available in this Python."""
+    codecs: dict[str, tuple] = {}
+    try:
+        import compression.zstd as _cz  # Python 3.14+ stdlib
+        codecs["zstd"] = (
+            lambda b: _cz.compress(b, level=1),
+            lambda b, raw_len: _cz.decompress(b),
+        )
+    except ImportError:
+        try:
+            import zstandard as _zstd
+            codecs["zstd"] = (
+                lambda b: _zstd.ZstdCompressor(level=1).compress(b),
+                lambda b, raw_len: _zstd.ZstdDecompressor().decompress(b, max_output_size=raw_len),
+            )
+        except ImportError:
+            pass
+    try:
+        import lz4.block as _lz4b
+        codecs["lz4_block"] = (
+            lambda b: _lz4b.compress(b, store_size=True),
+            lambda b, raw_len: _lz4b.decompress(b),
+        )
+    except ImportError:
+        pass
+    try:
+        import lz4.frame as _lz4f
+        codecs["lz4_frame"] = (
+            lambda b: _lz4f.compress(b),
+            lambda b, raw_len: _lz4f.decompress(b),
+        )
+    except ImportError:
+        pass
+    try:
+        import zlib as _zlib
+        codecs["zlib"] = (
+            lambda b: _zlib.compress(b, level=1),
+            lambda b, raw_len: _zlib.decompress(b),
+        )
+    except ImportError:
+        pass
+    return codecs
+
+
+def supported_codecs() -> list[str]:
+    """Advertised codecs in preference order, honoring the BALLRAIN_REMOTE_COMPRESS kill switch."""
+    flag = os.environ.get("BALLRAIN_REMOTE_COMPRESS", "").strip().lower()
+    if flag in ("0", "false", "off", "no"):
+        return []
+    avail = _probe_codecs()
+    if flag in _CODEC_ORDER:
+        return [flag] if flag in avail else []
+    return [name for name in _CODEC_ORDER if name in avail]
+
+
+def negotiate_codec(local_codecs, peer_codecs) -> str | None:
+    """Pick the highest-priority codec in local_codecs also supported by peer_codecs."""
+    if not local_codecs or not peer_codecs:
+        return None
+    peer_set = set(peer_codecs)
+    for c in local_codecs:
+        if c in peer_set:
+            return c
+    return None
+
+
+def _extract_arrays(obj, arrs: list[np.ndarray]):
+    if isinstance(obj, np.ndarray) and not obj.dtype.hasobject:
+        idx = len(arrs)
+        arrs.append(obj)
+        return _ArrRef(idx)
+    if isinstance(obj, dict):
+        return {k: _extract_arrays(v, arrs) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_extract_arrays(v, arrs) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_extract_arrays(v, arrs) for v in obj)
+    return obj
+
+
+def _restore_arrays(obj, arrs: list[np.ndarray]):
+    if isinstance(obj, _ArrRef):
+        return arrs[obj.idx]
+    if isinstance(obj, dict):
+        return {k: _restore_arrays(v, arrs) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_restore_arrays(v, arrs) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_restore_arrays(v, arrs) for v in obj)
+    return obj
+
+
+def encode_message(msg, codec: str | None) -> bytes:
+    """Serialize (and optionally byte-shuffle + compress) a hub/bridge message.
+
+    Falls back to standard ForkingPickler bytes when codec is None, payload <= 4 KiB,
+    or compression does not shrink the frame.
+    """
+    if codec is None:
+        return ForkingPickler.dumps(msg).tobytes()
+    avail = _probe_codecs()
+    pair = avail.get(codec)
+    if pair is None:
+        return ForkingPickler.dumps(msg).tobytes()
+    compress_fn, _ = pair
+    codec_id = _CODEC_IDS[codec]
+
+    arrs: list[np.ndarray] = []
+    skel = _extract_arrays(msg, arrs)
+    total_arr_bytes = sum(a.nbytes for a in arrs)
+    if total_arr_bytes <= COMPRESS_THRESHOLD:
+        raw_pkl = ForkingPickler.dumps(msg).tobytes()
+        if len(raw_pkl) <= COMPRESS_THRESHOLD:
+            return raw_pkl
+        comp = compress_fn(raw_pkl)
+        frame = _FRAME_HDR.pack(COMPRESS_MAGIC, codec_id, 0, 0, len(raw_pkl)) + comp
+        if len(frame) < int(len(raw_pkl) * COMPRESS_MIN_SAVING_RATIO):
+            return frame
+        return raw_pkl
+
+    c_arrs: list[np.ndarray] = []
+    metas = []
+    for a in arrs:
+        c = a if (a.ndim == 0 or a.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(a)
+        es = c.dtype.itemsize
+        nb = c.nbytes
+        shuf = 1 if (nb > 0 and es > 1) else 0
+        c_arrs.append(c)
+        metas.append((c.dtype, c.shape, shuf, nb))
+
+    meta_b = ForkingPickler.dumps((skel, metas)).tobytes()
+    raw_len = 4 + len(meta_b) + total_arr_bytes
+    buf = bytearray(raw_len)
+    struct.pack_into("<I", buf, 0, len(meta_b))
+    buf[4:4 + len(meta_b)] = meta_b
+    pos = 4 + len(meta_b)
+    for c, (_, _, shuf, nb) in zip(c_arrs, metas):
+        if nb == 0:
+            continue
+        u8 = np.frombuffer(c, dtype=np.uint8)
+        dst = np.frombuffer(buf, dtype=np.uint8, count=nb, offset=pos)
+        if shuf:
+            es = c.dtype.itemsize
+            dst.reshape(es, nb // es)[:] = u8.reshape(nb // es, es).T
+        else:
+            dst[:] = u8
+        pos += nb
+
+    comp = compress_fn(buf)
+    frame = _FRAME_HDR.pack(COMPRESS_MAGIC, codec_id, _FLAG_PACKED_ARRAYS, 0, raw_len) + comp
+    if len(frame) < int(raw_len * COMPRESS_MIN_SAVING_RATIO):
+        return frame
+    return ForkingPickler.dumps(msg).tobytes()
+
+
+def decode_message(data: bytes | bytearray | memoryview):
+    """Decode a message produced by encode_message or legacy ForkingPickler.dumps."""
+    mv = memoryview(data)
+    if len(mv) < _FRAME_HDR.size or mv[:4].tobytes() != COMPRESS_MAGIC:
+        return ForkingPickler.loads(mv)
+    _, codec_id, flags, _, raw_len = _FRAME_HDR.unpack_from(mv, 0)
+    codec = _ID_TO_CODEC.get(codec_id)
+    if codec is None:
+        raise ValueError(f"unknown remote compression codec id: {codec_id}")
+    pair = _probe_codecs().get(codec)
+    if pair is None:
+        raise RuntimeError(f"remote compression codec {codec!r} is not available in this environment")
+    _, decompress_fn = pair
+    raw_buf = decompress_fn(mv[_FRAME_HDR.size:], raw_len)
+    if not (flags & _FLAG_PACKED_ARRAYS):
+        return ForkingPickler.loads(raw_buf)
+    meta_len = struct.unpack_from("<I", raw_buf, 0)[0]
+    raw_mv = memoryview(raw_buf)
+    skel, metas = ForkingPickler.loads(raw_mv[4:4 + meta_len])
+    pos = 4 + meta_len
+    arrs: list[np.ndarray] = []
+    for dt, shape, shuf, nb in metas:
+        arr = np.empty(shape, dtype=dt)
+        if nb > 0:
+            src = np.frombuffer(raw_mv, dtype=np.uint8, count=nb, offset=pos)
+            dst = np.frombuffer(arr, dtype=np.uint8)
+            if shuf:
+                es = dt.itemsize
+                dst.reshape(nb // es, es)[:] = src.reshape(es, nb // es).T
+            else:
+                dst[:] = src
+            pos += nb
+        arrs.append(arr)
+    return _restore_arrays(skel, arrs)
 
 
 def parse_addr(s: str) -> tuple[str, int]:
@@ -56,7 +271,7 @@ class RemoteHub:
         self._next_base = wid_base
         self._block = wid_block
         self.conns: dict = {}  # host -> info
-        self.stats = {"connects": 0, "disconnects": 0, "chunks": 0, "bytes_params": 0}
+        self.stats = {"connects": 0, "disconnects": 0, "chunks": 0, "bytes_params": 0, "bytes_chunks": 0}
         self._stop = False
         self._listener = Listener(addr, authkey=authkey)
         self._th = threading.Thread(target=self._accept, name="remote-hub", daemon=True)
@@ -135,22 +350,43 @@ class RemoteHub:
                 conn.send({"type": "error", "error": "non-default branch rules require branch_rules_version=1"})
                 return
             host = f"{hello.get('host', '?')}#{hello.get('session', 0)}"
+            hub_codecs = supported_codecs()
+            peer_codecs = hello.get("codecs")
+            shared_codecs = (
+                [c for c in hub_codecs if c in set(peer_codecs)]
+                if isinstance(peer_codecs, (list, tuple)) and hub_codecs
+                else []
+            )
+            codec = shared_codecs[0] if shared_codecs else None
             known = self.conns.get(hello.get("host"))
             base = known["wid_base"] if known else self._next_base
             if not known:
                 self._next_base += self._block
-            conn.send({"type": "config", "template": self.template, "template_id": self.template_id, "wid_base": base})
+            conn.send({
+                "type": "config",
+                "template": self.template,
+                "template_id": self.template_id,
+                "wid_base": base,
+                "codecs": shared_codecs,
+                "codec": codec,
+            })
             info = {"conn": conn, "wid_base": base, "host": hello.get("host"), "backend": hello.get("backend"),
-                    "connected": time.time(), "chunks": 0}
+                    "codec": codec, "connected": time.time(), "chunks": 0}
             self.conns[hello.get("host")] = info
             self.stats["connects"] += 1
             self.log(f"remote hub: {host} connected ({hello.get('n_workers')} workers, backend {hello.get('backend')}, "
-                     f"wid {base}..)")
+                     f"wid {base}.., codec {codec or 'raw'})")
             alive = {"ok": True}
-            snd = threading.Thread(target=self._sender, args=(conn, alive), daemon=True, name="remote-send")
+            snd = threading.Thread(target=self._sender, args=(conn, alive, codec), daemon=True, name="remote-send")
             snd.start()
             while alive["ok"] and not self._stop:
-                m = conn.recv()
+                if codec is not None and hasattr(conn, "recv_bytes"):
+                    raw_msg = conn.recv_bytes()
+                    if hasattr(self, "stats"):
+                        self.stats["bytes_chunks"] = self.stats.get("bytes_chunks", 0) + len(raw_msg)
+                    m = decode_message(raw_msg)
+                else:
+                    m = conn.recv()
                 if m.get("type") == "data":
                     d = m["msg"]
                     d["wid"] = base + int(d.get("wid", 0))
@@ -181,17 +417,26 @@ class RemoteHub:
             with self._cond:
                 self._cond.notify_all()
 
-    def _serialize_params(self, msg: dict) -> bytes:
+    def _serialize_params(self, msg: dict, codec: str | None = None) -> bytes:
         with self._ser_lock:
             cached = self._latest_bytes
             if cached is not None and cached[0] is msg:
-                return cached[1]
-            data = ForkingPickler.dumps({"type": "params", "msg": msg}).tobytes()
+                by_codec = cached[1]
+                if isinstance(by_codec, dict):
+                    if codec in by_codec:
+                        return by_codec[codec]
+                elif codec is None:
+                    return by_codec
+            data = encode_message({"type": "params", "msg": msg}, codec)
             if self._latest is msg:
-                self._latest_bytes = (msg, data)
+                cached = self._latest_bytes
+                if cached is not None and cached[0] is msg and isinstance(cached[1], dict):
+                    cached[1][codec] = data
+                else:
+                    self._latest_bytes = (msg, {codec: data})
             return data
 
-    def _sender(self, conn, alive):
+    def _sender(self, conn, alive, codec: str | None = None):
         sent = None
         try:
             while alive["ok"] and not self._stop:
@@ -202,7 +447,7 @@ class RemoteHub:
                 if not alive["ok"] or self._stop or msg is None or msg is sent:
                     continue
                 if hasattr(conn, "send_bytes"):
-                    payload = self._serialize_params(msg)
+                    payload = self._serialize_params(msg, codec)
                     conn.send_bytes(payload)
                     self.stats["bytes_params"] += len(payload)
                 else:
@@ -262,6 +507,8 @@ class RemoteBridge:
         self.host = host or socket.gethostname()
         self.session = 0
         self.conn = None
+        self._codec: str | None = None
+        self._conn_codec = None
         self.template = None
         self.template_id = None
         self.wid_base = None
@@ -291,14 +538,15 @@ class RemoteBridge:
                             capabilities[CAPABILITY] = reach_version(mechanisms=True)
                         except (RuntimeError, OSError):
                             pass  # can still serve runs without this capability
+                        local_codecs = supported_codecs()
                         cc.send({**capabilities, "type": "hello", "protocol": PROTOCOL, "host": self.host, "session": self.session + 1,
                                  "branch_assets_version": 1, "branch_rules_version": 1, "multi_branch_v2": True,
                                  "actor_ball_type_v1": True, "branch_move_v1": True, "features_f8": True,
-                                 "branch_entry_context_v1": True,
+                                 "branch_entry_context_v1": True, "codecs": local_codecs,
                                  "backend": self.label, "n_workers": len(self.copies)})
                         if not cc.poll(30):
                             raise ConnectionError("no config within 30 s")
-                        box["conn"], box["msg"] = cc, cc.recv()
+                        box["conn"], box["msg"], box["local_codecs"] = cc, cc.recv(), local_codecs
                     except BaseException as e:  # noqa: BLE001
                         box["error"] = e
                 th = threading.Thread(target=attempt, daemon=True, name="bridge-connect")
@@ -309,9 +557,18 @@ class RemoteBridge:
                 if "error" in box:
                     raise box["error"]
                 c, m = box["conn"], box["msg"]
+                local_codecs = box.get("local_codecs") or []
                 self.session += 1
                 if m.get("type") != "config":
                     raise ConnectionError(f"hub refused: {m}")
+                if "codec" in m:
+                    negotiated = m.get("codec")
+                else:
+                    negotiated = negotiate_codec(local_codecs, m.get("codecs"))
+                if negotiated is not None and negotiated not in local_codecs:
+                    negotiated = None
+                self._codec = negotiated
+                self._conn_codec = (c, negotiated)
                 if self.template is not None and m.get("template_id") != self.template_id:
                     # the learner was restarted with another configuration: restart the workers on the new template
                     self.log("bridge: the learner's worker template changed; restarting the workers")
@@ -321,7 +578,8 @@ class RemoteBridge:
                     self.template, self.wid_base, self.template_id = m["template"], m["wid_base"], m.get("template_id")
                 self._t_rx = time.time()
                 self.conn = c
-                self.log(f"bridge: connected to {self.addr} (session {self.session}, wid base {m['wid_base']})")
+                self.log(f"bridge: connected to {self.addr} (session {self.session}, wid base {m['wid_base']}, "
+                         f"codec {self._codec or 'raw'})")
                 return True
             except Exception as e:  # noqa: BLE001  (refused, timed out, auth)
                 if timeout_s is not None and time.time() - t0 > timeout_s:
@@ -377,6 +635,12 @@ class RemoteBridge:
             q.put(self._last_params)
 
     # --------------------------------------------------------------------------------- loop
+    def _codec_for(self, c) -> str | None:
+        pair = getattr(self, "_conn_codec", None)
+        if pair is not None and pair[0] is c:
+            return pair[1]
+        return getattr(self, "_codec", None)
+
     def _recv_loop(self):
         while not self.stop:
             c = self.conn
@@ -384,7 +648,12 @@ class RemoteBridge:
                 time.sleep(0.5)
                 continue
             try:
-                m = c.recv()
+                if self._codec_for(c) is not None and hasattr(c, "recv_bytes"):
+                    raw_msg = c.recv_bytes()
+                    self.counts["bytes_params"] = self.counts.get("bytes_params", 0) + len(raw_msg)
+                    m = decode_message(raw_msg)
+                else:
+                    m = c.recv()
             except (EOFError, OSError, ConnectionError):
                 self._lost(c)
                 continue
@@ -412,6 +681,7 @@ class RemoteBridge:
     def _lost(self, c):
         if self.conn is c:
             self.conn = None
+            self._codec = None
             # a worker started before the next learner has sent anything must not get the old learner's last
             # parameters (after the r8 NaN they were non-finite); it waits for the first parameters of the new session
             self._last_params = None
@@ -478,7 +748,13 @@ class RemoteBridge:
             self.counts["dropped"] += 1
             return
         try:
-            c.send({"type": "data", "msg": m})
+            codec = self._codec_for(c)
+            if codec is not None and hasattr(c, "send_bytes"):
+                payload = encode_message({"type": "data", "msg": m}, codec)
+                c.send_bytes(payload)
+                self.counts["bytes_forwarded"] = self.counts.get("bytes_forwarded", 0) + len(payload)
+            else:
+                c.send({"type": "data", "msg": m})
             self.counts["forwarded"] += 1
         except (OSError, EOFError, ConnectionError, ValueError):
             self.counts["dropped"] += 1
@@ -564,7 +840,11 @@ class RemoteBridge:
         c = self.conn
         if c is not None:
             try:
-                c.send({"type": "bye"})
+                codec = self._codec_for(c)
+                if codec is not None and hasattr(c, "send_bytes"):
+                    c.send_bytes(encode_message({"type": "bye"}, codec))
+                else:
+                    c.send({"type": "bye"})
                 c.close()
             except Exception:  # noqa: BLE001
                 pass
