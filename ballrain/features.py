@@ -7,6 +7,7 @@ docs/observations.md. FEATURE_VERSION changes whenever the meaning of an existin
 from __future__ import annotations
 
 import math
+import os
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 
@@ -33,6 +34,7 @@ SUPPORT_GAP = 1.0  # a floor-facing mindist within this gap is the ball's suppor
 SURFACE_SLOTS = ("none", "stone", "wood", "metal", "other")
 _SURFACE_IDX = {s: i for i, s in enumerate(SURFACE_SLOTS)}
 _EMPTY_TRIS = G.TriangleSet(np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, np.int64), grid_cell=None)
+_EMPTY_RAIL_QUERY = (np.zeros(0, np.int64), np.zeros((0, 3), np.float64), np.zeros(0, np.float64))
 _MESHES_BY_CK: dict = {}  # (id(LevelData), version) -> (LevelData, {ckid: [Mesh, ...]})
 
 
@@ -325,18 +327,25 @@ def _restore_features_f8(fields: dict) -> FeatureConfig:
 
 # ------------------------------------------------------------------------------- geometry cache
 
-GEOM_CACHE_VERSION = 1
+GEOM_CACHE_VERSION = 2
 _GEOM_MMAP_MIN_TRIS = 256
 
 
+def conformal_disabled() -> bool:
+    """Return True when BALLRAIN_NO_CONFORMAL is set to a truthy toggle (1/true/yes/on)."""
+    val = os.environ.get("BALLRAIN_NO_CONFORMAL", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
 def _geom_cache_key(tracker: GameTracker) -> str:
-    """Exact content key for LevelGeometry: hashes GEOM_CACHE_VERSION, walkable/weld/grid constants,
+    """Exact content key for LevelGeometry: hashes GEOM_CACHE_VERSION, walkable/weld/grid/conformal constants,
     and every static entity's owner CK ID, rail membership, and float64 meshes in builder order."""
     import hashlib
     import struct
     lvl = tracker.level
     h = hashlib.sha256()
-    h.update(f"geom-v{GEOM_CACHE_VERSION}|up={G.UP_WALKABLE!r}|weld={G.WELD!r}|cell=4.0|".encode())
+    conf_flag = 0 if conformal_disabled() else 1
+    h.update(f"geom-v{GEOM_CACHE_VERSION}|up={G.UP_WALKABLE!r}|weld={G.WELD!r}|cell={G.RAY_CELL!r}|conformal={conf_flag}|".encode())
     for ck in lvl.static_entities():
         is_rail = 1 if lvl.in_group(ck, G_RAILS) else 0
         meshes = lvl.meshes_of(ck)
@@ -365,12 +374,99 @@ class LevelGeometry:
                 items.append((ck, V, m.faces))
                 if lvl.in_group(ck, G_RAILS):
                     rail_items.append((ck, V, m.faces))
-        self.tris = G.TriangleSet.from_meshes(items)
-        rails = {ck for ck, _, _ in rail_items}
-        self.edges = G.BoundaryEdges(self.tris, owner_filter=lambda o: ~np.isin(o, list(rails)))
-        self.rails = G.TriangleSet.from_meshes(rail_items)
+        raw_tris = G.TriangleSet.from_meshes(items, grid_cell=None)
+        raw_count = len(raw_tris)
+        rail_owners = sorted({int(ck) for ck, _, _ in rail_items})
+        self._rail_owners = np.asarray(rail_owners, np.int64)
+        self._raw_tri_count = raw_count
+
+        if not conformal_disabled() and raw_count > 0:
+            from .conformal import conformal_merge_mesh
+            is_rail = np.isin(raw_tris.owner, self._rail_owners) if len(self._rail_owners) else np.zeros(raw_count, bool)
+            cm = conformal_merge_mesh(raw_tris, group_ids=is_rail)
+            self.tris = G.TriangleSet(cm.A, cm.B, cm.C, cm.owner, grid_cell=G.RAY_CELL)
+            r_mask = np.isin(cm.owner, self._rail_owners) if len(self._rail_owners) else np.zeros(len(cm.A), bool)
+            self.rails = G.TriangleSet(cm.A[r_mask], cm.B[r_mask], cm.C[r_mask], cm.owner[r_mask])
+            self.conformal = True
+            self.conformal_stats = dict(cm.stats)
+        else:
+            self.tris = G.TriangleSet(raw_tris.A, raw_tris.B, raw_tris.C, raw_tris.owner, grid_cell=G.RAY_CELL)
+            self.rails = G.TriangleSet.from_meshes(rail_items)
+            self.conformal = False
+            self.conformal_stats = {
+                "in_tris": raw_count,
+                "out_tris": raw_count,
+                "reduction": 1.0,
+                "patches": raw_count,
+                "merged_patches": 0,
+                "collapsed_vertices": 0,
+                "fallback_patches": 0,
+            }
+        self.edges = G.BoundaryEdges(self.tris, owner_filter=lambda o: ~np.isin(o, rail_owners))
         self.key = lvl.static_key()
         self._mmap = None
+
+    def conformal_arrays(self, dtype=np.float64) -> dict:
+        """Export lightweight contiguous static arrays (triangles, Grid2D CSR, packed ray cache,
+        rails, walkable BoundaryEdges, and conformal metadata) for native C++ and GPU consumers."""
+        dt = np.dtype(dtype)
+        if dt not in (np.dtype(np.float64), np.dtype(np.float32)):
+            raise TypeError(f"conformal_arrays dtype must be float64 or float32, got {dtype!r}")
+
+        def _f(arr):
+            return np.ascontiguousarray(arr, dtype=dt)
+
+        def _export_grid(pfx: str, g: G.Grid2D | None, out: dict) -> None:
+            if g is None:
+                out[f"{pfx}_grid_origin"] = np.zeros(2, dtype=dt)
+                out[f"{pfx}_grid_cell"] = 4.0
+                out[f"{pfx}_grid_shape"] = np.array([1, 1], dtype=np.int64)
+                out[f"{pfx}_grid_start"] = np.zeros(2, dtype=np.int64)
+                out[f"{pfx}_grid_items"] = np.zeros(0, dtype=np.int64)
+            else:
+                out[f"{pfx}_grid_origin"] = _f(g.origin)
+                out[f"{pfx}_grid_cell"] = float(g.cell)
+                out[f"{pfx}_grid_shape"] = np.array([int(g.shape[0]), int(g.shape[1])], dtype=np.int64)
+                out[f"{pfx}_grid_start"] = np.ascontiguousarray(g._start64(), dtype=np.int64)
+                out[f"{pfx}_grid_items"] = np.ascontiguousarray(g._items64(), dtype=np.int64)
+
+        def _export_triset(pfx: str, ts: G.TriangleSet, out: dict, include_rcache: bool) -> None:
+            out[f"{pfx}_A"] = _f(ts.A)
+            out[f"{pfx}_B"] = _f(ts.B)
+            out[f"{pfx}_C"] = _f(ts.C)
+            out[f"{pfx}_N"] = _f(ts.N)
+            out[f"{pfx}_lo"] = _f(ts.lo)
+            out[f"{pfx}_hi"] = _f(ts.hi)
+            out[f"{pfx}_owner"] = np.ascontiguousarray(ts.owner, dtype=np.int64)
+            _export_grid(pfx, ts.grid, out)
+            if include_rcache:
+                if ts.grid is not None and len(ts):
+                    rs, rit, R = ts._ray_cache()
+                    out[f"{pfx}_rc_start"] = np.ascontiguousarray(rs, dtype=np.int64)
+                    out[f"{pfx}_rc_items"] = np.ascontiguousarray(rit, dtype=np.int64)
+                    out[f"{pfx}_rc_R"] = _f(R)
+                else:
+                    out[f"{pfx}_rc_start"] = np.zeros(2, dtype=np.int64)
+                    out[f"{pfx}_rc_items"] = np.zeros(0, dtype=np.int64)
+                    out[f"{pfx}_rc_R"] = np.zeros((0, 16), dtype=dt)
+
+        out: dict = {}
+        _export_triset("tris", self.tris, out, include_rcache=True)
+        ro = getattr(self, "_rail_owners", None)
+        if ro is None:
+            ro = np.unique(self.rails.owner) if len(self.rails) else np.zeros(0, np.int64)
+        out["tris_is_rail"] = np.ascontiguousarray(
+            np.isin(self.tris.owner, ro) if len(ro) and len(self.tris) else np.zeros(len(self.tris), bool),
+            dtype=bool,
+        )
+        _export_triset("rails", self.rails, out, include_rcache=False)
+        out["edges_S0"] = _f(self.edges.S0)
+        out["edges_S1"] = _f(self.edges.S1)
+        _export_grid("edges", self.edges.grid, out)
+        out["conformal"] = bool(getattr(self, "conformal", False))
+        out["raw_tri_count"] = int(getattr(self, "_raw_tri_count", len(self.tris)))
+        out["conformal_tri_count"] = int(len(self.tris))
+        return out
 
     def close(self) -> None:
         """Drop references to any backing shared read-only mmap bundle."""
@@ -382,7 +478,13 @@ class LevelGeometry:
     def to_mmap_payload(self, precompute_rcache: bool = True) -> tuple[dict[str, np.ndarray], dict]:
         """Serialize static geometry arrays + grid/rcache metadata for read-only shared mmap caching."""
         arrays: dict[str, np.ndarray] = {}
-        meta: dict = {"geom_version": GEOM_CACHE_VERSION}
+        meta: dict = {
+            "geom_version": GEOM_CACHE_VERSION,
+            "conformal": bool(getattr(self, "conformal", False)),
+            "raw_tri_count": int(getattr(self, "_raw_tri_count", len(self.tris))),
+            "conformal_stats": dict(getattr(self, "conformal_stats", {})),
+            "rail_owners": [int(x) for x in getattr(self, "_rail_owners", ())],
+        }
 
         def _pack_triset(pfx: str, ts: G.TriangleSet, pack_rcache: bool) -> None:
             arrays[f"{pfx}_A"] = ts.A
@@ -491,7 +593,7 @@ class LevelGeometry:
             if f"{pfx}_rc_R" not in arrs:
                 return False
             R = arrs[f"{pfx}_rc_R"]
-            if R.dtype != np.float64 or R.shape != (n, 14):
+            if R.dtype != np.float64 or R.shape != (n, 16):
                 return False
             if rc_mode == "own":
                 if f"{pfx}_rc_start" not in arrs or f"{pfx}_rc_items" not in arrs:
@@ -552,6 +654,10 @@ class LevelGeometry:
             g.edges = G.BoundaryEdges.from_arrays(arrs["edges_S0"], arrs["edges_S1"], grid=_unpack_grid("edges"))
             g.key = key
             g._mmap = bundle
+            g.conformal = bool(meta.get("conformal", False))
+            g._raw_tri_count = int(meta.get("raw_tri_count", len(g.tris)))
+            g.conformal_stats = dict(meta.get("conformal_stats") or {})
+            g._rail_owners = np.asarray(meta.get("rail_owners") or (), dtype=np.int64)
             return g
         except (KeyError, TypeError, ValueError):
             return None
@@ -568,7 +674,7 @@ def level_geometry(tracker: GameTracker, cache_size: int = 4, cache_dir=None,
     from .mmapcache import get_or_build_mmap, mmap_disabled
 
     lvl = tracker.level
-    vk = (id(lvl), lvl.version)
+    vk = (id(lvl), lvl.version, not conformal_disabled())
     hit = _KEY_OF.get(vk)
     # the entry holds the object itself: a freed LevelData's id can be reused by a new one with the same version,
     # and an id-only key would then hand back the old level's content key (and its geometry)
@@ -598,7 +704,7 @@ def level_geometry(tracker: GameTracker, cache_size: int = 4, cache_dir=None,
             def _builder():
                 built = LevelGeometry(tracker)
                 stashed.append(built)
-                if len(built.tris) < min_tris:
+                if built._raw_tri_count < min_tris:
                     return None, None  # tiny level: keep writeable in-memory, skip disk cache
                 return built.to_mmap_payload(precompute_rcache=True)
 
@@ -1317,7 +1423,8 @@ class FeatureExtractor:
             F["edge_mesh"][0] = (d if d < 12.0 else 12.0) / 12.0
             info["edge_mesh"] = d
         if c.contacts:  # f8: one rail query for rail_dist and rails_lr (the same nearest point as rails.closest)
-            rq = info["rail_query"] = rail_query(geo.rails, pos, c.rail_radius)
+            rq = rail_query(geo.rails, pos, c.rail_radius)
+            info["rail_query"] = _EMPTY_RAIL_QUERY if rq is None else rq
             k = int(np.argmin(rq[2])) if rq is not None else -1
             rc = {"d": float(rq[2][k]), "q": rq[1][k]} if k >= 0 and rq[2][k] <= c.rail_radius else None
         else:

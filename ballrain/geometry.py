@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover - depends on the environment
 
 UP_WALKABLE = 0.5  # |n_y| above this: walkable face
 WELD = 1e-3
+RAY_CELL = 2.0  # fine x-z grid cell for static LevelGeometry vertical rays
 
 
 def quat_matrix(q) -> np.ndarray:
@@ -469,7 +470,9 @@ def _ray_down_grid_packed(P, ox, oz, cell, nx, nz, start, items, R):
         bt = -1
         for j in range(start[c], start[c + 1]):
             t = items[j]
-            if x < R[t, 10] or x > R[t, 11] or z < R[t, 12] or z > R[t, 13]:
+            if bt >= 0 and R[t, 14] < best:
+                break
+            if py_lim < R[t, 15] or x < R[t, 10] or x > R[t, 11] or z < R[t, 12] or z > R[t, 13]:
                 continue
             px = x - R[t, 0]
             pz = z - R[t, 1]
@@ -483,7 +486,7 @@ def _ray_down_grid_packed(P, ox, oz, cell, nx, nz, start, items, R):
             hy = R[t, 7] + u * R[t, 8] + v * R[t, 9]
             if not (hy <= py_lim):
                 continue
-            if bt < 0 or hy >= best:
+            if bt < 0 or hy > best or (hy == best and t > bt):
                 best = hy
                 bt = t
         if bt >= 0:
@@ -599,7 +602,7 @@ class TriangleSet:
             return c
         A, B, C = self.A, self.B, self.C
         n = len(A)
-        R = np.empty((n, 14), np.float64)
+        R = np.empty((n, 16), np.float64)
         R[:, 0] = A[:, 0]
         R[:, 1] = A[:, 2]
         R[:, 2] = B[:, 0] - A[:, 0]
@@ -616,13 +619,18 @@ class TriangleSet:
         R[:, 11] = self.hi[:, 0] + pad
         R[:, 12] = self.lo[:, 2] - pad
         R[:, 13] = self.hi[:, 2] + pad
+        # Pad y bounds slightly so u,v in [-1e-9, 1+1e-9] edge hits never get skipped by tight y bounds
+        ypad = 1e-6 * np.maximum(self.hi[:, 1] - self.lo[:, 1], 1.0) + 1e-6
+        R[:, 14] = self.hi[:, 1] + ypad
+        R[:, 15] = self.lo[:, 1] - ypad
         ok = np.abs(R[:, 6]) > 1e-9
         g = self.grid
         s0 = g._start64()
         it0 = g._items64()
         keep = ok[it0]
         if keep.all():
-            rs, rit = s0, it0
+            rs = s0
+            rit = np.array(it0, dtype=np.int64, copy=True)
         else:
             rit = np.ascontiguousarray(it0[keep], np.int64)
             # map old CSR boundaries to filtered item indices
@@ -630,6 +638,15 @@ class TriangleSet:
             cs[0] = 0
             np.cumsum(keep, out=cs[1:])
             rs = np.ascontiguousarray(cs[s0], np.int64)
+        # Sort each cell's candidates by descending hi_y (and descending tri id on ties) for early break
+        hi_y = R[:, 14]
+        for cell_idx in range(len(rs) - 1):
+            a = int(rs[cell_idx])
+            b = int(rs[cell_idx + 1])
+            if b - a > 1:
+                sub = rit[a:b]
+                order = np.lexsort((-sub, -hi_y[sub]))
+                rit[a:b] = sub[order]
         self._rcache = (rs, rit, R)
         return self._rcache
 
