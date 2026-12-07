@@ -4,10 +4,72 @@
 // Copy of BallrainIO/src/Wire.h (same byte layout); kept separate so the headless patch set does not
 // reach into the mod's tree.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+#include <immintrin.h>
+inline void br_cpu_pause() { _mm_pause(); }
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__i386__) || defined(__x86_64__))
+inline void br_cpu_pause() { __builtin_ia32_pause(); }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+inline void br_cpu_pause() { __asm__ __volatile__("yield"); }
+#else
+inline void br_cpu_pause() {}
+#endif
+
+// Zero-copy shared-memory slot ABI (BALLRAIN_SOCK=shm:<map_name>[:<slot_idx>]).
+// Matches native/core byte-for-byte.
+constexpr uint32_t BR_SHM_MAGIC = 0x4D485342u;   // 'BSHM'
+constexpr uint32_t BR_SHM_VERSION = 1u;
+constexpr uint32_t BR_SHM_HOST_CLOSED = 1u << 0;
+constexpr uint32_t BR_SHM_AGENT_CLOSED = 1u << 0;
+
+struct alignas(64) BrShmFileHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t num_slots;
+    uint32_t slot_stride;
+    uint32_t header_bytes;
+    uint32_t reserved[11];
+};
+static_assert(sizeof(BrShmFileHeader) == 64, "BrShmFileHeader must be 64 bytes");
+
+struct alignas(64) BrShmSlotHeader {
+    // Cache line 0: Host -> Agent (0..63)
+    std::atomic<uint32_t> req_seq;
+    std::atomic<uint32_t> req_waiters;
+    uint32_t req_type;
+    uint32_t req_len;
+    uint32_t act_offset;
+    uint32_t act_cap;
+    uint32_t obs_offset;
+    uint32_t obs_cap;
+    std::atomic<uint32_t> host_flags;
+    std::atomic<uint32_t> resp_ack_seq;
+    uint32_t reserved0[6];
+
+    // Cache line 1: Agent -> Host (64..127)
+    std::atomic<uint32_t> resp_seq;
+    std::atomic<uint32_t> resp_waiters;
+    uint32_t resp_type;
+    uint32_t resp_len;
+    uint32_t mod_state;
+    uint32_t end_reason;
+    uint32_t frames_done;
+    uint32_t last_error;
+    uint64_t mod_seq;
+    std::atomic<uint32_t> agent_flags;
+    uint32_t reserved1[5];
+};
+static_assert(sizeof(BrShmSlotHeader) == 128, "BrShmSlotHeader must be 128 bytes");
+static_assert(sizeof(std::atomic<uint32_t>) == 4, "atomic<uint32_t> must be 4 bytes");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "atomic<uint32_t> must be lock-free");
+static_assert(offsetof(BrShmSlotHeader, resp_seq) == 64, "resp_seq must align on cache line 1");
+static_assert(offsetof(BrShmSlotHeader, mod_seq) == 96, "mod_seq must be 8-byte aligned");
 
 class Wire {
 public:

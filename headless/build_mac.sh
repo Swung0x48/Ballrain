@@ -20,15 +20,20 @@ JOBS=${JOBS:-$(( $(sysctl -n hw.ncpu 2>/dev/null || nproc) - 1 ))}
 mkdir -p "$WORK"
 rm -rf "$WORK/src"
 tar xf "$TAR" -C "$WORK"
-for p in "$HERE"/patches/0002-*.diff; do   # 0003 is the Windows x86 2002-DLL host (build_win.ps1)
+for p in "$HERE"/patches/0002-*.diff "$HERE"/patches/0004-*.diff; do   # 0003 is the Windows x86 2002-DLL host (build_win.ps1)
   echo "applying $(basename "$p")"
   patch -d "$WORK/src" -p1 --forward --quiet < "$p"
 done
 cp "$HERE/src/ballrain_agent.cpp" "$HERE/src/ballrain_agent.h" "$HERE/src/ballrain_wire.h" "$WORK/src/BallanceMMOServer/sim/"
+X87_MODE=${BMMO_PHYSICS_X87:-SOFT}
+FAST_NATIVE=${BMMO_FAST_NATIVE:-OFF}
+LTO_MODE=${BMMO_LTO:-OFF}
+BUILD_ID=${BMMO_BUILD_ID:-ballrain-headless-x87s}
 "$CMAKE" -S "$WORK/src" -B "$WORK/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(command -v "$NINJA")" \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_CLIENT=OFF -DBUILD_SERVER=ON -DBMMO_BUILD_SIM=ON -DBMMO_BUILD_SIM_ONLY=ON -DBMMO_BUILD_PHYSICS_RT=OFF \
-  -DBMMO_PHYSICS_PORTABLE_MATH=ON -DBMMO_PHYSICS_FP_STRICT=ON -DBMMO_PHYSICS_X87=SOFT -DBMMO_BUILD_ID=ballrain-headless-x87s \
+  -DBMMO_PHYSICS_PORTABLE_MATH=ON -DBMMO_PHYSICS_FP_STRICT=ON -DBMMO_PHYSICS_X87="$X87_MODE" \
+  -DBMMO_HEADLESS_FAST=ON -DBMMO_FAST_NATIVE="$FAST_NATIVE" -DBMMO_LTO="$LTO_MODE" -DBMMO_BUILD_ID="$BUILD_ID" \
   -DFETCHCONTENT_SOURCE_DIR_BMMO_SDL3="$SDL3_DIR" -DFETCHCONTENT_FULLY_DISCONNECTED=ON > "$WORK/configure.log" 2>&1 \
   || { tail -30 "$WORK/configure.log"; echo CONFIGURE-FAILED; exit 3; }
 start=$(date +%s)

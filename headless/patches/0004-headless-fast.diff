@@ -1,0 +1,534 @@
+diff --git a/BallanceMMOServer/CMakeLists.txt b/BallanceMMOServer/CMakeLists.txt
+index 6bee908..91eb669 100644
+--- a/BallanceMMOServer/CMakeLists.txt
++++ b/BallanceMMOServer/CMakeLists.txt
+@@ -170,6 +170,8 @@ if (BMMO_BUILD_SIM)
+     bmmo_add_build_id(BallanceMMOSim)
+     if (WIN32)
+         target_compile_definitions(BallanceMMOSim PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
++    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
++        target_link_libraries(BallanceMMOSim PUBLIC rt)
+     endif ()
+     # The rasterizer stub answers a reference made by the static render
+     # engine; it must be an object of the executable itself (an archive
+diff --git a/BallanceMMOServer/sim/headless_engine.cpp b/BallanceMMOServer/sim/headless_engine.cpp
+index 195d94e..4b08ff7 100644
+--- a/BallanceMMOServer/sim/headless_engine.cpp
++++ b/BallanceMMOServer/sim/headless_engine.cpp
+@@ -288,6 +288,7 @@ namespace bmmo::sim {
+     }
+ 
+     bool headless_engine::finish_load(const std::string& resolved_file, std::string& error) {
++        random_patched_done_ = false;
+         if (auto* interface_manager = InterfaceManager::GetManager(context_)) {
+             interface_manager->SetDriver(0);
+             interface_manager->SetScreenMode(0);
+@@ -371,9 +372,13 @@ namespace bmmo::sim {
+         // its scripts get a chance to draw from it.  Stops once
+         // Gameplay_Ingame is active so a long session does not keep scanning
+         // every object every tick.
+-        if (random_patch_ && !bmmo::game::script_active(context_, "Gameplay_Ingame")) {
+-            const int patched = bmmo::physics::install_random_block(context_);
+-            if (patched > 0) log("random block: " + std::to_string(patched) + " instances patched");
++        if (random_patch_ && !random_patched_done_) {
++            if (bmmo::game::script_active(context_, "Gameplay_Ingame")) {
++                random_patched_done_ = true;
++            } else {
++                const int patched = bmmo::physics::install_random_block(context_);
++                if (patched > 0) log("random block: " + std::to_string(patched) + " instances patched");
++            }
+         }
+         advance_level_request();
+         const CKERROR processed = context_->Process();
+@@ -461,6 +466,7 @@ namespace bmmo::sim {
+     }
+ 
+     void headless_engine::request_level(int level) {
++        random_patched_done_ = false;
+         // TASX: the x87 model's game-thread precision starts every level at 24 bits (the client mod does the same
+         // at its map load, bridge v35), before the level's first body.
+         if (CKIpionManager* manager = physics()) manager->ResetGamePrecision();
+@@ -553,6 +559,7 @@ namespace bmmo::sim {
+ 
+     bool headless_engine::load_level(int level, std::string& error) {
+         error.clear();
++        random_patched_done_ = false;
+         if (reset_precision_on_load_)
+             if (CKIpionManager* manager = physics()) manager->ResetGamePrecision();   // TASX, as request_level
+         if (!options_.map_file.empty() && !redirect_level_file(level, error)) return false;
+diff --git a/BallanceMMOServer/sim/headless_engine.hpp b/BallanceMMOServer/sim/headless_engine.hpp
+index 0fadbdd..7a8b1fb 100644
+--- a/BallanceMMOServer/sim/headless_engine.hpp
++++ b/BallanceMMOServer/sim/headless_engine.hpp
+@@ -75,13 +75,14 @@ namespace bmmo::sim {
+         // frame's own, as TASSupport sets the time manager's delta.
+         void set_frame_ms(float ms) { frame_ms_ = ms; }
+         // FALSE keeps the "Random" block the engine's own while a level loads (design 9.10 patches it by default).
+-        void set_random_patch(bool on) { random_patch_ = on; }
++        void set_random_patch(bool on) { random_patch_ = on; random_patched_done_ = false; }
+         // load_level resets the x87 model to 24 bits (BMMO hosts do at every level load, TASX).  FALSE keeps the
+         // process's state, as the 2002 game does (24 bits only until the process's first hull, then 64): a TAS replay
+         // needs it, or every VxMath / CK2_3D operation before the level's first hull runs at the wrong precision.
+         void set_reset_precision_on_load(bool on) { reset_precision_on_load_ = on; }
+ 
+         uint64_t ticks() const { return ticks_; }
++        void reset_ticks(uint64_t t) { ticks_ = t; }
+         CKContext* context() const { return context_; }
+         CKTimeManager* time_manager() const { return time_; }
+         CKIpionManager* physics() const;
+@@ -106,6 +107,7 @@ namespace bmmo::sim {
+         uint64_t ticks_ = 0;
+         float frame_ms_ = 0.0f;
+         bool random_patch_ = true;
++        bool random_patched_done_ = false;
+         bool reset_precision_on_load_ = true;
+         bool startup_acquired_ = false;
+         bmmo::game::level_request level_request_;
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 92e44ac..d4a06a6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -42,10 +42,29 @@ project(${PROJECT_NAME})
+ # contraction switch is what keeps it out there).  MSVC is unaffected:
+ # /fp:precise never contracts.  Directory scope, before any subdirectory, so
+ # the engine, qhull and BallanceMMO's own code all get it.
++option(BMMO_FAST_NATIVE "Use native ISA and fast-build flags (for x64/non-exact training)" OFF)
++option(BMMO_LTO "Enable link-time optimization (/GL /LTCG /INCREMENTAL:NO on MSVC, -flto otherwise)" OFF)
+ if (NOT MSVC)
+-    add_compile_options(-ffp-contract=off -fno-fast-math -fexcess-precision=standard)
+-    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+-        add_compile_options(-march=x86-64 -mtune=generic)
++    if (BMMO_FAST_NATIVE)
++        add_compile_options(-O3 -march=native)
++    else ()
++        add_compile_options(-ffp-contract=off -fno-fast-math -fexcess-precision=standard)
++        if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
++            add_compile_options(-march=x86-64 -mtune=generic)
++        endif ()
++    endif ()
++    if (BMMO_LTO)
++        add_compile_options(-flto)
++        add_link_options(-flto)
++    endif ()
++else ()
++    if (BMMO_FAST_NATIVE AND CMAKE_SIZEOF_VOID_P EQUAL 8)
++        add_compile_options($<$<CONFIG:Release>:/arch:AVX2>)
++    endif ()
++    if (BMMO_LTO)
++        add_compile_options($<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/Ob2> $<$<CONFIG:Release>:/GL>)
++        add_link_options($<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/INCREMENTAL:NO>)
++        string(APPEND CMAKE_STATIC_LINKER_FLAGS " /LTCG")
+     endif ()
+ endif ()
+ 
+diff --git a/cmake/BallancedHeadless.cmake b/cmake/BallancedHeadless.cmake
+index 300f763..3f2a29b 100644
+--- a/cmake/BallancedHeadless.cmake
++++ b/cmake/BallancedHeadless.cmake
+@@ -91,6 +91,13 @@ function(bmmo_add_ballanced_headless BALLANCED_ROOT OUT_TARGET)
+         add_library(bgfx INTERFACE)
+     endif ()
+     add_subdirectory("${_src}/RenderEngine" "${CMAKE_BINARY_DIR}/Ballanced/RenderEngine")
++    if (MSVC AND BMMO_LTO)
++        set_source_files_properties(
++            "${_src}/RenderEngine/src/CKFFSpecializedModuleTable.cpp"
++            "${_src}/RenderEngine/src/CKFFShaderCache.cpp"
++            DIRECTORY "${_src}/RenderEngine/src"
++            PROPERTIES COMPILE_OPTIONS "/GL-")
++    endif ()
+ 
+     set(CKPARAMOP_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+     set(CKPARAMOP_BUILD_STATIC ON CACHE BOOL "" FORCE)
+@@ -137,11 +144,21 @@ function(bmmo_add_ballanced_headless BALLANCED_ROOT OUT_TARGET)
+     # TT_Toolbox_RT.dll compute in x87 code run on the IVP x87 model too (VX_X87_GAME, headless engine only; the
+     # Player.exe client keeps the 2002 DLLs).  The libraries are built in other directories, hence CMP0079.
+     cmake_policy(SET CMP0079 NEW)
+-    if (TARGET ivp_x87_arithmetic AND TARGET VxMathStatic)
+-        target_link_libraries(VxMathStatic PRIVATE ivp_x87_arithmetic)
+-        target_compile_definitions(VxMathStatic PUBLIC VX_X87_GAME=1)
+-        target_link_libraries(CK2_3DStatic PRIVATE ivp_x87_arithmetic)
+-        target_link_libraries(TT_Toolbox_RTStatic PRIVATE ivp_x87_arithmetic)
++    option(BMMO_HEADLESS_FAST "Strip non-gameplay headless overheads" ON)
++    if (BMMO_HEADLESS_FAST)
++        foreach (_fast_t IN ITEMS TT_ParticleSystems_RTStatic InterfaceStatic CollisionStatic CK2Static physics_RTStatic)
++            if (TARGET ${_fast_t})
++                target_compile_definitions(${_fast_t} PRIVATE BMMO_HEADLESS_FAST=1)
++            endif ()
++        endforeach ()
++    endif ()
++    if (NOT BMMO_PHYSICS_X87 STREQUAL "OFF")
++        if (TARGET ivp_x87_arithmetic AND TARGET VxMathStatic)
++            target_link_libraries(VxMathStatic PRIVATE ivp_x87_arithmetic)
++            target_compile_definitions(VxMathStatic PUBLIC VX_X87_GAME=1)
++            target_link_libraries(CK2_3DStatic PRIVATE ivp_x87_arithmetic)
++            target_link_libraries(TT_Toolbox_RTStatic PRIVATE ivp_x87_arithmetic)
++        endif ()
+     endif ()
+     if (WIN32 AND TARGET physics_RTStatic)
+         target_compile_definitions(physics_RTStatic PRIVATE WIN32 _WINDOWS)
+@@ -203,6 +220,9 @@ function(bmmo_add_ballanced_headless BALLANCED_ROOT OUT_TARGET)
+     list(FILTER _ivp_include_dirs EXCLUDE REGEX "\.(cxx|hxx|txt|md)$")
+ 
+     add_library(BallanceMMO_BallancedHeadless INTERFACE)
++    if (BMMO_HEADLESS_FAST)
++        target_compile_definitions(BallanceMMO_BallancedHeadless INTERFACE BMMO_HEADLESS_FAST=1)
++    endif ()
+     add_library(BallanceMMO::BallancedHeadless ALIAS BallanceMMO_BallancedHeadless)
+     target_include_directories(BallanceMMO_BallancedHeadless INTERFACE
+         "${_generated_dir}"
+diff --git a/submodule/Ballanced/Source/BuildingBlocks/Collision/CollisionManager.cpp b/submodule/Ballanced/Source/BuildingBlocks/Collision/CollisionManager.cpp
+index 646613a..f429d25 100644
+--- a/submodule/Ballanced/Source/BuildingBlocks/Collision/CollisionManager.cpp
++++ b/submodule/Ballanced/Source/BuildingBlocks/Collision/CollisionManager.cpp
+@@ -581,6 +581,9 @@ const XArray<ImpactDesc> &CollisionManager::GetImpactArray()
+ 
+ CKERROR CollisionManager::PostProcess()
+ {
++#ifdef BMMO_HEADLESS_FAST
++    return CK_OK;
++#endif
+     CKAttributeManager *attman = m_Context->GetAttributeManager();
+ 
+     const XObjectPointerArray &array = attman->GetAttributeListPtr(m_MovingAttribute);
+diff --git a/submodule/Ballanced/Source/BuildingBlocks/Interface/CKFontManager.cpp b/submodule/Ballanced/Source/BuildingBlocks/Interface/CKFontManager.cpp
+index f8637f1..2fcdffb 100644
+--- a/submodule/Ballanced/Source/BuildingBlocks/Interface/CKFontManager.cpp
++++ b/submodule/Ballanced/Source/BuildingBlocks/Interface/CKFontManager.cpp
+@@ -616,6 +616,7 @@ CKERROR CKFontManager::PreProcess()
+ 	// we need to find the 2DEntity under the mouse cursor
+ 	m_EntityUnderMouse = NULL;
+ 
++#ifndef BMMO_HEADLESS_FAST
+ 	CKInputManager *im = (CKInputManager *)m_Context->GetManagerByGuid(INPUT_MANAGER_GUID);
+ 	if (!im)
+ 		return CK_OK;
+@@ -631,6 +632,7 @@ CKERROR CKFontManager::PreProcess()
+ 		mp += screen.GetTopLeft();
+ 		m_EntityUnderMouse = rc->Pick2D(mp);
+ 	}
++#endif
+ 
+ 	return CK_OK;
+ }
+diff --git a/submodule/Ballanced/Source/BuildingBlocks/TT_ParticleSystems_RT/ParticleEmitter.cpp b/submodule/Ballanced/Source/BuildingBlocks/TT_ParticleSystems_RT/ParticleEmitter.cpp
+index 67a0d91..aff7e53 100644
+--- a/submodule/Ballanced/Source/BuildingBlocks/TT_ParticleSystems_RT/ParticleEmitter.cpp
++++ b/submodule/Ballanced/Source/BuildingBlocks/TT_ParticleSystems_RT/ParticleEmitter.cpp
+@@ -126,6 +126,12 @@ void ParticleEmitter::InitParticleSystem()
+ 
+ void ParticleEmitter::UpdateParticles(float rdeltat)
+ {
++#ifdef BMMO_HEADLESS_FAST
++    (void)rdeltat;
++    m_Impacts.Clear();
++    m_CurrentImpact = 0;
++    return;
++#endif
+     ParticleManager *pm = (ParticleManager *)m_Context->GetManagerByGuid(PARTICLE_MANAGER_GUID);
+ 
+     // We clear the impact array
+@@ -376,6 +382,12 @@ void ParticleEmitter::UpdateParticles(float rdeltat)
+ 
+ void ParticleEmitter::UpdateParticles2(float rdeltat)
+ {
++#ifdef BMMO_HEADLESS_FAST
++    (void)rdeltat;
++    m_Impacts.Clear();
++    m_CurrentImpact = 0;
++    return;
++#endif
+     ParticleManager *pm = (ParticleManager *)m_Context->GetManagerByGuid(PARTICLE_MANAGER_GUID);
+ 
+     // We clear the impact array
+diff --git a/submodule/Ballanced/Source/BuildingBlocks/physics_RT/CKIpionManager.cpp b/submodule/Ballanced/Source/BuildingBlocks/physics_RT/CKIpionManager.cpp
+index c542c54..a2783ea 100644
+--- a/submodule/Ballanced/Source/BuildingBlocks/physics_RT/CKIpionManager.cpp
++++ b/submodule/Ballanced/Source/BuildingBlocks/physics_RT/CKIpionManager.cpp
+@@ -926,7 +926,7 @@ IVP_Polygon *CKIpionManager::CreatePhysicsPolygon(CKSTRING name, float mass, IVP
+     return polygon;
+ }
+ 
+-#if defined(IVP_PORTABLE_BMMO) && defined(VX_X87_GAME)
++#if defined(IVP_PORTABLE_BMMO) && (defined(VX_X87_GAME) || defined(BMMO_HEADLESS_FAST))
+ // The headless engine's ball-pair key outside a session (IVP_Environment::bmmo_ball_order_key): the CK object id.  Ids
+ // follow creation order, which is the retail heap's address order wherever the 2002 game itself orders a pair alike from
+ // run to run, and they do not change between runs (the addresses do: a headless SR01 TAS reversed Ball_Wood /
+@@ -962,7 +962,7 @@ void CKIpionManager::CreateEnvironment()
+     m_Environment->set_gravity(&gravity);
+ #ifdef IVP_PORTABLE_BMMO
+     m_Environment->bmmo_physics = m_BmmoPhysics ? IVP_TRUE : IVP_FALSE;
+-#if defined(VX_X87_GAME)
++#if defined(VX_X87_GAME) || defined(BMMO_HEADLESS_FAST)
+     m_Environment->bmmo_ball_order_key = BmmoBallOrderKey;
+ #endif
+ #endif
+diff --git a/submodule/Ballanced/Source/CK2/include/CKBeObject.h b/submodule/Ballanced/Source/CK2/include/CKBeObject.h
+index 2d41606..2e916b3 100644
+--- a/submodule/Ballanced/Source/CK2/include/CKBeObject.h
++++ b/submodule/Ballanced/Source/CK2/include/CKBeObject.h
+@@ -169,6 +169,8 @@ public:
+     void AddToSelfScenes(CKSceneObject *o);
+     void RemoveFromSelfScenes(CKSceneObject *o);
+ 
++    friend class BallrainSnapshot;
++
+ protected:
+     XBitArray m_Groups;
+     XObjectPointerArray *m_ScriptArray;
+diff --git a/submodule/Ballanced/Source/CK2/include/CKBehavior.h b/submodule/Ballanced/Source/CK2/include/CKBehavior.h
+index edf47fb..29b15c9 100644
+--- a/submodule/Ballanced/Source/CK2/include/CKBehavior.h
++++ b/submodule/Ballanced/Source/CK2/include/CKBehavior.h
+@@ -171,6 +171,7 @@ class CKBehavior : public CKSceneObject
+     friend class CKBehaviorLink;
+     friend class CKBehaviorIO;
+     friend class CKDebugContext;
++    friend class BallrainSnapshot;
+ 
+ public:
+     //----------------------------------------------------------------
+diff --git a/submodule/Ballanced/Source/CK2/include/CKBehaviorIO.h b/submodule/Ballanced/Source/CK2/include/CKBehaviorIO.h
+index 206c5a7..9c23ea8 100644
+--- a/submodule/Ballanced/Source/CK2/include/CKBehaviorIO.h
++++ b/submodule/Ballanced/Source/CK2/include/CKBehaviorIO.h
+@@ -23,6 +23,7 @@ class CKBehaviorIO : public CKObject
+ {
+     friend class CKBehavior;
+     friend class CKBehaviorLink;
++    friend class BallrainSnapshot;
+ 
+ public:
+     /*************************************************
+diff --git a/submodule/Ballanced/Source/CK2/include/CKBehaviorLink.h b/submodule/Ballanced/Source/CK2/include/CKBehaviorLink.h
+index beacc3b..03ad91e 100644
+--- a/submodule/Ballanced/Source/CK2/include/CKBehaviorLink.h
++++ b/submodule/Ballanced/Source/CK2/include/CKBehaviorLink.h
+@@ -39,6 +39,7 @@ class CKBehaviorLink : public CKObject
+ {
+     friend class CKBehavior;
+     friend class CKBehaviorIO;
++    friend class BallrainSnapshot;
+ 
+ public:
+     //-------------------------------------------------------
+diff --git a/submodule/Ballanced/Source/CK2/include/CKMessageManager.h b/submodule/Ballanced/Source/CK2/include/CKMessageManager.h
+index afbff28..5e12a9e 100644
+--- a/submodule/Ballanced/Source/CK2/include/CKMessageManager.h
++++ b/submodule/Ballanced/Source/CK2/include/CKMessageManager.h
+@@ -62,6 +62,7 @@ See also: CKContext::GetMessageManager,CKMessage
+ class CKMessageManager : public CKBaseManager
+ {
+     friend class CKMessage;
++    friend class BallrainSnapshot;
+ 
+ public:
+     //---------------------------------------------
+diff --git a/submodule/Ballanced/Source/CK2/include/CKTimeManager.h b/submodule/Ballanced/Source/CK2/include/CKTimeManager.h
+index 449deb3..22174a2 100644
+--- a/submodule/Ballanced/Source/CK2/include/CKTimeManager.h
++++ b/submodule/Ballanced/Source/CK2/include/CKTimeManager.h
+@@ -354,6 +354,7 @@ public:
+             return MAX_MANAGERFUNC_PRIORITY;
+     }
+ 
++    friend class BallrainSnapshot;
+     CKTimeManager(CKContext *Context);
+ 
+ protected:
+diff --git a/submodule/Ballanced/Source/CK2/src/CKBehavior.cpp b/submodule/Ballanced/Source/CK2/src/CKBehavior.cpp
+index a6f5069..8ee9ee4 100644
+--- a/submodule/Ballanced/Source/CK2/src/CKBehavior.cpp
++++ b/submodule/Ballanced/Source/CK2/src/CKBehavior.cpp
+@@ -344,7 +344,7 @@ CKBOOL CKBehavior::IsActive() {
+ int CKBehavior::Execute(float delta) {
+     int retVal = 0;
+ 
+-    VxTimeProfiler profiler;
++    VxTimeProfiler profiler(m_Context->m_ProfilingEnabled != FALSE);
+ 
+     CKBehaviorManager *behaviorManager = m_Context->GetBehaviorManager();
+     behaviorManager->m_CurrentBehavior = this;
+@@ -2417,7 +2417,7 @@ void CKBehavior::ExecuteStepStart() {
+ 
+     ++m_Context->m_Stats.BehaviorsExecuted;
+ 
+-    VxTimeProfiler profiler;
++    VxTimeProfiler profiler(m_Context->m_ProfilingEnabled != FALSE);
+ 
+     if (!IsUsingFunction()) {
+         CheckIOsActivation();
+@@ -2429,7 +2429,7 @@ void CKBehavior::ExecuteStepStart() {
+ }
+ 
+ int CKBehavior::ExecuteStep(float delta, CKDebugContext *Context) {
+-    VxTimeProfiler profiler;
++    VxTimeProfiler profiler(m_Context->m_ProfilingEnabled != FALSE);
+ 
+     if (m_Flags & CKBEHAVIOR_USEFUNCTION) {
+         int result = ExecuteFunction();
+diff --git a/submodule/Ballanced/Source/CK2/src/CKBehaviorManager.cpp b/submodule/Ballanced/Source/CK2/src/CKBehaviorManager.cpp
+index 8b2ace3..bf6ca4b 100644
+--- a/submodule/Ballanced/Source/CK2/src/CKBehaviorManager.cpp
++++ b/submodule/Ballanced/Source/CK2/src/CKBehaviorManager.cpp
+@@ -6,8 +6,8 @@
+ #include "CKCharacter.h"
+ 
+ CKERROR CKBehaviorManager::Execute(float delta) {
+-    VxTimeProfiler totalProfiler;
+-    VxTimeProfiler behaviorProfiler;
++    VxTimeProfiler totalProfiler(m_Context->m_ProfilingEnabled != FALSE);
++    VxTimeProfiler behaviorProfiler(false);
+ 
+     // Setup execution context
+     m_Context->m_DeferDestroyObjects = TRUE;
+@@ -68,7 +68,7 @@ CKERROR CKBehaviorManager::Execute(float delta) {
+         }
+     }
+ 
+-    m_Context->m_Stats.TotalBehaviorExecution = totalProfiler.Current();
++    if (m_Context->m_ProfilingEnabled) m_Context->m_Stats.TotalBehaviorExecution = totalProfiler.Current();
+     m_Context->m_DeferDestroyObjects = FALSE;
+     return CK_OK;
+ }
+diff --git a/submodule/Ballanced/Source/CK2/src/CKContext.cpp b/submodule/Ballanced/Source/CK2/src/CKContext.cpp
+index fbad328..3cf7a59 100644
+--- a/submodule/Ballanced/Source/CK2/src/CKContext.cpp
++++ b/submodule/Ballanced/Source/CK2/src/CKContext.cpp
+@@ -325,7 +325,7 @@ CKBOOL CKContext::IsReseted() {
+ 
+ CKERROR CKContext::Process() {
+     if (m_Playing) {
+-        VxTimeProfiler profiler;
++        VxTimeProfiler profiler(m_ProfilingEnabled != FALSE);
+ 
+         ExecuteManagersPreProcess();
+ 
+@@ -338,7 +338,7 @@ CKERROR CKContext::Process() {
+ 
+         ExecuteManagersPostProcess();
+ 
+-        m_Stats.ProcessTime = profiler.Current();
++        if (m_ProfilingEnabled) m_Stats.ProcessTime = profiler.Current();
+     }
+ 
+     return CK_OK;
+@@ -1216,10 +1216,10 @@ void CKContext::ExecuteManagersPreProcess() {
+     XManagerArray &managers = m_ManagerList[CKMANAGER_INDEX_PreProcess];
+     for (XManagerArray::Iterator it = managers.Begin(); it != managers.End(); ++it) {
+         m_CurrentManager = *it;
+-        VxTimeProfiler profiler;
++        VxTimeProfiler profiler(m_ProfilingEnabled != FALSE);
+         m_CurrentManager->PreProcess();
+         CKBaseManager *manager = *it;
+-        manager->m_ProcessingTime += profiler.Current();
++        if (m_ProfilingEnabled) manager->m_ProcessingTime += profiler.Current();
+     }
+     m_CurrentManager = nullptr;
+ }
+@@ -1228,10 +1228,10 @@ void CKContext::ExecuteManagersPostProcess() {
+     XManagerArray &managers = m_ManagerList[CKMANAGER_INDEX_PostProcess];
+     for (XManagerArray::Iterator it = managers.Begin(); it != managers.End(); ++it) {
+         m_CurrentManager = *it;
+-        VxTimeProfiler profiler;
++        VxTimeProfiler profiler(m_ProfilingEnabled != FALSE);
+         m_CurrentManager->PostProcess();
+         CKBaseManager *manager = *it;
+-        manager->m_ProcessingTime += profiler.Current();
++        if (m_ProfilingEnabled) manager->m_ProcessingTime += profiler.Current();
+     }
+     m_CurrentManager = nullptr;
+ }
+@@ -1403,10 +1403,10 @@ void CKContext::ExecuteManagersOnPreRender(CKRenderContext *dev) {
+     XManagerArray &managers = m_ManagerList[CKMANAGER_INDEX_OnPreRender];
+     for (XManagerArray::Iterator it = managers.Begin(); it != managers.End(); ++it) {
+         m_CurrentManager = *it;
+-        VxTimeProfiler profiler;
++        VxTimeProfiler profiler(m_ProfilingEnabled != FALSE);
+         m_CurrentManager->OnPreRender(dev);
+         CKBaseManager *manager = *it;
+-        manager->m_ProcessingTime += profiler.Current();
++        if (m_ProfilingEnabled) manager->m_ProcessingTime += profiler.Current();
+     }
+     m_CurrentManager = nullptr;
+ }
+@@ -1415,10 +1415,10 @@ void CKContext::ExecuteManagersOnPostRender(CKRenderContext *dev) {
+     XManagerArray &managers = m_ManagerList[CKMANAGER_INDEX_OnPostRender];
+     for (XManagerArray::Iterator it = managers.Begin(); it != managers.End(); ++it) {
+         m_CurrentManager = *it;
+-        VxTimeProfiler profiler;
++        VxTimeProfiler profiler(m_ProfilingEnabled != FALSE);
+         m_CurrentManager->OnPostRender(dev);
+         CKBaseManager *manager = *it;
+-        manager->m_ProcessingTime += profiler.Current();
++        if (m_ProfilingEnabled) manager->m_ProcessingTime += profiler.Current();
+     }
+     m_CurrentManager = nullptr;
+ }
+@@ -1427,10 +1427,10 @@ void CKContext::ExecuteManagersOnPostSpriteRender(CKRenderContext *dev) {
+     XManagerArray &managers = m_ManagerList[CKMANAGER_INDEX_OnPostSpriteRender];
+     for (XManagerArray::Iterator it = managers.Begin(); it != managers.End(); ++it) {
+         m_CurrentManager = *it;
+-        VxTimeProfiler profiler;
++        VxTimeProfiler profiler(m_ProfilingEnabled != FALSE);
+         m_CurrentManager->OnPostSpriteRender(dev);
+         CKBaseManager *manager = *it;
+-        manager->m_ProcessingTime += profiler.Current();
++        if (m_ProfilingEnabled) manager->m_ProcessingTime += profiler.Current();
+     }
+     m_CurrentManager = nullptr;
+ }
+diff --git a/submodule/Ballanced/Source/CK2/src/CKDebugContext.cpp b/submodule/Ballanced/Source/CK2/src/CKDebugContext.cpp
+index 7242b28..cd09850 100644
+--- a/submodule/Ballanced/Source/CK2/src/CKDebugContext.cpp
++++ b/submodule/Ballanced/Source/CK2/src/CKDebugContext.cpp
+@@ -111,7 +111,7 @@ CKBOOL CKDebugContext::DebugStep() {
+             }
+         }
+ 
+-        VxTimeProfiler profiler;
++        VxTimeProfiler profiler(m_Context->m_ProfilingEnabled != FALSE);
+         if (CurrentObject->GetClassID() == CKCID_CHARACTER) {
+             CKCharacter *character = (CKCharacter *)CurrentObject;
+             if (character->IsAutomaticProcess()) {
+@@ -119,10 +119,12 @@ CKBOOL CKDebugContext::DebugStep() {
+             }
+         }
+ 
+-        float d = profiler.Current();
+-        CurrentObject->m_LastExecutionTime += d;
+-        m_Context->m_Stats.BehaviorCodeExecution += d;
+-        m_Context->m_Stats.TotalBehaviorExecution += d;
++        if (m_Context->m_ProfilingEnabled) {
++            float d = profiler.Current();
++            CurrentObject->m_LastExecutionTime += d;
++            m_Context->m_Stats.BehaviorCodeExecution += d;
++            m_Context->m_Stats.TotalBehaviorExecution += d;
++        }
+     }
+ 
+     return TRUE;
+diff --git a/submodule/Ballanced/Source/CK2/src/CKParameterOperation.cpp b/submodule/Ballanced/Source/CK2/src/CKParameterOperation.cpp
+index 2bd12ff..ab2fcc0 100644
+--- a/submodule/Ballanced/Source/CK2/src/CKParameterOperation.cpp
++++ b/submodule/Ballanced/Source/CK2/src/CKParameterOperation.cpp
+@@ -29,7 +29,7 @@ CKERROR CKParameterOperation::DoOperation() {
+         return CKERR_NOTINITIALIZED;
+     }
+ 
+-    VxTimeProfiler profiler;
++    VxTimeProfiler profiler(m_Context && m_Context->m_ProfilingEnabled);
+ 
+     if (m_HasOperationFunction) {
+         m_OperationFunction(m_Context, m_Out, m_In2, m_In1);
+diff --git a/submodule/Ballanced/Source/VxMath/include/VxTimeProfiler.h b/submodule/Ballanced/Source/VxMath/include/VxTimeProfiler.h
+index e3a3a51..070c551 100644
+--- a/submodule/Ballanced/Source/VxMath/include/VxTimeProfiler.h
++++ b/submodule/Ballanced/Source/VxMath/include/VxTimeProfiler.h
+@@ -36,6 +36,7 @@ public:
+      * @brief Constructs a VxTimeProfiler and starts the timer by calling Reset().
+      */
+     VxTimeProfiler() { Reset(); }
++    explicit VxTimeProfiler(bool start) { if (start) Reset(); }
+ 
+     /// @brief Assignment operator.
+     VxTimeProfiler &operator=(const VxTimeProfiler &t);
