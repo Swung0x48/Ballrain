@@ -659,14 +659,24 @@ void VecEnvPool::set_version(int32_t version) { version_.store(version, std::mem
 std::string VecEnvPool::drain_events_json() {
     std::vector<Json> eps;
     std::vector<RunSummary> runs;
+    std::vector<ActiveTag> tags;
     {
         std::lock_guard<std::mutex> lk(events_mu_);
         eps.swap(completed_episodes_);
         runs.swap(completed_runs_);
+        tags.swap(started_tags_);
     }
     Json out = Json::object();
     Json e_arr = Json::array();
     for (auto &e : eps) e_arr.push(std::move(e));
+    Json t_arr = Json::array();
+    for (auto &t : tags) {
+        Json item = Json::array();
+        item.push(Json::integer(t.idx));
+        item.push(Json::integer(t.ep_id));
+        item.push(std::move(t.tag));
+        t_arr.push(std::move(item));
+    }
     Json r_arr = Json::array();
     for (const auto &r : runs) {
         Json rj = Json::object();
@@ -687,6 +697,7 @@ std::string VecEnvPool::drain_events_json() {
     }
     out.set("episodes", std::move(e_arr));
     out.set("runs", std::move(r_arr));
+    out.set("start_tags", std::move(t_arr));
     return out.dump(false);
 }
 
@@ -783,6 +794,10 @@ void VecEnvPool::worker_reset(int idx) {
     if (ok) {
         WorkerRolloutCfg wc = parse_worker_cfg(cfg_.worker_cfg, cfg_.feat_cfg);
         init_worker_episode(slot, wc, starts_.get(), info, version_.load(std::memory_order_acquire), obs, obs_size_);
+        if (wc.start_tags) {
+            std::lock_guard<std::mutex> lk(events_mu_);
+            started_tags_.push_back({idx, slot.ep.ep_id, build_start_tag(slot.ep)});
+        }
     }
     if (reset_bufs_.ok_out) reset_bufs_.ok_out[idx] = ok ? 1 : 0;
     if (reset_bufs_.new_proc_out) reset_bufs_.new_proc_out[idx] = env.start_info().new_process ? 1 : 0;
@@ -1013,6 +1028,10 @@ void VecEnvPool::worker_step(int idx) {
             push_env_runs(idx);
             init_worker_episode(slot, wc, starts_.get(), rinfo, version_.load(std::memory_order_acquire), obs,
                                 obs_size_);
+            if (wc.start_tags) {
+                std::lock_guard<std::mutex> lk(events_mu_);
+                started_tags_.push_back({idx, slot.ep.ep_id, build_start_tag(slot.ep)});
+            }
             new_proc = env.start_info().new_process ? 1 : 0;
         }
     } else {

@@ -130,9 +130,16 @@ private:
     std::vector<std::unique_ptr<WorkerSlot>> slots_;
     std::atomic<int32_t> version_{0};
 
+    struct ActiveTag {
+        int idx = 0;
+        int64_t ep_id = 0;
+        Json tag;
+    };
+
     std::mutex events_mu_;
     std::vector<Json> completed_episodes_;
     std::vector<RunSummary> completed_runs_;
+    std::vector<ActiveTag> started_tags_;
 
     std::mutex mu_;
     std::condition_variable cv_work_;

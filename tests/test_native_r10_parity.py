@@ -372,9 +372,11 @@ def test_r10_collect_rollout_sil_metadata_and_handle_episode(tmp_path):
         gates=json.loads(ck["args"]["gates"]),
         split_k=5.0, split_min_ref_s=5.0,
         counter_rand=json.loads(ck["args"]["counter_rand"]),
+        start_tags=True,
         version=5,
     )
     try:
+        from ballrain.train import anchor
         hidden = tuple(int(x) for x in ck["args"]["hidden"].split(","))
         model = ppo.ActorCritic(venv.obs_size, 9, hidden, ck["args"]["activation"], ck["args"]["actor_heads"])
         model.load_state_dict(ck["model"])
@@ -388,6 +390,16 @@ def test_r10_collect_rollout_sil_metadata_and_handle_episode(tmp_path):
         assert batch["finished"].shape == (32,)
         assert len(batch["chunks"]) == 2
         assert len(batch["episodes"]) >= 2  # stall_s=0.05 ends episodes within 16 steps
+
+        for c in batch["chunks"]:
+            assert len(c["start_tags"]) >= 1
+            assert np.all((c["start_ref"] >= 0) & (c["start_ref"] < len(c["start_tags"])))
+            c["rewards"] = np.zeros(c["len"], dtype=np.float32)
+        fams = anchor.row_families(
+            batch["chunks"],
+            lambda tag: anchor.family_key(tag, band_frames=500, base_frame=936),
+        )
+        assert len(fams) == 32 and all(f is not None for f in fams)
 
         for e in batch["episodes"]:
             for req in ("kind", "start_frame", "start_sector", "end_sector", "max_sector", "start_sr_ms",
@@ -406,5 +418,10 @@ def test_r10_collect_rollout_sil_metadata_and_handle_episode(tmp_path):
         assert added >= 0
         # Because episodes stalled (not LevelFinish and didn't advance sector), pending rows should be discarded
         assert sum(len(v["rows"]) for v in sil.pending.values()) <= 32
+
+        # Verify stop() + drain_events() + close() flushes all final active runs
+        venv.stop()
+        _, final_runs = venv.drain_events()
+        assert len(final_runs) >= 2
     finally:
         venv.close()

@@ -561,6 +561,9 @@ class NativeVecEnv:
         self._start_tags_enabled = bool(worker_dict.get("start_tags", False))
         self._pool_uid = uuid.uuid4().hex[:16]
         self._chunk_seq = 0
+        self._closed = False
+        self._closed_events: tuple[list[dict], list[dict]] = ([], [])
+        self._ep_start_tags: dict[tuple[int, int], dict] = {}
 
         env_dict = {
             "level": int(config.level),
@@ -751,14 +754,37 @@ class NativeVecEnv:
         if self._lib.br_vecenv_set_version(self._handle, int(version)) < 0:
             raise RuntimeError(_native_error(self._lib))
 
-    def drain_events(self) -> tuple[list[dict], list[dict]]:
+    def _drain_handle_events(self, h) -> tuple[list[dict], list[dict]]:
         n = ctypes.c_uint32(0)
-        ptr = self._lib.br_vecenv_drain_events(self._handle, ctypes.byref(n))
+        ptr = self._lib.br_vecenv_drain_events(h, ctypes.byref(n))
         if not ptr:
             raise RuntimeError(_native_error(self._lib))
         raw = ctypes.string_at(ptr, n.value).decode("utf-8")
         doc = json.loads(raw) if raw else {}
+        for item in doc.get("start_tags") or ():
+            if isinstance(item, (list, tuple)) and len(item) == 3:
+                self._ep_start_tags[(int(item[0]), int(item[1]))] = item[2]
         return list(doc.get("episodes") or ()), list(doc.get("runs") or ())
+
+    def drain_events(self) -> tuple[list[dict], list[dict]]:
+        eps_pre, runs_pre = self._closed_events
+        self._closed_events = ([], [])
+        h = getattr(self, "_handle", None)
+        if not h:
+            return eps_pre, runs_pre
+        eps, runs = self._drain_handle_events(h)
+        if eps_pre:
+            eps = eps_pre + eps
+        if runs_pre:
+            runs = runs_pre + runs
+        return eps, runs
+
+    def stop(self) -> None:
+        """Stop workers and flush final run/episode events while keeping the handle drainable."""
+        h = getattr(self, "_handle", None)
+        if h and not getattr(self, "_closed", False):
+            self._lib.br_vecenv_close(h)
+            self._closed = True
 
     def reset_into(self, obs_out: np.ndarray | None = None, relaunch: bool = True):
         dst = self.obs_buf if obs_out is None else obs_out
@@ -844,9 +870,16 @@ class NativeVecEnv:
     def close(self) -> None:
         h = getattr(self, "_handle", None)
         if h:
-            self._handle = None
-            self._lib.br_vecenv_close(h)
-            self._lib.br_vecenv_destroy(h)
+            try:
+                if not getattr(self, "_closed", False):
+                    self._lib.br_vecenv_close(h)
+                    self._closed = True
+                    eps, runs = self._drain_handle_events(h)
+                    self._closed_events[0].extend(eps)
+                    self._closed_events[1].extend(runs)
+            finally:
+                self._handle = None
+                self._lib.br_vecenv_destroy(h)
 
     def __del__(self):
         self.close()
@@ -1117,12 +1150,18 @@ def collect_rollout(
     sector_nt = np.ascontiguousarray(np.swapaxes(sector_st, 0, 1))
     past_cp_nt = np.ascontiguousarray(np.swapaxes(past_cp_st, 0, 1))
 
-    ep_tag_by_id = {}
+    ep_tag_cache = getattr(venv, "_ep_start_tags", None)
+    if ep_tag_cache is None:
+        ep_tag_cache = {}
     if venv._start_tags_enabled:
+        copy_to_slot = {name: idx for idx, name in enumerate(venv._copy_names)}
         for e in episodes:
-            if "start_tag" in e and e["start_tag"] is not None:
-                # Match completed episodes back to env slot's ep_id? Not strictly needed unless start_tags enabled.
-                pass
+            tag = e.get("start_tag")
+            eid = e.get("episode_id")
+            if tag is not None and eid is not None:
+                s_idx = copy_to_slot.get(e.get("copy"))
+                if s_idx is not None:
+                    ep_tag_cache.setdefault((s_idx, int(eid)), tag)
 
     cseq = venv._chunk_seq
     venv._chunk_seq += 1
@@ -1145,9 +1184,31 @@ def collect_rollout(
             "end_reasons": end_reasons,
         }
         if venv._start_tags_enabled:
-            c["start_tags"] = []
-            c["start_ref"] = np.full(T, -1, dtype=np.int16)
+            tags_i = []
+            ref_map = {}
+            start_ref = np.full(T, -1, dtype=np.int16)
+            for t_i in range(T):
+                eid = int(ep_id_nt[i, t_i])
+                tag = ep_tag_cache.get((i, eid))
+                if tag is not None:
+                    r_idx = ref_map.get(eid)
+                    if r_idx is None:
+                        r_idx = len(tags_i)
+                        tags_i.append(tag)
+                        ref_map[eid] = r_idx
+                    start_ref[t_i] = r_idx
+            c["start_tags"] = tags_i
+            c["start_ref"] = start_ref
             c["past_cp"] = past_cp_nt[i]
+            if T > 0:
+                last_eid = int(ep_id_nt[i, T - 1])
+                still_alive = not bool(term_nt[i, T - 1] or trunc_nt[i, T - 1])
+                stale = [
+                    k for k in ep_tag_cache
+                    if k[0] == i and (k[1] < last_eid or (not still_alive and k[1] == last_eid))
+                ]
+                for k in stale:
+                    ep_tag_cache.pop(k, None)
         chunks.append(c)
 
     batch = {
