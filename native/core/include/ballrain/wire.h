@@ -73,6 +73,10 @@ struct FricItem {
     double lt_point[3];
     uint8_t lt_valid;
 };
+struct FrcpItem {
+    uint32_t partner;
+    float pressure;
+};
 struct MindItem {
     uint32_t partner;
     uint8_t self_status, partner_status;
@@ -131,6 +135,7 @@ struct Observation {
     std::optional<TimeSec> time;
     std::optional<BallSec> ball;
     std::vector<FricItem> fric;
+    std::optional<std::vector<FrcpItem>> frcp;
     std::vector<MindItem> mind;
     std::vector<BodyItem> body;
     std::optional<CamsSec> cams;

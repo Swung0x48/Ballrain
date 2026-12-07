@@ -1224,10 +1224,16 @@ double death_floor_box(const F &f, double x0, double x1, double z0, double z1) {
     return d;
 }
 
-double fan_dist(const F &f, double x, double y, double z) {
+struct FanView {
+    const double *data = nullptr;
+    int64_t n = 0;
+    inline const double *fanp(int64_t f) const { return &data[f * FAN_COLS]; }
+};
+
+double fan_dist(const FanView &fv, double x, double y, double z) {
     double best = INF;
-    for (int64_t k = 0; k < f.nfans; ++k) {
-        const double *A = f.fanp(k);
+    for (int64_t k = 0; k < fv.n; ++k) {
+        const double *A = fv.fanp(k);
         double dx = x - A[0], dy = y - A[1], dz = z - A[2];
         double s = 0.0;
         for (int i = 0; i < 3; ++i) {
@@ -1241,10 +1247,10 @@ double fan_dist(const F &f, double x, double y, double z) {
     return best;
 }
 
-double fan_col_dist(const F &f, double x, double y, double z) {
+double fan_col_dist(const FanView &fv, double x, double y, double z) {
     double best = INF;
-    for (int64_t k = 0; k < f.nfans; ++k) {
-        const double *A = f.fanp(k);
+    for (int64_t k = 0; k < fv.n; ++k) {
+        const double *A = fv.fanp(k);
         double dx = x - A[0], dy = y - A[1], dz = z - A[2];
         double s = 0.0;
         for (int i = 0; i < 3; i += 2) {
@@ -1258,11 +1264,11 @@ double fan_col_dist(const F &f, double x, double y, double z) {
     return best;
 }
 
-int64_t fan_touch(const F &f, const double *yy, const double *xf, const double *zf, const double *D, int64_t n_end,
+int64_t fan_touch(const FanView &fv, const double *yy, const double *xf, const double *zf, const double *D, int64_t n_end,
                   double rad) {
     const int64_t N = NPSI;
     if (n_end > N) n_end = N;
-    if (n_end < 0 || f.nfans == 0) return -1;
+    if (n_end < 0 || fv.n == 0) return -1;
     double ylo = INF, yhi = -INF;
     for (int64_t n = 0; n < n_end + 1; ++n) {
         ylo = pmin(ylo, yy[n]);
@@ -1274,8 +1280,8 @@ int64_t fan_touch(const F &f, const double *yy, const double *xf, const double *
     double zh = pmax(zf[0], zf[n_end]) + D[n_end];
     int64_t best = -1;
     double r2 = rad * rad;
-    for (int64_t k = 0; k < f.nfans; ++k) {
-        const double *A = f.fanp(k);
+    for (int64_t k = 0; k < fv.n; ++k) {
+        const double *A = fv.fanp(k);
         double cx = A[0], cy = A[1], cz = A[2], hx = A[15], hy = A[16], hz = A[17];
         if (xh < cx - hx - rad || xl > cx + hx + rad || zh < cz - hz - rad || zl > cz + hz + rad ||
             yhi < cy - hy - rad || ylo > cy + hy + rad)
@@ -1294,17 +1300,17 @@ int64_t fan_touch(const F &f, const double *yy, const double *xf, const double *
     return best;
 }
 
-int64_t fan_profile(const F &f, const double *xf, const double *zf, double y0, double vy, double lam, double dv,
+int64_t fan_profile(const FanView &fv, const double *xf, const double *zf, double y0, double vy, double lam, double dv,
                     double rnom, int64_t n_max, double *yy, double *ins) {
     double y = y0, v = vy;
     yy[0] = y0;
-    ins[0] = fan_dist(f, xf[0], y0, zf[0]) <= rnom ? 1.0 : 0.0;
+    ins[0] = fan_dist(fv, xf[0], y0, zf[0]) <= rnom ? 1.0 : 0.0;
     int64_t cnt = 0;
     for (int64_t n = 1; n < n_max + 1; ++n) {
         y += v / PSI_HZ;
         yy[n] = y;
         double a = -GPSI;
-        if (fan_dist(f, xf[n], y, zf[n]) <= rnom) {
+        if (fan_dist(fv, xf[n], y, zf[n]) <= rnom) {
             a += dv;
             ins[n] = 1.0;
             cnt += 1;
@@ -1590,7 +1596,7 @@ struct Contact {
     int64_t ne;
 };
 
-Contact contact_window(const F &f, const double *yy, const double *yl, const double *ya, const double *lp, int cmode,
+Contact contact_window(const FanView &fv, const double *yy, const double *yl, const double *ya, const double *lp, int cmode,
                        const double *xf, const double *zf, const double *D, int64_t na, int64_t ns, double cx,
                        double cz, double h, double rc, double hc) {
     int64_t n0 = first_le(yl, na, ns, h + rc);
@@ -1616,7 +1622,7 @@ Contact contact_window(const F &f, const double *yy, const double *yl, const dou
         double ddz = pmax(std::fabs(cz - zf[n]) - D[n] - hc, 0.0);
         if (ddx * ddx + ddz * ddz > rho2) continue;
         if (cmode == 1 && lp[n] >= 0.0) {
-            if (dcol != dcol) dcol = fan_col_dist(f, cx, h, cz) - FAN_R_NOM - rc;
+            if (dcol != dcol) dcol = fan_col_dist(fv, cx, h, cz) - FAN_R_NOM - rc;
             if (dcol > 0.0) {
                 int64_t m = (int64_t)lp[n];
                 if (m >= n) continue;
@@ -1636,7 +1642,7 @@ Contact contact_window(const F &f, const double *yy, const double *yl, const dou
 }
 
 // _air_scan with the empty collect (the kernel never collects here). filt (4), excl (3) as in Python.
-void air_scan(const F &f, W &w, const double *S1, const double *S2, double x0, double y0, double z0, double vx,
+void air_scan(const F &f, const FanView &fv, W &w, const double *S1, const double *S2, double x0, double y0, double z0, double vx,
               double vy, double vz, double a_air, double r, const double *filt, const double *excl, int mode,
               double *res, int given) {
     const int64_t N = NPSI;
@@ -1757,7 +1763,7 @@ void air_scan(const F &f, W &w, const double *S1, const double *S2, double x0, d
             for (int k = 0; k < KH; ++k) {
                 double h = f.hh(t, pymod(a, TL), pymod(b, TL), k);
                 if (h != h) break;
-                Contact c = contact_window(f, yy, ylw, ya, fins, given, xf, zf, D, na, ns, cx, cz, h, rc, hc);
+                Contact c = contact_window(fv, yy, ylw, ya, fins, given, xf, zf, D, na, ns, cx, cz, h, rc, hc);
                 if (c.first < 0) continue;
                 if (yy[c.first] < death_y(f, cx, cz)) continue;
                 if (c.first < best_n) {
@@ -1820,7 +1826,7 @@ void air_scan(const F &f, W &w, const double *S1, const double *S2, double x0, d
                                 if (ex * ex + ez * ez <= excl[2] * excl[2]) continue;
                             }
                             Contact cw =
-                                contact_window(f, yy, ylw, ya, fins, given, xf, zf, D, na, ns, px, pz, py, rcr, 0.0);
+                                contact_window(fv, yy, ylw, ya, fins, given, xf, zf, D, na, ns, px, pz, py, rcr, 0.0);
                             if (cw.first < 0) continue;
                             if (yy[cw.first] < death_y(f, px, pz)) continue;
                             if (cw.first < best_n) {
@@ -1865,7 +1871,7 @@ void air_scan(const F &f, W &w, const double *S1, const double *S2, double x0, d
 }
 
 // ------------------------------------------------------------------------------------------- the full query
-int64_t perceive_kernel(const F &f, W &w, const double *uzones, int64_t nuz, const Ball &B, const double (*dirs)[3],
+int64_t perceive_kernel(const F &f, const FanView &fv, W &w, const double *uzones, int64_t nuz, const Ball &B, const double (*dirs)[3],
                         const double *rightv, const double *fwdv, double px, double py, double pz, double vx,
                         double vy, double vz, double *out, double *dbg, double *pdd) {
     const int64_t N = NPSI;
@@ -1876,7 +1882,7 @@ int64_t perceive_kernel(const F &f, W &w, const double *uzones, int64_t nuz, con
     double *res = w.res, *res0 = w.res0, *mres = w.mres;
     int64_t stamp_id = w.stamp_id;
     if ((int64_t)w.stamp.size() < std::max<int64_t>(f.nseg, 1)) w.stamp.resize(size_t(std::max<int64_t>(f.nseg, 1)), 0);
-    const bool fan_on = fdv > 0.0 && f.nfans > 0;
+    const bool fan_on = fdv > 0.0 && fv.n > 0;
     for (int i = 0; i < N_FEATURES; ++i) out[i] = 0.0;
     for (int i = 0; i < NDBG; ++i) dbg[i] = NaN;
     for (int i = 0; i < 8 * NPDD; ++i) pdd[i] = NaN;
@@ -1943,15 +1949,15 @@ int64_t perceive_kernel(const F &f, W &w, const double *uzones, int64_t nuz, con
     if (!grounded) {
         stamp_id += 1;
         w.stamp_id = stamp_id;
-        air_scan(f, w, S1, S2, px, py, pz, vx, vy, vz, a_air, r, nofilt, noex, 0, res, 0);
+        air_scan(f, fv, w, S1, S2, px, py, pz, vx, vy, vz, a_air, r, nofilt, noex, 0, res, 0);
         bool fan_unk = false;
         if (fan_on) {
-            int64_t ft = fan_touch(f, yy, xf, zf, D, res[15] > 0.0 ? (int64_t)res[11] + 1 : N, FAN_R_OUT);
+            int64_t ft = fan_touch(fv, yy, xf, zf, D, res[15] > 0.0 ? (int64_t)res[11] + 1 : N, FAN_R_OUT);
             dbg[DBG_FAN_T] = (double)ft;
             if (ft >= 0 && !(res[0] > 0.0 && pmax(res[1], res[5]) < (double)ft)) {
                 bool found0 = res[0] > 0.0;
                 std::memcpy(res0, res, sizeof(double) * 16);
-                int64_t pushed = fan_profile(f, xf, zf, py, vy, lam_a, fdv, FAN_R_NOM, N, yy, fins);
+                int64_t pushed = fan_profile(fv, xf, zf, py, vy, lam_a, fdv, FAN_R_NOM, N, yy, fins);
                 int64_t n_push = N + 1;
                 for (int64_t n = 0; n < N + 1; ++n) {
                     if (fins[n] > 0.5) {
@@ -1963,7 +1969,7 @@ int64_t perceive_kernel(const F &f, W &w, const double *uzones, int64_t nuz, con
                 if (pushed > 0) {
                     stamp_id += 1;
                     w.stamp_id = stamp_id;
-                    air_scan(f, w, S1, S2, px, py, pz, vx, vy, vz, a_air, r, nofilt, noex, 0, res, 1);
+                    air_scan(f, fv, w, S1, S2, px, py, pz, vx, vy, vz, a_air, r, nofilt, noex, 0, res, 1);
                 }
                 if (pushed > 0 && res[0] > 0.0) {
                     dbg[DBG_FAN] = 1.0;
@@ -1977,7 +1983,7 @@ int64_t perceive_kernel(const F &f, W &w, const double *uzones, int64_t nuz, con
                     for (int64_t n = 0; n < N + 1; ++n) yl[n] = py + vy * S1[n] - GPSI * S2[n];
                     stamp_id += 1;
                     w.stamp_id = stamp_id;
-                    air_scan(f, w, S1, S2, px, py, pz, vx, vy, vz, a_air, r, nofilt, noex, 1, res, 2);
+                    air_scan(f, fv, w, S1, S2, px, py, pz, vx, vy, vz, a_air, r, nofilt, noex, 1, res, 2);
                     if (res[0] > 0.0 || res[15] == 0.0) {
                         dbg[DBG_FAN] = 3.0;
                         fan_unk = true;
@@ -2138,7 +2144,7 @@ int64_t perceive_kernel(const F &f, W &w, const double *uzones, int64_t nuz, con
         dbg[DBG_DOOM_REASON] = 0.0;
         bool fan_in = false;
         if (fan_on) {
-            double dfan = fan_dist(f, px, py, pz);
+            double dfan = fan_dist(fv, px, py, pz);
             if (dfan <= FAN_R_OUT) {
                 fan_in = true;
                 dbg[DBG_FAN] = 4.0;
@@ -2181,18 +2187,18 @@ int64_t perceive_kernel(const F &f, W &w, const double *uzones, int64_t nuz, con
                     const double excl[3] = {lx, lz, EXCL_R};
                     stamp_id += 1;
                     w.stamp_id = stamp_id;
-                    air_scan(f, w, S1, S2, lx, yb, lz, lvx_, 0.0, lvz_, a_air, r, nofilt, excl, 1, res, 0);
+                    air_scan(f, fv, w, S1, S2, lx, yb, lz, lvx_, 0.0, lvz_, a_air, r, nofilt, excl, 1, res, 0);
                     dbg[DBG_BRAKE_TAKEOFF] = res[0];
                     if (res[0] > 0.0 || res[15] == 0.0 || sp_ < 0.05) {
                         safe = true;
                     } else if (fan_on) {
-                        int64_t ftk = fan_touch(f, yy, xf, zf, D, (int64_t)res[11] + 1, FAN_R_OUT);
+                        int64_t ftk = fan_touch(fv, yy, xf, zf, D, (int64_t)res[11] + 1, FAN_R_OUT);
                         if (ftk >= 0) {
                             for (int64_t n = 0; n < N + 1; ++n) yl[n] = yy[n];
                             fan_upper(yb, 0.0, lam_a, fdv, ftk, N, yy);
                             stamp_id += 1;
                             w.stamp_id = stamp_id;
-                            air_scan(f, w, S1, S2, lx, yb, lz, lvx_, 0.0, lvz_, a_air, r, nofilt, excl, 1, res, 2);
+                            air_scan(f, fv, w, S1, S2, lx, yb, lz, lvx_, 0.0, lvz_, a_air, r, nofilt, excl, 1, res, 2);
                             safe = res[0] > 0.0 || res[15] == 0.0;
                             dbg[DBG_FAN] = safe ? 5.0 : 8.0;
                         }
@@ -2215,19 +2221,19 @@ int64_t perceive_kernel(const F &f, W &w, const double *uzones, int64_t nuz, con
                     const double excl[3] = {px + ux * s_to, pz + uz * s_to, EXCL_R};
                     stamp_id += 1;
                     w.stamp_id = stamp_id;
-                    air_scan(f, w, S1, S2, excl[0], mres[1], excl[1], vc * ux, vc * mres[2], vc * uz, a_air, r, nofilt,
+                    air_scan(f, fv, w, S1, S2, excl[0], mres[1], excl[1], vc * ux, vc * mres[2], vc * uz, a_air, r, nofilt,
                              excl, 1, res, 0);
                     dbg[DBG_JUMP_TAKEOFF] = res[0];
                     if (res[0] > 0.0 || res[15] == 0.0) {
                         safe = true;
                     } else if (fan_on) {
-                        int64_t ftk = fan_touch(f, yy, xf, zf, D, (int64_t)res[11] + 1, FAN_R_OUT);
+                        int64_t ftk = fan_touch(fv, yy, xf, zf, D, (int64_t)res[11] + 1, FAN_R_OUT);
                         if (ftk >= 0) {
                             for (int64_t n = 0; n < N + 1; ++n) yl[n] = yy[n];
                             fan_upper(mres[1], vc * mres[2], lam_a, fdv, ftk, N, yy);
                             stamp_id += 1;
                             w.stamp_id = stamp_id;
-                            air_scan(f, w, S1, S2, excl[0], mres[1], excl[1], vc * ux, vc * mres[2], vc * uz, a_air,
+                            air_scan(f, fv, w, S1, S2, excl[0], mres[1], excl[1], vc * ux, vc * mres[2], vc * uz, a_air,
                                      r, nofilt, excl, 1, res, 2);
                             safe = res[0] > 0.0 || res[15] == 0.0;
                             dbg[DBG_FAN] = safe ? 6.0 : 9.0;
@@ -2255,12 +2261,27 @@ Ball ball_of(int ball_type) {
 
 void perceive(const Fields &fields, Workspace &ws, const std::vector<double> &uzones, int ball_type, int quarter,
               const double pos[3], const double vel[3], double *out, double *dbg, double *pdd) {
+    perceive(fields, ws, uzones, ball_type, quarter, pos, vel, out, dbg, pdd, nullptr);
+}
+
+void perceive(const Fields &fields, Workspace &ws, const std::vector<double> &uzones, int ball_type, int quarter,
+              const double pos[3], const double vel[3], double *out, double *dbg, double *pdd,
+              const std::vector<double> *fans_override) {
     if (!fields.impl) throw Error("fastreach: fields not loaded");
     if (uzones.size() % 6) throw Error("fastreach: uzones must be k x 6");
     Ball b = ball_of(ball_type);
     int64_t q = pymod(quarter, 4);
     W &w = *ws.impl;
-    perceive_kernel(*fields.impl, w, uzones.data(), int64_t(uzones.size() / 6), b, DIRS[q], RIGHTV[q], FWDV[q], pos[0],
+    FanView fv;
+    if (fans_override) {
+        if (fans_override->size() % FAN_COLS) throw Error("fastreach: fans_override");
+        fv.data = fans_override->data();
+        fv.n = int64_t(fans_override->size() / FAN_COLS);
+    } else {
+        fv.data = fields.impl->fans.data();
+        fv.n = fields.impl->nfans;
+    }
+    perceive_kernel(*fields.impl, fv, w, uzones.data(), int64_t(uzones.size() / 6), b, DIRS[q], RIGHTV[q], FWDV[q], pos[0],
                     pos[1], pos[2], vel[0], vel[1], vel[2], out, dbg ? dbg : w.dbg_s, pdd ? pdd : w.pdd_s);
 }
 
@@ -2315,7 +2336,8 @@ bool leaf(const Fields &fields, Workspace &ws, const std::string &name, const do
         march(f, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7] != 0.0, a[8], out.data());
     } else if (name == "fan_dist") {
         need(3);
-        out = {fan_dist(f, a[0], a[1], a[2]), fan_col_dist(f, a[0], a[1], a[2])};
+        FanView fv{f.fans.data(), f.nfans};
+        out = {fan_dist(fv, a[0], a[1], a[2]), fan_col_dist(fv, a[0], a[1], a[2])};
     } else if (name == "brake_axis") {
         need(5);
         Brake b = brake_axis(a[0], a[1], a[2], a[3], a[4]);
@@ -2350,7 +2372,8 @@ bool leaf(const Fields &fields, Workspace &ws, const std::string &name, const do
         const double excl[3] = {a[8], a[9], a[10]};
         w.stamp_id += 1;
         double res[16];
-        air_scan(f, w, b.S1, b.S2, a[1], a[2], a[3], a[4], a[5], a[6], b.a_air, b.r, nofilt, excl, (int)a[7], res, 0);
+        FanView fv{f.fans.data(), f.nfans};
+        air_scan(f, fv, w, b.S1, b.S2, a[1], a[2], a[3], a[4], a[5], a[6], b.a_air, b.r, nofilt, excl, (int)a[7], res, 0);
         out.assign(res, res + 16);
         out.insert(out.end(), w.yy.begin(), w.yy.end());
     } else if (name == "fan_touch") {  // ball, x0, y0, z0, vx, vy, vz, n_end -> ft, profile count, n_push
@@ -2362,8 +2385,9 @@ bool leaf(const Fields &fields, Workspace &ws, const std::string &name, const do
             w.zf[n] = a[3] + a[6] * b.S1[n];
             w.D[n] = b.a_air * b.S2[n];
         }
-        int64_t ft = fan_touch(f, w.yy.data(), w.xf.data(), w.zf.data(), w.D.data(), (int64_t)a[7], FAN_R_OUT);
-        int64_t cnt = fan_profile(f, w.xf.data(), w.zf.data(), a[2], a[5], b.lam_a, b.fdv, FAN_R_NOM, NPSI, w.yy.data(),
+        FanView fv{f.fans.data(), f.nfans};
+        int64_t ft = fan_touch(fv, w.yy.data(), w.xf.data(), w.zf.data(), w.D.data(), (int64_t)a[7], FAN_R_OUT);
+        int64_t cnt = fan_profile(fv, w.xf.data(), w.zf.data(), a[2], a[5], b.lam_a, b.fdv, FAN_R_NOM, NPSI, w.yy.data(),
                                   w.fins.data());
         out = {(double)ft, (double)cnt};
         out.insert(out.end(), w.yy.begin(), w.yy.end());

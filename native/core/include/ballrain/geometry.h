@@ -58,6 +58,8 @@ public:
         size_t n_faces;
     };
     static TriangleSet from_items(const std::vector<Item> &items, double grid_cell);  // grid_cell <= 0: no grid
+    static TriangleSet from_arrays(const V3 *A_in, const V3 *B_in, const V3 *C_in, const int64_t *owner_in, size_t n,
+                                   double grid_cell);
     void finish(double grid_cell);
     size_t size() const { return A.size(); }
 
@@ -75,6 +77,7 @@ double merge_ray(double y1, double y2);  // the higher hit (NaN = miss)
 class BoundaryEdges {
 public:
     BoundaryEdges() = default;
+    static BoundaryEdges from_arrays(const V3 *s0, const V3 *s1, size_t n, double grid_cell = 4.0);
     // walkable faces (|n_y| > up) whose owner passes keep(owner)
     template <typename F>
     BoundaryEdges(const TriangleSet &tris, F keep, double up = UP_WALKABLE) {
@@ -93,5 +96,9 @@ private:
 };
 
 double seg_dist(const V3 &p, const V3 &s0, const V3 &s1);
+
+// f8 deduped rail query (features.rail_query): returns true if any candidate rail triangles exist within r of pos
+bool rail_query(const TriangleSet &rails, const V3 &pos, double r, std::vector<int64_t> &idx_out,
+                std::vector<V3> &Q_out, std::vector<double> &d_out);
 
 }  // namespace ballrain

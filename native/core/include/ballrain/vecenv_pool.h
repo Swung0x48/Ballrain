@@ -1,0 +1,129 @@
+// Multi-worker parallel BallanceEnv pool writing directly into contiguous caller buffers
+// with shared-memory Slot IPC (falling back cleanly to SocketChannel when SHM unavailable).
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "ballrain/env.h"
+#include "ballrain/shm_channel.h"
+
+namespace ballrain {
+
+enum EpEndCode : uint8_t {
+    EP_NONE = 0,
+    EP_BALL_OFF = 1,
+    EP_LEVEL_FINISH = 2,
+    EP_GAME_OVER = 3,
+    EP_TRUNCATED = 4,
+    EP_CAMERA_OFF_QUARTER = 5,
+};
+
+struct VecEnvConfig {
+    int n_envs = 8;
+    EnvConfig env_cfg;
+    FeatureConfig feat_cfg;
+    EngineConfig eng_cfg;
+    RewardConfig rew_cfg;
+    std::string run_root;
+    std::vector<std::string> env_roots;  // optional per-worker root override
+    bool use_shm = true;
+    std::string shm_prefix = "br_vec";
+    uint32_t shm_slot_stride = BR_SHM_DEFAULT_SLOT_STRIDE;
+    uint64_t affinity_mask = 0;  // e.g. 0x0FFFFF00 for CPUs 8..27 (0 = unpinned)
+    bool auto_reset = true;
+    std::string starts_pack_path;
+    std::string starts_pack_sha256;
+    std::vector<int64_t> start_frames;  // per-worker start frame (empty -> 0)
+};
+
+struct VecEnvStepBuffers {
+    const int32_t *actions = nullptr;  // (N,)
+    float *obs_out = nullptr;          // (N, n_obs) required
+    float *trunc_obs_out = nullptr;    // (N, n_obs) optional, filled on term||trunc when auto_reset
+    float *rew_out = nullptr;          // (N,) optional
+    uint8_t *term_out = nullptr;       // (N,) optional
+    uint8_t *trunc_out = nullptr;      // (N,) optional
+    float *sr_out = nullptr;           // (N,) optional
+    float *s_out = nullptr;            // (N,) optional
+    int32_t *sector_out = nullptr;     // (N,) optional
+    int32_t *ball_type_out = nullptr;  // (N,) optional
+    int64_t *frames_out = nullptr;     // (N,) optional (total frames_done)
+    double *ep_ret_out = nullptr;      // (N,) optional (completed episode return if ep ended, else running)
+    int32_t *ep_steps_out = nullptr;   // (N,) optional
+    uint8_t *ep_end_out = nullptr;     // (N,) optional (EpEndCode)
+    uint8_t *new_proc_out = nullptr;   // (N,) optional
+};
+
+struct VecEnvResetBuffers {
+    float *obs_out = nullptr;          // (N, n_obs) required
+    int32_t *sector_out = nullptr;     // (N,) optional
+    int32_t *ball_type_out = nullptr;  // (N,) optional
+    int64_t *frames_out = nullptr;     // (N,) optional
+    uint8_t *ok_out = nullptr;         // (N,) optional
+    uint8_t *new_proc_out = nullptr;   // (N,) optional
+};
+
+class VecEnvPool {
+public:
+    explicit VecEnvPool(VecEnvConfig cfg);
+    ~VecEnvPool();
+
+    VecEnvPool(const VecEnvPool &) = delete;
+    VecEnvPool &operator=(const VecEnvPool &) = delete;
+
+    int n_envs() const { return cfg_.n_envs; }
+    int obs_size() const { return obs_size_; }
+    bool shm_active() const { return shm_map_ != nullptr; }
+    const std::string &shm_name() const;
+
+    // Optional pre-built conformal geometry shared across all workers (call before reset_all / step_all).
+    void set_conformal_geometry(std::shared_ptr<LevelGeometry> geo);
+    void set_start_frames(const std::vector<int64_t> &frames);
+
+    void reset_all(const VecEnvResetBuffers &bufs, bool relaunch = true);
+    void step_all(const VecEnvStepBuffers &bufs);
+    void close();
+
+private:
+    enum class Op : uint8_t { NONE = 0, RESET = 1, STEP = 2, STOP = 3 };
+
+    struct WorkerSlot {
+        int index = 0;
+        std::unique_ptr<BallanceEnv> env;
+        std::thread thread;
+        std::string error;
+    };
+
+    void worker_loop(int idx);
+    void run_op(Op op);
+    void ensure_env(int idx);
+    void worker_reset(int idx);
+    void worker_step(int idx);
+
+    VecEnvConfig cfg_;
+    int obs_size_ = 0;
+    std::shared_ptr<ShmMapping> shm_map_;
+    std::shared_ptr<const TasStarts> starts_;
+    std::shared_ptr<LevelGeometry> conformal_geo_;
+    std::vector<std::unique_ptr<WorkerSlot>> slots_;
+
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    uint64_t epoch_ = 0;
+    Op op_ = Op::NONE;
+    bool reset_relaunch_ = true;
+    VecEnvResetBuffers reset_bufs_{};
+    VecEnvStepBuffers step_bufs_{};
+    std::atomic<int> done_count_{0};
+    std::atomic<bool> closed_{false};
+};
+
+}  // namespace ballrain

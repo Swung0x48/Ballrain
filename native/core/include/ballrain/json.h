@@ -46,6 +46,7 @@ public:
     const Json &at(const std::string &key) const;  // Error when missing
     bool has(const std::string &key) const { return find(key) != nullptr; }
     Json &set(const std::string &key, Json v);  // replaces an existing key in place, else appends
+    const std::vector<std::pair<std::string, Json>> &entries() const { return o_; }
     // array access
     const Json &at(size_t i) const;
     size_t size() const;

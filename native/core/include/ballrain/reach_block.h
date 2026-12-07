@@ -24,7 +24,9 @@ namespace ballrain {
 
 constexpr int REACH_BLOCK_VERSION = 1;  // reach_features.BLOCK_VERSION
 constexpr int N_REACH = fastreach::N_FEATURES;
-std::string reach_version();  // reach_features.reach_version(): "fastreach<BUILD>.<QUERY>-block<BLOCK>"
+std::string reach_version();
+std::string reach_version(bool mechanisms, const std::string &mech_dir = "");  // reach_features.reach_version()
+std::string reach_mechanism_asset_pin(const std::string &mech_dir);
 
 // FastReach.canonical_geometry: the static triangles in an order independent of CK ids
 struct CanonicalGeometry {
@@ -48,25 +50,42 @@ void reach_scale(const double raw[N_REACH], double out[N_REACH]);
 class ReachBlock {
 public:
     // fields_dir: where the fields files are; expect_version: FeatureConfig.reach_version (another one is refused)
-    ReachBlock(std::string fields_dir, double body_radius, const std::string &expect_version);
+    ReachBlock(std::string fields_dir, double body_radius, const std::string &expect_version,
+               std::string mech_dir = "");
     // ReachBlock.compute: the scaled block (zeros for a non-finite state), the raw vector, the fields key
     void compute(const GameTracker &t, const LevelGeometry &geo, const V3 &pos, const V3 &vel, int quarter,
                  int ball_type, double out[N_REACH], double raw[N_REACH], std::string *key = nullptr);
 
 private:
+    struct StateProbe {
+        int from_ball = 0;
+        int field_of_ball = 0;
+        uint32_t ckid = 0;
+        double pivot[3]{};
+        double down_axis[3]{};
+        double min_alignment = 0.0;
+    };
     struct LevelState {
         std::string key;
+        std::string mech_keys[3];
         std::vector<double> zones;
+        std::optional<std::vector<double>> fans_override;
+        std::optional<StateProbe> probe;
+        bool has_mech_layers = false;
     };
     const LevelState &level_state(const GameTracker &t, const LevelGeometry &geo);
     std::shared_ptr<const fastreach::Fields> fields(int level, const std::string &key);
 
     std::string dir_;
+    std::string mech_dir_;
+    std::string version_;
+    bool mechanisms_ = false;
     double body_radius_;
     uint64_t state_tracker_ = 0;
     int state_version_ = -1;
+    int state_level_no_ = -1;
     LevelState state_;
-    std::list<std::pair<std::string, std::shared_ptr<const fastreach::Fields>>> cache_;  // LRU, 2 geometries
+    std::list<std::pair<std::string, std::shared_ptr<const fastreach::Fields>>> cache_;  // LRU, 6 geometries
     fastreach::Workspace ws_;
 };
 

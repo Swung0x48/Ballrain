@@ -106,6 +106,19 @@ TriangleSet TriangleSet::from_items(const std::vector<Item> &items, double grid_
     return t;
 }
 
+TriangleSet TriangleSet::from_arrays(const V3 *A_in, const V3 *B_in, const V3 *C_in, const int64_t *owner_in, size_t n,
+                                     double grid_cell) {
+    TriangleSet t;
+    if (n) {
+        t.A.assign(A_in, A_in + n);
+        t.B.assign(B_in, B_in + n);
+        t.C.assign(C_in, C_in + n);
+        t.owner.assign(owner_in, owner_in + n);
+    }
+    t.finish(grid_cell);
+    return t;
+}
+
 void TriangleSet::finish(double grid_cell) {
     size_t n = A.size();
     N.resize(n), lo.resize(n), hi.resize(n);
@@ -287,6 +300,22 @@ void BoundaryEdges::build(const TriangleSet &tris, const std::vector<size_t> &id
     if (!S0.empty()) grid_ = Grid2D(lo, hi, 4.0);
 }
 
+BoundaryEdges BoundaryEdges::from_arrays(const V3 *s0, const V3 *s1, size_t n, double grid_cell) {
+    BoundaryEdges be;
+    if (!n) return be;
+    be.S0.assign(s0, s0 + n);
+    be.S1.assign(s1, s1 + n);
+    std::vector<V3> lo(n), hi(n);
+    for (size_t i = 0; i < n; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            lo[i][k] = std::min(s0[i][k], s1[i][k]);
+            hi[i][k] = std::max(s0[i][k], s1[i][k]);
+        }
+    }
+    if (grid_cell > 0) be.grid_ = Grid2D(lo, hi, grid_cell);
+    return be;
+}
+
 double seg_dist(const V3 &p, const V3 &s0, const V3 &s1) {
     double d[3] = {s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]};
     double L2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -307,6 +336,27 @@ double BoundaryEdges::distance(const V3 &q, double r) const {
     double best = inf;
     for (auto i : idx) best = std::min(best, seg_dist(q, S0[size_t(i)], S1[size_t(i)]));
     return best;
+}
+
+bool rail_query(const TriangleSet &rails, const V3 &pos, double r, std::vector<int64_t> &idx_out,
+                std::vector<V3> &Q_out, std::vector<double> &d_out) {
+    idx_out.clear();
+    Q_out.clear();
+    d_out.clear();
+    if (!rails.size()) return false;
+    rails.candidates(pos, r, idx_out);
+    if (idx_out.empty()) return false;
+    size_t n = idx_out.size();
+    Q_out.resize(n);
+    d_out.resize(n);
+    for (size_t k = 0; k < n; ++k) {
+        size_t ti = size_t(idx_out[k]);
+        V3 q = closest_point_triangle(pos, rails.A[ti], rails.B[ti], rails.C[ti], nullptr);
+        Q_out[k] = q;
+        double d[3] = {pos[0] - q[0], pos[1] - q[1], pos[2] - q[2]};
+        d_out[k] = norm3(d);
+    }
+    return true;
 }
 
 }  // namespace ballrain

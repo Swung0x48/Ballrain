@@ -23,6 +23,9 @@ class Stream;
 class Process;
 }  // namespace platform
 
+class ShmMapping;
+class ShmSlotChannel;
+
 struct PeerGone : Error {
     explicit PeerGone(const std::string &m) : Error(m) {}
 };
@@ -129,6 +132,9 @@ struct SessionConfig {
     bool skip_render = true, exit_game = true, events_txt = true;
     std::string prefix;  // raw frames replayed before hand-over ("" = none)
     double hello_timeout_s = 120.0, obs_timeout_s = 300.0;
+    std::shared_ptr<ShmMapping> shm_map;
+    int shm_slot = -1;
+    uint64_t affinity_mask = 0;
 };
 
 std::vector<std::string> engine_argv(const EngineConfig &e);
@@ -166,6 +172,9 @@ public:
 private:
     const Observation *next_obs();
     void finish_process(double wait_s);
+    const ChanHeader &chan_header() const;
+    Bytes send_action(const Action &a);
+    void close_chan();
     SessionConfig cfg_;
     EngineConfig eng_;
     StreamWriter *rec_;
@@ -173,6 +182,7 @@ private:
     std::unique_ptr<FileLevelSource> src_;
     std::unique_ptr<Ingest> ing_;
     std::unique_ptr<SocketChannel> chan_;
+    std::unique_ptr<ShmSlotChannel> shm_chan_;
     std::unique_ptr<platform::Process> proc_;
     ChanHeader hello_;
 };

@@ -3,6 +3,7 @@
 #include "ballrain/feature_module.h"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 #include "ballrain/npz.h"
@@ -131,7 +132,11 @@ BallanceEnv::BallanceEnv(EnvConfig cfg, FeatureConfig features, EngineConfig eng
                          StreamWriter *rec, const TasStarts *starts, int64_t start_frame, RewardConfig reward,
                          std::optional<RestStart> rest)
     : cfg_(std::move(cfg)), eng_(std::move(engine)), run_root_(std::move(run_root)), rec_(rec), fx_(std::move(features)),
-      starts_(starts), start_frame_(start_frame), rest_(rest), reward_(reward) {
+      starts_(starts), start_frame_(start_frame), rest_(rest), reward_(reward), zone_wall_(cfg_.zone_wall) {
+    if (fx_.config().pickups || !cfg_.pickups_dir.empty()) {
+        std::string pdir = !cfg_.pickups_dir.empty() ? cfg_.pickups_dir : fx_.config().placements_dir;
+        pickups_ = std::make_shared<PickupState>(cfg_.level, pdir);
+    }
     // an at-rest start with a drive target may hand over in an excluded range (TasStarts.expected knows it)
     bool any = rest_ && (rest_->drive || rest_->branch_s);
     if (start_frame_ > 0 && (!starts_ || !(any ? starts_->expected(start_frame_).has_value()
@@ -185,6 +190,9 @@ bool BallanceEnv::launch(int64_t k) {
     sc.skip_render = cfg_.skip_render;
     sc.obs_timeout_s = cfg_.obs_timeout_s;
     sc.hello_timeout_s = cfg_.hello_timeout_s;
+    sc.shm_map = cfg_.shm_map;
+    sc.shm_slot = cfg_.shm_slot;
+    sc.affinity_mask = cfg_.affinity_mask;
     if (k > 0) {  // the record's first k frames, replayed by the engine before the hand-over (BALLRAIN_PREFIX)
         if (!platform::make_dirs(sc.out_dir)) throw Error("cannot create " + sc.out_dir);
         sc.prefix = sc.out_dir + "/prefix.bin";
@@ -560,17 +568,29 @@ void BallanceEnv::use_module(FeatureModule *m) {
     rec_ = module_rec_.get();
 }
 
-std::vector<float> BallanceEnv::features(StepInfo *info) {
+void BallanceEnv::features_into(float *obs_out, StepInfo *info) {
     FeatureInfo fi;
-    std::vector<float> v;
+    if (pickups_) {
+        sess_->tracker().pickups = pickups_;
+        const Observation *o = sess_->obs();
+        if (o && o->ball) {
+            double bp[3] = {double(o->ball->pos[0]), double(o->ball->pos[1]), double(o->ball->pos[2])};
+            pickups_->update(sess_->tracker(), bp);
+        } else {
+            pickups_->update(sess_->tracker(), nullptr);
+        }
+    }
     if (module_) {
-        v = module_->compute(&fi);
+        std::vector<float> v = module_->compute(&fi);
+        if (!v.empty()) std::memcpy(obs_out, v.data(), v.size() * sizeof(float));
         // the route's static data (the members' rules) from the env's own extractor, loaded once
         if (fx_.config().has_branch() && !fx_.branch()) fx_.reference_path(sess_->tracker());
     } else {
-        v = fx_.compute(sess_->tracker(), &fi);
+        fx_.compute_into(sess_->tracker(), obs_out, &fi);
     }
-    if (rec_) rec_->put(K_FEAT, v.data(), v.size() * 4);
+    if (cfg_.own_camera) fx_.apply_own_camera(obs_out, cfg_.own_cam_quarter);
+    if (cfg_.collect_invisible) fx_.apply_collect_invisible(obs_out, sess_->tracker().followers());
+    if (rec_) rec_->put(K_FEAT, obs_out, size_t(fx_.size()) * sizeof(float));
     if (info) {
         // env._info: the route's branch fields, else (no IVP ball: transforms, finish) the branch's last timing, so
         // the route clock is never compared with the absolute TAS IGT
@@ -592,12 +612,18 @@ std::vector<float> BallanceEnv::features(StepInfo *info) {
         }
         info->feat = std::move(fi);
     }
+}
+
+std::vector<float> BallanceEnv::features(StepInfo *info) {
+    std::vector<float> v(size_t(fx_.size()));
+    features_into(v.data(), info);
     return v;
 }
 
-std::optional<std::vector<float>> BallanceEnv::reset(bool relaunch, StepInfo *info) {
+bool BallanceEnv::reset_into(float *obs_out, bool relaunch, StepInfo *info) {
     Session *s = sess_.get();
     bool had = s != nullptr;
+    bool respawned = false;
     if (s && !s->ended() && after_death_) {
         uint32_t f0 = s->frames_done();
         s->run_until(cfg_.idle_keys, event_mask({Ev::BallNavActive, Ev::GameOver, Ev::LevelFinish}), cfg_.delta, 4096,
@@ -607,12 +633,13 @@ std::optional<std::vector<float>> BallanceEnv::reset(bool relaunch, StepInfo *in
         invalidate_held();
         after_death_ = false;
         if (s->ended() || !s->tracker().flags.ball_nav) finish_process();
+        else respawned = true;
     } else if (s) {
         finish_process();
     }
     if (!sess_ && had && !relaunch) {
         if (info) info->process_ended = true;
-        return std::nullopt;
+        return false;
     }
     if (!sess_) {
         start_process();
@@ -625,6 +652,12 @@ std::optional<std::vector<float>> BallanceEnv::reset(bool relaunch, StepInfo *in
     }
     ep_steps_ = ep_frames_ = ep_pause_frames_ = 0;
     fx_.reset_episode();
+    zone_wall_.reset();
+    if (pickups_) {
+        sess_->tracker().pickups = pickups_;
+        if (respawned) pickups_->respawn(sess_->tracker());
+        else pickups_->start(sess_->tracker());
+    }
     if (rec_) rec_->put(K_RESET, Bytes());
     if (!start_.branch_id.empty()) {  // env.reset: the verified rest start's route cursor
         fx_.reference_path(sess_->tracker());
@@ -640,14 +673,28 @@ std::optional<std::vector<float>> BallanceEnv::reset(bool relaunch, StepInfo *in
     }
     StepInfo tmp;
     StepInfo *pi = info ? info : &tmp;
-    std::vector<float> o = features(pi);
-    reward_.begin(sess_->tracker(), pi->feat.path ? std::optional<double>(pi->feat.path->s) : std::nullopt);
+    features_into(obs_out, pi);
+    std::optional<double> s0 = pi->feat.path ? std::optional<double>(pi->feat.path->s) : std::nullopt;
+    std::optional<double> pdist;
+    if (pickups_ && !pickups_->empty() && pi->feat.have_ball) {
+        auto near = pickups_->nearest(pi->feat.pos.data(), sess_->tracker().sector(), 1);
+        if (!near.empty()) pdist = near[0].dist;
+    }
+    reward_.begin(sess_->tracker(), s0, pdist);
+    prev_s_ = s0;
+    stall_.reset(s0, pi->feat.has_branch && pi->feat.branch);
     if (info) {
         info->frames_done = sess_->frames_done();
         info->sr_ms = sess_->tracker().sr_ms();
         info->sector = sess_->tracker().sector();
     }
-    return o;
+    return true;
+}
+
+std::optional<std::vector<float>> BallanceEnv::reset(bool relaunch, StepInfo *info) {
+    std::vector<float> v(size_t(fx_.size()));
+    if (!reset_into(v.data(), relaunch, info)) return std::nullopt;
+    return v;
 }
 
 std::optional<int> BallanceEnv::cam_quarter() const {
@@ -713,7 +760,8 @@ std::string BallanceEnv::esc() {
     return now == was ? "no_toggle" : (now ? "paused" : "unpaused");
 }
 
-std::vector<float> BallanceEnv::step(int action, bool &terminated, bool &truncated, StepInfo &info, double *reward_out) {
+void BallanceEnv::step_into(int action, float *obs_out, bool &terminated, bool &truncated, StepInfo &info,
+                          double *reward_out) {
     Session *s = sess_.get();
     if (!s || s->ended()) throw Error("step() after the run ended; call reset()");
     if (action < 0 || action >= int(actions_.size())) throw Error("action out of range");
@@ -722,6 +770,7 @@ std::vector<float> BallanceEnv::step(int action, bool &terminated, bool &truncat
     uint32_t n0 = s->frames_done();
     size_t ev0 = t.events.size();
     bool paused0 = t.flags.paused;
+    uint32_t step_keys = a;
     info = StepInfo();
     try {
         uint32_t keys = a;
@@ -730,6 +779,7 @@ std::vector<float> BallanceEnv::step(int action, bool &terminated, bool &truncat
             if (o && o->cams) keys = world_to_camera_keys(a, o->cams->cams[0].matrix);
         }
         if (t.flags.paused && cfg_.mask_keys_while_paused) keys = cfg_.pause_keys;
+        step_keys = keys;
         uint32_t st = repress_ ? stale(keys) : 0;
         int R = cfg_.action_repeat;
         if (st && R > 1) {
@@ -776,10 +826,44 @@ std::vector<float> BallanceEnv::step(int action, bool &terminated, bool &truncat
     ms_since_turn_ += double(s->frames_done() - n0) * double(cfg_.delta);
     bool cam_bad = !terminated && !ended && camera_off_quarter();
     if (cam_bad) terminated = true, truncated = false;
-    std::vector<float> obs = features(&info);
+    features_into(obs_out, &info);
     const auto &pr = info.feat.path;
-    double r = reward_.step(t, pr ? std::optional<double>(pr->s) : std::nullopt, died, finished, terminated,
-                            pr && pr->jump, std::optional<bool>(info.feat.supported));
+    std::optional<double> s_now = pr ? std::optional<double>(pr->s) : std::nullopt;
+    std::optional<double> pdist;
+    if (pickups_ && !pickups_->empty() && info.feat.have_ball) {
+        auto near = pickups_->nearest(info.feat.pos.data(), t.sector(), 1);
+        if (!near.empty()) pdist = near[0].dist;
+    }
+    const V3 pos_v3{info.feat.pos[0], info.feat.pos[1], info.feat.pos[2]};
+    bool on_br = info.feat.branch || !info.feat.branch_id.empty();
+    double r = reward_.step(t, s_now, died, finished, terminated, pr && pr->jump,
+                            std::optional<bool>(info.feat.supported), pdist,
+                            info.feat.have_ball ? &pos_v3 : nullptr,
+                            pr ? &pr->point : nullptr, pr ? &pr->tangent : nullptr,
+                            on_br, std::optional<int>(action));
+    if (cfg_.stall_hard_limit > 0 && !terminated && !truncated) {
+        const Observation *o = s->obs();
+        std::optional<double> spd;
+        if (o && o->ball) {
+            double vx = double(o->ball->speed[0]) + double(o->ball->speed_change[0]);
+            double vy = double(o->ball->speed[1]) + double(o->ball->speed_change[1]);
+            double vz = double(o->ball->speed[2]) + double(o->ball->speed_change[2]);
+            spd = std::sqrt(vx * vx + vy * vy + vz * vz);
+        }
+        int64_t age = stall_.update(ep_frames_, s_now, on_br, spd, cfg_.stall_progress,
+                                    std::nullopt, cfg_.stall_hard_limit, cfg_.stall_window);
+        if (age >= cfg_.stall_hard_limit) truncated = true;
+    }
+    if ((!cfg_.zone_wall.zones.empty() || cfg_.zone_wall.wall_push_everywhere) && fx_.geometry() && !terminated) {
+        bool zterm = false;
+        double dt_s = double(s->frames_done() - n0) * double(cfg_.delta) * 0.001;
+        double zpen = zone_wall_.step(t, fx_.geometry()->tris, fx_.last_mind_normals(),
+                                      0, prev_s_, s_now, step_keys, cfg_.world_actions, dt_s, zterm);
+        r += zpen;
+        reward_.total += zpen;
+        if (zterm) truncated = true;
+    }
+    prev_s_ = s_now;
     {  // reward_inputs_v1: Reward.step's arguments and the tracker fields it (and its sector-3 terms) read
         const double nan = std::numeric_limits<double>::quiet_NaN();
         auto srv = t.sr_ms();
@@ -820,6 +904,11 @@ std::vector<float> BallanceEnv::step(int action, bool &terminated, bool &truncat
             else finish_process();
         }
     }
+}
+
+std::vector<float> BallanceEnv::step(int action, bool &terminated, bool &truncated, StepInfo &info, double *reward_out) {
+    std::vector<float> obs(size_t(fx_.size()));
+    step_into(action, obs.data(), terminated, truncated, info, reward_out);
     return obs;
 }
 

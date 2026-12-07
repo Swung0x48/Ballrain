@@ -710,3 +710,238 @@ class SocketModChannel:
             self.sock.close()
         except OSError:
             pass
+
+
+# ----------------------------------------------------------------------------
+# v2 Shared-memory Slot IPC (headless BrShmFileHeader + BrShmSlotHeader ABI)
+# ----------------------------------------------------------------------------
+
+BR_SHM_MAGIC = 0x4D485342  # 'BSHM'
+BR_SHM_VERSION = 1
+BR_SHM_HOST_CLOSED = 1 << 0
+BR_SHM_AGENT_CLOSED = 1 << 0
+BR_SHM_DEFAULT_ACT_CAP = 65536
+BR_SHM_DEFAULT_SLOT_STRIDE = 524288  # 512 KiB
+
+BR_SHM_FILE_HDR = struct.Struct("<16I")
+BR_SHM_SLOT_REQ = struct.Struct("<16I")
+BR_SHM_SLOT_RESP = struct.Struct("<8IQ6I")
+
+
+class BrShmMapping:
+    """Host-owned named shared-memory arena with `num_slots` 512 KiB slots and Win32 events."""
+
+    def __init__(self, map_name: str, num_slots: int = 1, slot_stride: int = BR_SHM_DEFAULT_SLOT_STRIDE):
+        if os.name != "nt":
+            raise TransportError("BrShmMapping named events are currently supported on Windows only")
+        if num_slots <= 0 or slot_stride < 128 + BR_SHM_DEFAULT_ACT_CAP + 4096:
+            raise ValueError("invalid SHM num_slots or slot_stride")
+        self.name = map_name
+        self.num_slots = int(num_slots)
+        self.slot_stride = int(slot_stride)
+        self.header_bytes = BR_SHM_FILE_HDR.size
+        total = self.header_bytes + self.num_slots * self.slot_stride
+        self._mmap = mmap.mmap(-1, total, tagname=map_name)
+        self._req_events = []
+        self._resp_events = []
+        try:
+            for i in range(self.num_slots):
+                self._req_events.append(_event(f"{map_name}_req_{i}", True))
+                self._resp_events.append(_event(f"{map_name}_resp_{i}", True))
+                self.reset_slot(i)
+            BR_SHM_FILE_HDR.pack_into(
+                self._mmap, 0,
+                BR_SHM_MAGIC, BR_SHM_VERSION, self.num_slots, self.slot_stride, self.header_bytes,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            )
+        except Exception:
+            self.close()
+            raise
+
+    def slot_offset(self, slot_idx: int) -> int:
+        if slot_idx < 0 or slot_idx >= self.num_slots:
+            raise IndexError(f"slot_idx {slot_idx} out of range")
+        return self.header_bytes + slot_idx * self.slot_stride
+
+    def reset_slot(self, slot_idx: int) -> None:
+        off = self.slot_offset(slot_idx)
+        act_off = 128
+        act_cap = min(BR_SHM_DEFAULT_ACT_CAP, (self.slot_stride - act_off) // 4)
+        obs_off = act_off + act_cap
+        obs_cap = self.slot_stride - obs_off
+        BR_SHM_SLOT_REQ.pack_into(
+            self._mmap, off,
+            0, 0, 0, 0, act_off, act_cap, obs_off, obs_cap, 0, 0,
+            0, 0, 0, 0, 0, 0,
+        )
+        BR_SHM_SLOT_RESP.pack_into(
+            self._mmap, off + 64,
+            0, 0, 0, 0, P.ModState.INIT, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0,
+        )
+
+    def slot_sock_name(self, slot_idx: int) -> str:
+        return f"shm:{self.name}:{slot_idx}"
+
+    def close(self) -> None:
+        for h in getattr(self, "_req_events", []):
+            if h:
+                _k32.SetEvent(h)
+                _k32.CloseHandle(h)
+        for h in getattr(self, "_resp_events", []):
+            if h:
+                _k32.SetEvent(h)
+                _k32.CloseHandle(h)
+        self._req_events = []
+        self._resp_events = []
+        if getattr(self, "_mmap", None) is not None:
+            self._mmap.close()
+            self._mmap = None
+
+
+class BrShmSlotChannel:
+    """Host-side Slot IPC channel matching SocketChannel's interface."""
+
+    def __init__(self, mapping: BrShmMapping, slot_idx: int):
+        self.mapping = mapping
+        self.slot_idx = int(slot_idx)
+        self.name = mapping.slot_sock_name(self.slot_idx)
+        self.off = mapping.slot_offset(self.slot_idx)
+        self.ev_req = mapping._req_events[self.slot_idx]
+        self.ev_resp = mapping._resp_events[self.slot_idx]
+        self.state = P.ModState.INIT
+        self.end_reason = 0
+        self.frames_done = 0
+        self.last_error = 0
+        self.mod_seq = 0
+        self.py_seq = 0
+        self._last_resp_seq = 0
+        self._closed = False
+        self._u32_req_seq = ctypes.c_uint32.from_buffer(mapping._mmap, self.off + 0)
+        self._u32_req_waiters = ctypes.c_uint32.from_buffer(mapping._mmap, self.off + 4)
+        self._u32_host_flags = ctypes.c_uint32.from_buffer(mapping._mmap, self.off + 32)
+        self._u32_resp_ack_seq = ctypes.c_uint32.from_buffer(mapping._mmap, self.off + 36)
+        self._u32_resp_seq = ctypes.c_uint32.from_buffer(mapping._mmap, self.off + 64)
+        self._u32_resp_waiters = ctypes.c_uint32.from_buffer(mapping._mmap, self.off + 68)
+        self._u32_agent_flags = ctypes.c_uint32.from_buffer(mapping._mmap, self.off + 104)
+
+    def _read_resp_meta(self):
+        return BR_SHM_SLOT_RESP.unpack_from(self.mapping._mmap, self.off + 64)
+
+    def _read_req_caps(self):
+        vals = BR_SHM_SLOT_REQ.unpack_from(self.mapping._mmap, self.off)
+        return vals[4], vals[5], vals[6], vals[7]  # act_off, act_cap, obs_off, obs_cap
+
+    def _wait_resp(self, deadline: float | None, cancel=None) -> int | None:
+        while True:
+            seq = self._u32_resp_seq.value
+            if seq != self._last_resp_seq:
+                return seq
+            if self._u32_agent_flags.value & BR_SHM_AGENT_CLOSED:
+                return None
+            # Short spin before kernel wait.
+            for _ in range(256):
+                seq = self._u32_resp_seq.value
+                if seq != self._last_resp_seq:
+                    return seq
+                if self._u32_agent_flags.value & BR_SHM_AGENT_CLOSED:
+                    return None
+            if cancel is not None and cancel.is_set():
+                raise Timeout("cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise Timeout("timeout waiting on SHM response")
+            ms = 50 if deadline is None else max(1, min(50, int((deadline - time.monotonic()) * 1000)))
+            self._u32_resp_waiters.value = 1
+            seq = self._u32_resp_seq.value
+            if seq == self._last_resp_seq and not (self._u32_agent_flags.value & BR_SHM_AGENT_CLOSED):
+                _k32.WaitForSingleObject(self.ev_resp, ms)
+            self._u32_resp_waiters.value = 0
+
+    def _notify_req(self) -> None:
+        if self._u32_req_waiters.value:
+            _k32.SetEvent(self.ev_req)
+        else:
+            _k32.SetEvent(self.ev_req)
+
+    def wait_hello(self, timeout_s: float = 120.0, cancel=None):
+        deadline = time.monotonic() + timeout_s
+        # Send BR_PING request cleanly; also accept spontaneous hello response.
+        BR_SHM_SLOT_REQ.pack_into(
+            self.mapping._mmap, self.off,
+            1, self._u32_req_waiters.value, BR_PING, 0,
+            *self._read_req_caps(), 0, self._u32_resp_ack_seq.value,
+            0, 0, 0, 0, 0, 0,
+        )
+        self._notify_req()
+        while True:
+            seq = self._wait_resp(deadline, cancel=cancel)
+            if seq is None:
+                raise PeerGone("engine disconnected on SHM hello")
+            self._last_resp_seq = seq
+            meta = self._read_resp_meta()
+            resp_type, resp_len = meta[2], meta[3]
+            self.state, self.end_reason, self.frames_done, self.last_error, self.mod_seq = meta[4:9]
+            if resp_type == BR_PONG:
+                _, _, obs_off, _ = self._read_req_caps()
+                if resp_len < PONG.size:
+                    raise TransportError(f"short SHM BR_PONG ({resp_len} < {PONG.size})")
+                payload = bytes(self.mapping._mmap[self.off + obs_off: self.off + obs_off + PONG.size])
+                self._u32_resp_ack_seq.value = seq
+                pid, ov, ms, vb = PONG.unpack(payload)
+                self.state = ms
+                return pid, ov, vb.rstrip(b"\x00").decode("latin-1", "replace")
+
+    def wait_obs(self, timeout_s: float | None = 300.0, cancel=None) -> memoryview | None:
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        while True:
+            seq = self._wait_resp(deadline, cancel=cancel)
+            if seq is None:
+                return None
+            self._last_resp_seq = seq
+            meta = self._read_resp_meta()
+            resp_type, resp_len = meta[2], meta[3]
+            self.state, self.end_reason, self.frames_done, self.last_error, self.mod_seq = meta[4:9]
+            if resp_type == BR_OBS:
+                _, _, obs_off, obs_cap = self._read_req_caps()
+                if resp_len < OBS_HDR.size or resp_len > obs_cap:
+                    self._u32_resp_ack_seq.value = seq
+                    raise TransportError(f"invalid SHM BR_OBS length {resp_len}")
+                start = self.off + obs_off
+                raw = bytes(self.mapping._mmap[start: start + resp_len])
+                self._u32_resp_ack_seq.value = seq
+                return memoryview(raw)
+            if resp_type == BR_STATE:
+                self._u32_resp_ack_seq.value = seq
+                if self.state in (P.ModState.DONE, P.ModState.ERROR):
+                    return None
+                continue
+            self._u32_resp_ack_seq.value = seq
+
+    def send_action(self, action: P.Action, buf: bytearray | None = None) -> bytes:
+        self.py_seq += 1
+        act_bytes = P.encode_action(action, self.py_seq)
+        act_off, act_cap, _, _ = self._read_req_caps()
+        if len(act_bytes) > act_cap:
+            raise TransportError(f"action payload {len(act_bytes)} exceeds SHM act_cap {act_cap}")
+        self.mapping._mmap[self.off + act_off: self.off + act_off + len(act_bytes)] = act_bytes
+        next_seq = (self._u32_req_seq.value + 1) & 0xFFFFFFFF
+        struct.pack_into("<II", self.mapping._mmap, self.off + 8, BR_ACT, len(act_bytes))
+        self._u32_req_seq.value = next_seq
+        self._notify_req()
+        return act_bytes
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._u32_host_flags is not None:
+                self._u32_host_flags.value |= BR_SHM_HOST_CLOSED
+            if self.ev_req:
+                _k32.SetEvent(self.ev_req)
+        self._u32_req_seq = None
+        self._u32_req_waiters = None
+        self._u32_host_flags = None
+        self._u32_resp_ack_seq = None
+        self._u32_resp_seq = None
+        self._u32_resp_waiters = None
+        self._u32_agent_flags = None
+

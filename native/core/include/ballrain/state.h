@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -12,6 +13,8 @@
 #include "ballrain/wire.h"
 
 namespace ballrain {
+
+class PickupState;
 
 extern const char *const G_FLOORS;
 extern const char *const G_RAILS;
@@ -71,6 +74,7 @@ public:
     uint64_t static_key() const;  // content hash of the static collision geometry (cache key)
     bool entity_position(const std::string &name, double out[3]) const;
     bool physical_position(const std::string &name, double out[3]) const;
+    bool mesh_world_bbox(uint32_t ckid, double lo[3], double hi[3]) const;
 
 private:
     uint64_t serial_ = 0;
@@ -101,8 +105,10 @@ public:
     std::optional<Observation> obs;
     int checkpoints = 0, extra_points = 0, life_ups = 0, deaths = 0;
     std::optional<uint32_t> levelfinish_frame, last_checkpoint_frame, control_start_frame, paused_since;
+    std::optional<int> points_at_finish, lives_at_finish, life_bonus_at_finish, followers_at_finish;
     std::map<uint32_t, std::pair<int, std::array<float, 3>>> watch;  // ckid -> (visible, position)
     uint64_t serial;  // identity of this tracker (one per game process)
+    std::shared_ptr<PickupState> pickups;
 
     void merge_level(const LevelMessage &lm);
     void update(Observation obs);  // takes ownership
