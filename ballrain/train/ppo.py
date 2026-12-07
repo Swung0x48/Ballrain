@@ -136,9 +136,14 @@ def normalize(x: np.ndarray, rms: dict, clip: float = 10.0) -> np.ndarray:
     return out
 
 
-def normalize_tensor(x: torch.Tensor, rms: dict, clip: float = 10.0) -> torch.Tensor:
+def rms_stats_tensors(rms: dict, dev: torch.device):
+    """Return cached (dm32, di32, dm4_64, di4_64, m4_np, is4_np) tensors on `dev` for normalize_tensor."""
+    return _rms_stats_device(rms, dev)
+
+
+def normalize_tensor(x: torch.Tensor, rms: dict, clip: float = 10.0, stats=None) -> torch.Tensor:
     dev = x.device
-    dm, di, dm4, di4, m4_np, is4_np = _rms_stats_device(rms, dev)
+    dm, di, dm4, di4, m4_np, is4_np = _rms_stats_device(rms, dev) if stats is None else stats
     if x.dtype == torch.float32:
         out = x.sub(dm)
     else:
@@ -200,6 +205,7 @@ class ActorCritic(nn.Module):
         When active is provided (tuple of active head indices in {0, 1, 2}) or when gradients are
         disabled, avoids ctx.unique().tolist() CPU-GPU synchronization while preserving exact
         ball_type routing and unused-head grad=None semantics during training.
+        On CUDA, packs active heads into a single Linear GEMM + gather.
         """
         if self.actor_heads == "single":
             return self.pi(x)
@@ -208,6 +214,12 @@ class ActorCritic(nn.Module):
         heads = (self.pi[-1], *self.extra_heads)
         if active is None:
             if not torch.is_grad_enabled():
+                if x.is_cuda:
+                    out_n = heads[0].out_features
+                    wp = torch.cat([heads[0].weight, heads[1].weight, heads[2].weight], dim=0)
+                    bp = torch.cat([heads[0].bias, heads[1].bias, heads[2].bias], dim=0)
+                    l3 = nn.functional.linear(h, wp, bp).view(*h.shape[:-1], 3, out_n)
+                    return l3.gather(-2, ctx[..., None, None].expand(*h.shape[:-1], 1, out_n)).squeeze(-2)
                 logits = heads[0](h)
                 logits = torch.where((ctx == 1).unsqueeze(-1), heads[1](h), logits)
                 logits = torch.where((ctx == 2).unsqueeze(-1), heads[2](h), logits)
@@ -217,6 +229,20 @@ class ActorCritic(nn.Module):
             active = ctx.unique().tolist()
         if not active:
             return heads[0](h)
+        if x.is_cuda and len(active) == 3:
+            out_n = heads[0].out_features
+            wp = torch.cat([heads[0].weight, heads[1].weight, heads[2].weight], dim=0)
+            bp = torch.cat([heads[0].bias, heads[1].bias, heads[2].bias], dim=0)
+            l3 = nn.functional.linear(h, wp, bp).view(*h.shape[:-1], 3, out_n)
+            return l3.gather(-2, ctx[..., None, None].expand(*h.shape[:-1], 1, out_n)).squeeze(-2)
+        if x.is_cuda and len(active) == 2:
+            i0, i1 = active[0], active[1]
+            out_n = heads[0].out_features
+            wp = torch.cat([heads[i0].weight, heads[i1].weight], dim=0)
+            bp = torch.cat([heads[i0].bias, heads[i1].bias], dim=0)
+            l2 = nn.functional.linear(h, wp, bp).view(*h.shape[:-1], 2, out_n)
+            sel = (ctx == i1).to(torch.long)
+            return l2.gather(-2, sel[..., None, None].expand(*h.shape[:-1], 1, out_n)).squeeze(-2)
         logits = heads[active[0]](h)
         for i in active[1:]:
             logits = torch.where((ctx == i).unsqueeze(-1), heads[i](h), logits)
@@ -303,6 +329,149 @@ class NumpyPolicy:
         a = int(np.searchsorted(np.cumsum(p), rng.random() * p.sum(), side="right"))
         a = min(a, len(p) - 1)
         return a, np.float32(logp_all[a]), np.float32(self.value(x32))
+
+
+_GAE_CUDA_GRAPHS: dict = {}
+_GAE_GRAPH_CACHE_MAX = 8
+
+
+def _gae_block_scan_64(
+    rewards: torch.Tensor,
+    values: torch.Tensor,
+    terminated: torch.Tensor,
+    truncated: torch.Tensor,
+    trunc_values: torch.Tensor,
+    last_values: torch.Tensor,
+    gamma: float,
+    lam: float,
+    reward_scale: float,
+    block_size: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized float64 parallel block-scan GAE over (C, T) trajectory tensors."""
+    C, T = rewards.shape
+    r = rewards.to(torch.float64) * reward_scale
+    v = values.to(torch.float64)
+    tv = trunc_values.to(torch.float64)
+    lv = last_values.to(torch.float64).unsqueeze(1)
+    v_next = torch.cat([v[:, 1:], lv], dim=1) if T > 1 else lv
+    nv = torch.where(terminated, 0.0, torch.where(truncated, tv, v_next))
+    delta = r + gamma * nv - v
+    disc = torch.where(terminated | truncated, 0.0, gamma * lam)
+
+    blk = min(block_size, T)
+    rem = T % blk
+    if rem:
+        pad = blk - rem
+        delta_p = nn.functional.pad(delta, (0, pad))
+        disc_p = nn.functional.pad(disc, (0, pad))
+        T_pad = T + pad
+    else:
+        delta_p = delta
+        disc_p = disc
+        T_pad = T
+    K = T_pad // blk
+    d_cols = delta_p.view(C, K, blk).unbind(2)
+    g_cols = disc_p.view(C, K, blk).unbind(2)
+    adv_cols = [None] * blk
+    gain_cols = [None] * blk
+    cur_a = d_cols[-1]
+    cur_g = g_cols[-1]
+    adv_cols[-1] = cur_a
+    gain_cols[-1] = cur_g
+    for j in range(blk - 2, -1, -1):
+        cur_a = d_cols[j] + g_cols[j] * cur_a
+        cur_g = g_cols[j] * cur_g
+        adv_cols[j] = cur_a
+        gain_cols[j] = cur_g
+    local_adv = torch.stack(adv_cols, dim=2)
+    if K > 1:
+        local_gain = torch.stack(gain_cols, dim=2)
+        blk_a = adv_cols[0].unbind(1)
+        blk_g = gain_cols[0].unbind(1)
+        carries = [None] * K
+        c_acc = torch.zeros((C,), dtype=torch.float64, device=rewards.device)
+        carries[-1] = c_acc
+        for k in range(K - 2, -1, -1):
+            c_acc = blk_a[k + 1] + blk_g[k + 1] * c_acc
+            carries[k] = c_acc
+        carry = torch.stack(carries, dim=1).unsqueeze(2)
+        adv_64 = (local_adv + local_gain * carry).view(C, T_pad)[:, :T]
+    else:
+        adv_64 = local_adv.view(C, T_pad)[:, :T]
+    ret_64 = adv_64 + v
+    return adv_64.to(torch.float32), ret_64.to(torch.float32)
+
+
+@torch.no_grad()
+def gae_batch_gpu(
+    rewards: torch.Tensor,
+    values: torch.Tensor,
+    terminated: torch.Tensor,
+    truncated: torch.Tensor,
+    trunc_values: torch.Tensor,
+    last_values: torch.Tensor,
+    gamma: float,
+    lam: float,
+    reward_scale: float = 1.0,
+    block_size: int = 16,
+    use_cuda_graph: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute float64 block-scan GAE on GPU over (C, T) tensors, with CUDAGraph acceleration."""
+    C, T = rewards.shape
+    dev = rewards.device
+    if C == 0 or T == 0:
+        return torch.zeros((C, T), dtype=torch.float32, device=dev), torch.zeros((C, T), dtype=torch.float32, device=dev)
+    if not use_cuda_graph or dev.type != "cuda":
+        return _gae_block_scan_64(rewards, values, terminated, truncated, trunc_values, last_values,
+                                  gamma, lam, reward_scale, block_size=block_size)
+    key = (dev.index, C, T, float(gamma), float(lam), float(reward_scale), int(block_size))
+    entry = _GAE_CUDA_GRAPHS.get(key)
+    if entry is None:
+        bufs = {
+            "r": torch.empty((C, T), dtype=torch.float32, device=dev),
+            "v": torch.empty((C, T), dtype=torch.float32, device=dev),
+            "term": torch.empty((C, T), dtype=torch.bool, device=dev),
+            "trunc": torch.empty((C, T), dtype=torch.bool, device=dev),
+            "tv": torch.empty((C, T), dtype=torch.float32, device=dev),
+            "lv": torch.empty((C,), dtype=torch.float32, device=dev),
+            "adv": torch.empty((C, T), dtype=torch.float32, device=dev),
+            "ret": torch.empty((C, T), dtype=torch.float32, device=dev),
+        }
+        bufs["r"].copy_(rewards)
+        bufs["v"].copy_(values)
+        bufs["term"].copy_(terminated)
+        bufs["trunc"].copy_(truncated)
+        bufs["tv"].copy_(trunc_values)
+        bufs["lv"].copy_(last_values)
+        s = torch.cuda.Stream(device=dev)
+        s.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                a_t, r_t = _gae_block_scan_64(bufs["r"], bufs["v"], bufs["term"], bufs["trunc"], bufs["tv"],
+                                              bufs["lv"], gamma, lam, reward_scale, block_size=block_size)
+                bufs["adv"].copy_(a_t)
+                bufs["ret"].copy_(r_t)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                a_t, r_t = _gae_block_scan_64(bufs["r"], bufs["v"], bufs["term"], bufs["trunc"], bufs["tv"],
+                                              bufs["lv"], gamma, lam, reward_scale, block_size=block_size)
+                bufs["adv"].copy_(a_t)
+                bufs["ret"].copy_(r_t)
+        torch.cuda.current_stream(dev).wait_stream(s)
+        if len(_GAE_CUDA_GRAPHS) >= _GAE_GRAPH_CACHE_MAX:
+            _GAE_CUDA_GRAPHS.pop(next(iter(_GAE_CUDA_GRAPHS)))
+        entry = (g, bufs)
+        _GAE_CUDA_GRAPHS[key] = entry
+    else:
+        g, bufs = entry
+        bufs["r"].copy_(rewards)
+        bufs["v"].copy_(values)
+        bufs["term"].copy_(terminated)
+        bufs["trunc"].copy_(truncated)
+        bufs["tv"].copy_(trunc_values)
+        bufs["lv"].copy_(last_values)
+        g.replay()
+    return bufs["adv"].clone(), bufs["ret"].clone()
 
 
 def gae(chunk: dict, gamma: float, lam: float, reward_scale: float = 1.0):
@@ -422,6 +591,60 @@ def _opt_state_ptrs(opt, params: list[torch.Tensor]) -> tuple | None:
     return tuple(ptrs)
 
 
+@torch.no_grad()
+def _capture_cuda_backup(model: ActorCritic, opt, params: list[torch.Tensor], dev: torch.device):
+    """Pre-allocated GPU non-finite backup using torch._foreach_copy_ (zero deepcopy overhead)."""
+    live_gpu = [p.detach() for p in params]
+    cpu_bufs = []
+    for b in model.buffers():
+        if b.device == dev:
+            live_gpu.append(b.detach())
+        else:
+            cpu_bufs.append((b, b.detach().clone()))
+    present = set()
+    cpu_state = []
+    scalar_state = []
+    for p in params:
+        st = opt.state.get(p)
+        if st:
+            present.add(p)
+            for sk, sv in st.items():
+                if torch.is_tensor(sv):
+                    if sv.device == dev:
+                        live_gpu.append(sv.detach())
+                    else:
+                        cpu_state.append((p, sk, sv.detach().clone()))
+                else:
+                    scalar_state.append((p, sk, copy.deepcopy(sv)))
+    ptrs = tuple((t.data_ptr(), t.shape, t.dtype) for t in live_gpu)
+    bak_cache = getattr(opt, "_ppo_gpu_backup", None)
+    if bak_cache is None or bak_cache[0] != ptrs:
+        bak_gpu = [torch.empty_like(t) for t in live_gpu]
+        bak_cache = (ptrs, bak_gpu)
+        opt._ppo_gpu_backup = bak_cache
+    else:
+        bak_gpu = bak_cache[1]
+    if live_gpu:
+        torch._foreach_copy_(bak_gpu, live_gpu)
+    return live_gpu, bak_gpu, present, cpu_bufs, cpu_state, scalar_state
+
+
+@torch.no_grad()
+def _restore_cuda_backup(opt, params: list[torch.Tensor], backup) -> None:
+    live_gpu, bak_gpu, present, cpu_bufs, cpu_state, scalar_state = backup
+    for p in params:
+        if p not in present and p in opt.state:
+            del opt.state[p]
+    if live_gpu:
+        torch._foreach_copy_(live_gpu, bak_gpu)
+    for b, val in cpu_bufs:
+        b.copy_(val)
+    for p, sk, val in cpu_state:
+        opt.state[p][sk].copy_(val)
+    for p, sk, val in scalar_state:
+        opt.state[p][sk] = val
+
+
 def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], dev: torch.device,
                            b_obs, b_act, b_old_lp, b_adv, b_ret,
                            b_tlp, b_tmask, b_tw, c_tcoef,
@@ -433,7 +656,7 @@ def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], 
                            use_teacher: bool, has_tw: bool, use_demo: bool, use_sil: bool, use_anchor: bool,
                            value_only: bool, active_heads: tuple[int, ...] | None,
                            out_s: torch.Tensor, do_step: bool = True) -> None:
-    """Single fixed-shape PPO minibatch step writing 14 scalar metrics into out_s (CUDAGraph-capturable)."""
+    """Single fixed-shape PPO minibatch step writing 16 scalar metrics into out_s (CUDAGraph-capturable)."""
     M = b_obs.shape[0]
     if value_only:
         with torch.no_grad():
@@ -543,6 +766,8 @@ def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], 
         out_s[11] = s_w.detach()
         out_s[12] = s_pos.detach()
         out_s[13] = kl_a.detach()
+        out_s[14] = b_tmask.any().to(torch.float32) if (use_teacher and not value_only) else zero
+        out_s[15] = (b_aw > 0).any().to(torch.float32) if (use_anchor and not value_only) else zero
 
 
 def _record_mb_stats(stats: dict, row: np.ndarray, use_teacher: bool, has_t: bool, use_demo: bool, use_sil: bool,
@@ -581,14 +806,17 @@ def _build_nonfinite(row: np.ndarray, ep: int, mb: int, rows_np: np.ndarray,
 _CUDA_GRAPH_CACHE_MAX = 8
 
 
-def _get_or_capture_graph(model: ActorCritic, opt, params: list[torch.Tensor], active_params: list[torch.Tensor],
-                          dev: torch.device, key: tuple, n_obs: int, n_act: int, M: int, DM: int, SM: int,
-                          clip: float, vf_coef: float, ent_coef: float, max_grad_norm: float,
-                          sil_vcoef: float, sil_wmax: float,
-                          use_teacher: bool, has_tw: bool, use_demo: bool, use_sil: bool, use_anchor: bool,
-                          value_only: bool, active_heads: tuple[int, ...] | None,
-                          init_tensors: dict):
-    """Fetch cached CUDAGraph bundle for key, or capture a new one preserving model & opt state."""
+def _get_or_capture_epoch_graph(
+    model: ActorCritic, opt, params: list[torch.Tensor], active_params: list[torch.Tensor],
+    dev: torch.device, key: tuple, n: int, n_obs: int, n_act: int, mb_sizes: tuple[int, ...],
+    D_cap: int, dm_cap: int, S_cap: int, sm_cap: int,
+    clip: float, vf_coef: float, ent_coef: float, max_grad_norm: float,
+    sil_vcoef: float, sil_wmax: float,
+    use_teacher: bool, has_tw: bool, use_demo: bool, use_sil: bool, use_anchor: bool,
+    value_only: bool, active_heads: tuple[int, ...] | None, use_gpu_rng: bool,
+    init_tensors: dict,
+):
+    """Fetch cached whole-epoch CUDAGraph bundle for key, or capture one preserving model & opt state."""
     cache = getattr(opt, "_ppo_cuda_graphs", None)
     if cache is None:
         cache = {}
@@ -597,65 +825,164 @@ def _get_or_capture_graph(model: ActorCritic, opt, params: list[torch.Tensor], a
     if entry is not None:
         return entry
 
-    # Allocate static minibatch input/output buffers for graph capture & replay
+    n_mb = len(mb_sizes)
+    uniform_mb = all(s == mb_sizes[0] for s in mb_sizes)
+    M0 = mb_sizes[0]
+
     bufs = {
-        "obs": torch.empty((M, n_obs), dtype=torch.float32, device=dev),
-        "act": torch.empty((M,), dtype=torch.long, device=dev),
-        "old_lp": torch.empty((M,), dtype=torch.float32, device=dev),
-        "adv": torch.empty((M,), dtype=torch.float32, device=dev),
-        "ret": torch.empty((M,), dtype=torch.float32, device=dev),
-        "tlp": torch.empty((M, n_act), dtype=torch.float32, device=dev) if (use_teacher and not value_only) else None,
-        "tmask": torch.empty((M,), dtype=torch.bool, device=dev) if (use_teacher and not value_only) else None,
-        "tw": torch.empty((M,), dtype=torch.float32, device=dev) if (use_teacher and not value_only and has_tw) else None,
-        "dobs": torch.empty((DM, n_obs), dtype=torch.float32, device=dev) if use_demo else None,
-        "dact": torch.empty((DM,), dtype=torch.long, device=dev) if use_demo else None,
-        "dmask": torch.empty((DM,), dtype=torch.bool, device=dev) if use_demo else None,
-        "sobs": torch.empty((SM, n_obs), dtype=torch.float32, device=dev) if use_sil else None,
-        "sact": torch.empty((SM,), dtype=torch.long, device=dev) if use_sil else None,
-        "sret": torch.empty((SM,), dtype=torch.float32, device=dev) if use_sil else None,
-        "smask": torch.empty((SM,), dtype=torch.bool, device=dev) if use_sil else None,
-        "alp": torch.empty((M, n_act), dtype=torch.float32, device=dev) if (use_anchor and not value_only) else None,
-        "aw": torch.empty((M,), dtype=torch.float32, device=dev) if (use_anchor and not value_only) else None,
+        "obs": torch.empty((n, n_obs), dtype=torch.float32, device=dev),
+        "act": torch.empty((n,), dtype=torch.long, device=dev),
+        "old_lp": torch.empty((n,), dtype=torch.float32, device=dev),
+        "adv": torch.empty((n,), dtype=torch.float32, device=dev),
+        "ret": torch.empty((n,), dtype=torch.float32, device=dev),
+        "perm": torch.empty((n,), dtype=torch.long, device=dev),
+        "tlp": torch.empty((n, n_act), dtype=torch.float32, device=dev) if (use_teacher and not value_only) else None,
+        "tmask": torch.empty((n,), dtype=torch.bool, device=dev) if (use_teacher and not value_only) else None,
+        "tw": torch.empty((n,), dtype=torch.float32, device=dev) if (use_teacher and not value_only and has_tw) else None,
+        "dobs": torch.empty((D_cap, n_obs), dtype=torch.float32, device=dev) if use_demo else None,
+        "dact": torch.empty((D_cap,), dtype=torch.long, device=dev) if use_demo else None,
+        "dlen": torch.ones((), dtype=torch.long, device=dev) if use_demo else None,
+        "dmask": torch.empty((dm_cap,), dtype=torch.bool, device=dev) if use_demo else None,
+        "dis": torch.empty((n_mb * dm_cap,), dtype=torch.long, device=dev) if use_demo else None,
+        "sobs": torch.empty((S_cap, n_obs), dtype=torch.float32, device=dev) if use_sil else None,
+        "sact": torch.empty((S_cap,), dtype=torch.long, device=dev) if use_sil else None,
+        "sret": torch.empty((S_cap,), dtype=torch.float32, device=dev) if use_sil else None,
+        "slen": torch.ones((), dtype=torch.long, device=dev) if use_sil else None,
+        "smask": torch.empty((sm_cap,), dtype=torch.bool, device=dev) if use_sil else None,
+        "sis": torch.empty((n_mb * sm_cap,), dtype=torch.long, device=dev) if use_sil else None,
+        "alp": torch.empty((n, n_act), dtype=torch.float32, device=dev) if (use_anchor and not value_only) else None,
+        "aw": torch.empty((n,), dtype=torch.float32, device=dev) if (use_anchor and not value_only) else None,
         "c_tcoef": torch.zeros((), dtype=torch.float32, device=dev),
         "c_dcoef": torch.zeros((), dtype=torch.float32, device=dev),
         "c_scoef": torch.zeros((), dtype=torch.float32, device=dev),
         "c_sscale": torch.ones((), dtype=torch.float32, device=dev),
         "c_acoef": torch.zeros((), dtype=torch.float32, device=dev),
-        "c_ascale": torch.ones((), dtype=torch.float32, device=dev),
-        "out_s": torch.empty((14,), dtype=torch.float32, device=dev),
+        "c_ascale": [torch.tensor(float(n) / float(m), dtype=torch.float32, device=dev) for m in mb_sizes],
+        "ep_out": torch.empty((n_mb, 16), dtype=torch.float32, device=dev),
     }
     for k, v in init_tensors.items():
-        if v is not None and bufs[k] is not None:
+        if v is None or bufs[k] is None:
+            continue
+        if k in ("dobs", "dact"):
+            bufs[k][:v.shape[0]].copy_(v)
+        elif k in ("sobs", "sact", "sret"):
+            bufs[k][:v.shape[0]].copy_(v)
+        else:
             bufs[k].copy_(v)
 
-    # Save model & active opt state to restore IN-PLACE after warmup + capture so data_ptrs stay valid
     cap_m = {k: v.detach().clone() for k, v in model.state_dict().items()}
     cap_o = {p: {sk: (sv.detach().clone() if torch.is_tensor(sv) else copy.deepcopy(sv))
                  for sk, sv in opt.state[p].items()} for p in active_params}
 
-    def run_step():
-        _ppo_minibatch_compute(
-            model, opt, params, dev,
-            bufs["obs"], bufs["act"], bufs["old_lp"], bufs["adv"], bufs["ret"],
-            bufs["tlp"], bufs["tmask"], bufs["tw"], bufs["c_tcoef"],
-            bufs["dobs"], bufs["dact"], bufs["dmask"], bufs["c_dcoef"],
-            bufs["sobs"], bufs["sact"], bufs["sret"], bufs["smask"], bufs["c_scoef"], bufs["c_sscale"],
-            bufs["alp"], bufs["aw"], bufs["c_acoef"], bufs["c_ascale"],
-            clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
-            use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, active_heads,
-            bufs["out_s"], do_step=True,
-        )
+    def run_epoch():
+        if use_gpu_rng:
+            bufs["perm"].copy_(torch.randperm(n, device=dev))
+            if use_demo:
+                raw_di = torch.randint(0, 0x7FFFFFFF, (n_mb * dm_cap,), device=dev) % bufs["dlen"]
+                raw_di = torch.where(bufs["dmask"].unsqueeze(0), raw_di.view(n_mb, dm_cap), 0).reshape(-1)
+                bufs["dis"].copy_(raw_di)
+            if use_sil:
+                raw_si = torch.randint(0, 0x7FFFFFFF, (n_mb * sm_cap,), device=dev) % bufs["slen"]
+                raw_si = torch.where(bufs["smask"].unsqueeze(0), raw_si.view(n_mb, sm_cap), 0).reshape(-1)
+                bufs["sis"].copy_(raw_si)
+        perm = bufs["perm"]
+        p_obs = bufs["obs"].index_select(0, perm)
+        p_act = bufs["act"].index_select(0, perm)
+        p_olp = bufs["old_lp"].index_select(0, perm)
+        p_adv = bufs["adv"].index_select(0, perm)
+        p_ret = bufs["ret"].index_select(0, perm)
+        if uniform_mb:
+            p_obs = p_obs.view(n_mb, M0, n_obs)
+            p_act = p_act.view(n_mb, M0)
+            p_olp = p_olp.view(n_mb, M0)
+            p_adv = p_adv.view(n_mb, M0)
+            p_ret = p_ret.view(n_mb, M0)
+        else:
+            p_obs = p_obs.split(mb_sizes, dim=0)
+            p_act = p_act.split(mb_sizes, dim=0)
+            p_olp = p_olp.split(mb_sizes, dim=0)
+            p_adv = p_adv.split(mb_sizes, dim=0)
+            p_ret = p_ret.split(mb_sizes, dim=0)
+
+        if use_teacher and not value_only:
+            p_tlp = bufs["tlp"].index_select(0, perm)
+            p_tmask = bufs["tmask"].index_select(0, perm)
+            p_tw = bufs["tw"].index_select(0, perm) if has_tw else None
+            if uniform_mb:
+                p_tlp = p_tlp.view(n_mb, M0, n_act)
+                p_tmask = p_tmask.view(n_mb, M0)
+                if has_tw:
+                    p_tw = p_tw.view(n_mb, M0)
+            else:
+                p_tlp = p_tlp.split(mb_sizes, dim=0)
+                p_tmask = p_tmask.split(mb_sizes, dim=0)
+                if has_tw:
+                    p_tw = p_tw.split(mb_sizes, dim=0)
+        else:
+            p_tlp = p_tmask = p_tw = None
+
+        if use_demo:
+            dis = bufs["dis"]
+            p_dobs = bufs["dobs"].index_select(0, dis).view(n_mb, dm_cap, n_obs)
+            p_dact = bufs["dact"].index_select(0, dis).view(n_mb, dm_cap)
+        else:
+            p_dobs = p_dact = None
+
+        if use_sil:
+            sis = bufs["sis"]
+            p_sobs = bufs["sobs"].index_select(0, sis).view(n_mb, sm_cap, n_obs)
+            p_sact = bufs["sact"].index_select(0, sis).view(n_mb, sm_cap)
+            p_sret = bufs["sret"].index_select(0, sis).view(n_mb, sm_cap)
+        else:
+            p_sobs = p_sact = p_sret = None
+
+        if use_anchor and not value_only:
+            p_alp = bufs["alp"].index_select(0, perm)
+            p_aw = bufs["aw"].index_select(0, perm)
+            if uniform_mb:
+                p_alp = p_alp.view(n_mb, M0, n_act)
+                p_aw = p_aw.view(n_mb, M0)
+            else:
+                p_alp = p_alp.split(mb_sizes, dim=0)
+                p_aw = p_aw.split(mb_sizes, dim=0)
+        else:
+            p_alp = p_aw = None
+
+        for mb in range(n_mb):
+            _ppo_minibatch_compute(
+                model, opt, params, dev,
+                p_obs[mb], p_act[mb], p_olp[mb], p_adv[mb], p_ret[mb],
+                p_tlp[mb] if p_tlp is not None else None,
+                p_tmask[mb] if p_tmask is not None else None,
+                p_tw[mb] if p_tw is not None else None,
+                bufs["c_tcoef"],
+                p_dobs[mb] if p_dobs is not None else None,
+                p_dact[mb] if p_dact is not None else None,
+                bufs["dmask"] if use_demo else None,
+                bufs["c_dcoef"],
+                p_sobs[mb] if p_sobs is not None else None,
+                p_sact[mb] if p_sact is not None else None,
+                p_sret[mb] if p_sret is not None else None,
+                bufs["smask"] if use_sil else None,
+                bufs["c_scoef"], bufs["c_sscale"],
+                p_alp[mb] if p_alp is not None else None,
+                p_aw[mb] if p_aw is not None else None,
+                bufs["c_acoef"], bufs["c_ascale"][mb],
+                clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
+                use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, active_heads,
+                bufs["ep_out"][mb], do_step=True,
+            )
 
     try:
         s = torch.cuda.Stream(device=dev)
         s.wait_stream(torch.cuda.current_stream(dev))
         with torch.cuda.stream(s):
             for _ in range(3):
-                run_step()
+                run_epoch()
         torch.cuda.current_stream(dev).wait_stream(s)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, stream=s):
-            run_step()
+            run_epoch()
         torch.cuda.current_stream(dev).wait_stream(s)
     finally:
         with torch.no_grad():
@@ -739,8 +1066,6 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
         s_act = torch.as_tensor(sil_act, dtype=torch.long, device=dev)
         s_ret = torch.as_tensor(sil_ret, dtype=torch.float32, device=dev)
         stats["sil_pg"], stats["sil_w"], stats["sil_pos"] = [], [], []
-    snap = {k: v.detach().clone() for k, v in model.state_dict().items()}  # restored when the update turns non-finite
-    opt_snap = copy.deepcopy(opt.state_dict())
     stop, nonfinite, ep = False, None, 0
     # Minibatch bounds. A batch filled with pool chunks is not a multiple of the minibatch; a short remainder (under
     # half a minibatch) joins the previous minibatch instead of being stepped on its own: the per-minibatch advantage
@@ -751,6 +1076,8 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
         bounds[-2:] = [(bounds[-2][0], n)]
 
     if dev.type == "cpu":
+        snap = {k: v.detach().clone() for k, v in model.state_dict().items()}  # restored when the update turns non-finite
+        opt_snap = copy.deepcopy(opt.state_dict())
         # Exact CPU path: preserves bit-for-bit parity with legacy ppo_update and test_nonfinite_guard.
         for ep in range(epochs):
             perm = torch.randperm(n, generator=gen)
@@ -834,15 +1161,41 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
         if nonfinite is None and not all(bool(torch.isfinite(p).all()) for p in model.parameters()):
             nonfinite = {"term": "params", "epoch": ep, "minibatch": -1, "rows": None}
     else:
-        # Accelerator path (CUDA / MPS): eliminates per-minibatch syncs, uses fused forwards, fast foreach clipping,
-        # and CUDAGraph replay when Adam(capturable=True) is warm on CUDA.
+        # Accelerator path (CUDA / MPS): eliminates per-minibatch syncs, uses packed 3-head linear,
+        # pre-allocated _foreach_copy_ backup, and whole-epoch CUDAGraph when Adam(capturable=True) is warm on CUDA.
         params = list(model.parameters())
+        if dev.type == "cuda":
+            cuda_backup = _capture_cuda_backup(model, opt, params, dev)
+        else:
+            snap = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            opt_snap = copy.deepcopy(opt.state_dict())
         is_ball_type = model.actor_heads == "ball_type"
-        obs_ctx_cpu = model.context(obs).to(torch.uint8).cpu().numpy() if is_ball_type else None
-        d_ctx_cpu = model.context(d_obs).to(torch.uint8).cpu().numpy() if (is_ball_type and use_demo) else None
-        s_ctx_cpu = model.context(s_obs).to(torch.uint8).cpu().numpy() if (is_ball_type and use_sil) else None
-        t_mask_cpu = t_mask.cpu().numpy() if (use_teacher and not value_only) else None
-        a_mask_cpu = (a_w > 0).cpu().numpy() if (use_anchor and not value_only) else None
+        if is_ball_type:
+            with torch.no_grad():
+                c_obs = model.context(obs)
+                m0 = (c_obs == 0).any()
+                m1 = (c_obs == 1).any()
+                m2 = (c_obs == 2).any()
+                flags = torch.stack([m0, m1, m2]).cpu().tolist()
+                if not value_only and not all(flags):
+                    need_check = False
+                    if use_demo:
+                        c_d = model.context(d_obs)
+                        m0 = m0 | (c_d == 0).any()
+                        m1 = m1 | (c_d == 1).any()
+                        m2 = m2 | (c_d == 2).any()
+                        need_check = True
+                    if use_sil:
+                        c_s = model.context(s_obs)
+                        m0 = m0 | (c_s == 0).any()
+                        m1 = m1 | (c_s == 1).any()
+                        m2 = m2 | (c_s == 2).any()
+                        need_check = True
+                    if need_check:
+                        flags = torch.stack([m0, m1, m2]).cpu().tolist()
+            batch_active_heads = tuple(i for i, ok in enumerate(flags) if ok) or (0,)
+        else:
+            batch_active_heads = None
 
         is_std_adam = (isinstance(opt, torch.optim.Adam) and type(opt).step is torch.optim.Adam.step
                        and "step" not in opt.__dict__)
@@ -861,179 +1214,234 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
         s_mask_t = (torch.arange(sm_cap, device=dev) < sm_sz) if use_sil else None
         n_act = int(model.pi[-1].out_features)
         has_tw = bool(use_teacher and t_w is not None)
-        c_tcoef_t = torch.tensor(float(teacher_coef), dtype=torch.float32, device=dev)
-        c_dcoef_t = torch.tensor(float(demo_coef), dtype=torch.float32, device=dev)
-        c_scoef_t = torch.tensor(float(sil_coef), dtype=torch.float32, device=dev)
-        c_sscale_t = torch.tensor(float(sil_scale), dtype=torch.float32, device=dev)
-        c_acoef_t = torch.tensor(float(anchor_coef), dtype=torch.float32, device=dev)
+        c_vec = torch.tensor(
+            [float(teacher_coef), float(demo_coef), float(sil_coef), float(sil_scale), float(anchor_coef)],
+            dtype=torch.float32, device=dev,
+        )
+        c_tcoef_t, c_dcoef_t, c_scoef_t, c_sscale_t, c_acoef_t = c_vec.unbind(0)
         param_ptrs = tuple(p.data_ptr() for p in params) if can_cuda_graph else ()
         lr_tuple = tuple(float(g["lr"]) for g in opt.param_groups) if can_cuda_graph else ()
         n_mb = len(bounds)
-        ep_buf = torch.empty((n_mb, 14), dtype=torch.float32, device=dev)
-        eager_out = torch.empty((14,), dtype=torch.float32, device=dev)
+        mb_sizes = tuple(j - i for i, j in bounds)
+        ep_buf = torch.empty((n_mb, 16), dtype=torch.float32, device=dev)
+        eager_out = torch.empty((16,), dtype=torch.float32, device=dev)
+        use_gpu_rng = (gen is None or gen.device.type == "cuda")
+
+        use_whole_epoch_graph = False
+        epoch_graph = None
+        epoch_bufs = None
+        if can_cuda_graph and not sync_per_mb:
+            act_p = _active_params(model, batch_active_heads, value_only)
+            st_ptrs = _opt_state_ptrs(opt, act_p)
+            if st_ptrs is not None:
+                D_cap = max(1024, 1 << (len(d_act) - 1).bit_length()) if use_demo else 0
+                S_cap = max(1024, 1 << (len(s_act) - 1).bit_length()) if use_sil else 0
+                g_key = ("epoch", id(model), n, n_obs, n_act, mb_sizes, D_cap, dm_cap, S_cap, sm_cap,
+                         batch_active_heads, use_teacher, has_tw, use_anchor, use_demo, use_sil,
+                         value_only, use_gpu_rng, float(clip), float(vf_coef), float(ent_coef),
+                         float(max_grad_norm), float(sil_vcoef), float(sil_wmax), lr_tuple, param_ptrs, st_ptrs)
+                cache = getattr(opt, "_ppo_cuda_graphs", None)
+                if cache is None or g_key not in cache:
+                    init_t = {
+                        "obs": obs, "act": act, "old_lp": old_logp, "adv": adv, "ret": ret,
+                        "perm": torch.arange(n, dtype=torch.long, device=dev),
+                        "tlp": t_logp if (use_teacher and not value_only) else None,
+                        "tmask": t_mask if (use_teacher and not value_only) else None,
+                        "tw": t_w if (use_teacher and not value_only and has_tw) else None,
+                        "dobs": d_obs if use_demo else None,
+                        "dact": d_act if use_demo else None,
+                        "dlen": torch.tensor(len(d_act), dtype=torch.long, device=dev) if use_demo else None,
+                        "dmask": d_mask_t if use_demo else None,
+                        "dis": torch.zeros((n_mb * dm_cap,), dtype=torch.long, device=dev) if use_demo else None,
+                        "sobs": s_obs if use_sil else None,
+                        "sact": s_act if use_sil else None,
+                        "sret": s_ret if use_sil else None,
+                        "slen": torch.tensor(len(s_act), dtype=torch.long, device=dev) if use_sil else None,
+                        "smask": s_mask_t if use_sil else None,
+                        "sis": torch.zeros((n_mb * sm_cap,), dtype=torch.long, device=dev) if use_sil else None,
+                        "alp": a_logp if (use_anchor and not value_only) else None,
+                        "aw": a_w if (use_anchor and not value_only) else None,
+                        "c_tcoef": c_tcoef_t, "c_dcoef": c_dcoef_t, "c_scoef": c_scoef_t,
+                        "c_sscale": c_sscale_t, "c_acoef": c_acoef_t,
+                    }
+                    epoch_graph, epoch_bufs = _get_or_capture_epoch_graph(
+                        model, opt, params, act_p, dev, g_key, n, n_obs, n_act, mb_sizes,
+                        D_cap, dm_cap, S_cap, sm_cap,
+                        clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
+                        use_teacher, has_tw, use_demo, use_sil, use_anchor,
+                        value_only, batch_active_heads, use_gpu_rng, init_t,
+                    )
+                else:
+                    epoch_graph, epoch_bufs = cache[g_key]
+                    epoch_bufs["obs"].copy_(obs)
+                    epoch_bufs["act"].copy_(act)
+                    epoch_bufs["old_lp"].copy_(old_logp)
+                    epoch_bufs["adv"].copy_(adv)
+                    epoch_bufs["ret"].copy_(ret)
+                    if use_teacher and not value_only:
+                        epoch_bufs["tlp"].copy_(t_logp)
+                        epoch_bufs["tmask"].copy_(t_mask)
+                        if has_tw:
+                            epoch_bufs["tw"].copy_(t_w)
+                    if use_demo:
+                        nd = len(d_act)
+                        epoch_bufs["dobs"][:nd].copy_(d_obs)
+                        epoch_bufs["dact"][:nd].copy_(d_act)
+                        epoch_bufs["dlen"].fill_(nd)
+                        epoch_bufs["dmask"].copy_(d_mask_t)
+                    if use_sil:
+                        ns = len(s_act)
+                        epoch_bufs["sobs"][:ns].copy_(s_obs)
+                        epoch_bufs["sact"][:ns].copy_(s_act)
+                        epoch_bufs["sret"][:ns].copy_(s_ret)
+                        epoch_bufs["slen"].fill_(ns)
+                        epoch_bufs["smask"].copy_(s_mask_t)
+                    if use_anchor and not value_only:
+                        epoch_bufs["alp"].copy_(a_logp)
+                        epoch_bufs["aw"].copy_(a_w)
+                    epoch_bufs["c_tcoef"].copy_(c_tcoef_t)
+                    epoch_bufs["c_dcoef"].copy_(c_dcoef_t)
+                    epoch_bufs["c_scoef"].copy_(c_scoef_t)
+                    epoch_bufs["c_sscale"].copy_(c_sscale_t)
+                    epoch_bufs["c_acoef"].copy_(c_acoef_t)
+                use_whole_epoch_graph = True
 
         for ep in range(epochs):
-            perm_cpu_t = torch.randperm(n, generator=gen)
-            perm_cpu = perm_cpu_t.numpy()
-            perm = perm_cpu_t.to(dev, non_blocking=True)
-            # Pre-draw epoch's demo/sil indices in exact alternating order and transfer once per epoch.
-            # When dm_sz < dm_cap or sm_sz < sm_cap, duplicate slot 0 into masked-out padding slots so
-            # ball_type active_heads never changes and loss/grad/stats remain identical to unpadded.
-            di_cpu_list, si_cpu_list = [], []
-            if use_demo or use_sil:
-                for _ in range(n_mb):
-                    if use_demo:
-                        di_cpu_list.append(torch.randint(0, len(d_act), (dm_sz,), generator=gen))
-                    if use_sil:
-                        si_cpu_list.append(torch.randint(0, len(s_act), (sm_sz,), generator=gen))
-            if use_demo:
-                dis = torch.stack(di_cpu_list).to(dev, non_blocking=True)
-                if dm_sz < dm_cap:
-                    dis = torch.cat([dis, dis[:, :1].expand(n_mb, dm_cap - dm_sz)], dim=1)
+            if use_whole_epoch_graph:
+                perm_cpu = None
+                if not use_gpu_rng:
+                    perm_cpu_t = torch.randperm(n, generator=gen)
+                    perm_cpu = perm_cpu_t.numpy()
+                    epoch_bufs["perm"].copy_(perm_cpu_t, non_blocking=True)
+                    if use_demo or use_sil:
+                        di_cpu_list, si_cpu_list = [], []
+                        for _ in range(n_mb):
+                            if use_demo:
+                                di_cpu_list.append(torch.randint(0, len(d_act), (dm_sz,), generator=gen))
+                            if use_sil:
+                                si_cpu_list.append(torch.randint(0, len(s_act), (sm_sz,), generator=gen))
+                        if use_demo:
+                            dis = torch.stack(di_cpu_list)
+                            if dm_sz < dm_cap:
+                                dis = torch.cat([dis, dis[:, :1].expand(n_mb, dm_cap - dm_sz)], dim=1)
+                            epoch_bufs["dis"].copy_(dis.reshape(-1), non_blocking=True)
+                        if use_sil:
+                            sis = torch.stack(si_cpu_list)
+                            if sm_sz < sm_cap:
+                                sis = torch.cat([sis, sis[:, :1].expand(n_mb, sm_cap - sm_sz)], dim=1)
+                            epoch_bufs["sis"].copy_(sis.reshape(-1), non_blocking=True)
+                epoch_graph.replay()
+                ep_np = epoch_bufs["ep_out"].cpu().numpy()
+                fin = np.isfinite(ep_np[:, 0]) & np.isfinite(ep_np[:, 1])
+                if not fin.all():
+                    bad_mb = int(np.flatnonzero(~fin)[0])
+                    for k in range(bad_mb):
+                        _record_mb_stats(stats, ep_np[k], use_teacher, bool(ep_np[k, 14] > 0.5), use_demo, use_sil,
+                                         use_anchor, bool(ep_np[k, 15] > 0.5), value_only)
+                    bi, bj = bounds[bad_mb]
+                    bad_rows = (perm_cpu[bi:bj].copy() if perm_cpu is not None
+                                else epoch_bufs["perm"][bi:bj].cpu().numpy())
+                    nonfinite = _build_nonfinite(ep_np[bad_mb], ep, bad_mb, bad_rows,
+                                                 use_teacher, bool(ep_np[bad_mb, 14] > 0.5),
+                                                 use_anchor, bool(ep_np[bad_mb, 15] > 0.5), value_only)
+                else:
+                    for k in range(n_mb):
+                        _record_mb_stats(stats, ep_np[k], use_teacher, bool(ep_np[k, 14] > 0.5), use_demo, use_sil,
+                                         use_anchor, bool(ep_np[k, 15] > 0.5), value_only)
+                    if target_kl is not None and bool((ep_np[:, 5] > 1.5 * target_kl).any()):
+                        stop = True
+                if stop or nonfinite is not None:
+                    break
+                continue
+
+            if use_gpu_rng:
+                perm = torch.randperm(n, device=dev)
+                perm_cpu = None
+                if use_demo:
+                    dis = torch.randint(0, len(d_act), (n_mb, dm_sz), device=dev)
+                    if dm_sz < dm_cap:
+                        dis = torch.cat([dis, dis[:, :1].expand(n_mb, dm_cap - dm_sz)], dim=1)
+                else:
+                    dis = None
+                if use_sil:
+                    sis = torch.randint(0, len(s_act), (n_mb, sm_sz), device=dev)
+                    if sm_sz < sm_cap:
+                        sis = torch.cat([sis, sis[:, :1].expand(n_mb, sm_cap - sm_sz)], dim=1)
+                else:
+                    sis = None
             else:
-                dis = None
-            if use_sil:
-                sis = torch.stack(si_cpu_list).to(dev, non_blocking=True)
-                if sm_sz < sm_cap:
-                    sis = torch.cat([sis, sis[:, :1].expand(n_mb, sm_cap - sm_sz)], dim=1)
-            else:
-                sis = None
-            mb_has_t = [False] * n_mb
-            mb_has_a = [False] * n_mb
+                perm_cpu_t = torch.randperm(n, generator=gen)
+                perm_cpu = perm_cpu_t.numpy()
+                perm = perm_cpu_t.to(dev, non_blocking=True)
+                di_cpu_list, si_cpu_list = [], []
+                if use_demo or use_sil:
+                    for _ in range(n_mb):
+                        if use_demo:
+                            di_cpu_list.append(torch.randint(0, len(d_act), (dm_sz,), generator=gen))
+                        if use_sil:
+                            si_cpu_list.append(torch.randint(0, len(s_act), (sm_sz,), generator=gen))
+                if use_demo:
+                    dis = torch.stack(di_cpu_list).to(dev, non_blocking=True)
+                    if dm_sz < dm_cap:
+                        dis = torch.cat([dis, dis[:, :1].expand(n_mb, dm_cap - dm_sz)], dim=1)
+                else:
+                    dis = None
+                if use_sil:
+                    sis = torch.stack(si_cpu_list).to(dev, non_blocking=True)
+                    if sm_sz < sm_cap:
+                        sis = torch.cat([sis, sis[:, :1].expand(n_mb, sm_cap - sm_sz)], dim=1)
+                else:
+                    sis = None
             ran_mbs = 0
 
             for mb, (i, j) in enumerate(bounds):
                 M = j - i
-                idx_cpu = perm_cpu[i:j]
                 idx = perm[i:j]
                 di = dis[mb] if use_demo else None
                 si = sis[mb] if use_sil else None
-                if is_ball_type:
-                    c_parts = [obs_ctx_cpu[idx_cpu]]
-                    if use_demo:
-                        c_parts.append(d_ctx_cpu[di_cpu_list[mb].numpy()])
-                    if use_sil:
-                        c_parts.append(s_ctx_cpu[si_cpu_list[mb].numpy()])
-                    active_heads = _active_heads_cpu(c_parts)
-                else:
-                    active_heads = None
-                has_t = bool(t_mask_cpu[idx_cpu].any()) if (use_teacher and not value_only) else False
-                has_a = bool(a_mask_cpu[idx_cpu].any()) if (use_anchor and not value_only) else False
-                mb_has_t[mb], mb_has_a[mb] = has_t, has_a
                 ascale = float(n) / float(M)
 
-                used_graph = False
-                if can_cuda_graph and not sync_per_mb:
-                    act_p = _active_params(model, active_heads, value_only)
-                    st_ptrs = _opt_state_ptrs(opt, act_p)
-                    if st_ptrs is not None:
-                        g_key = (id(model), M, dm_cap, sm_cap, active_heads,
-                                 use_teacher, has_tw, use_anchor, use_demo, use_sil, value_only,
-                                 float(clip), float(vf_coef), float(ent_coef), float(max_grad_norm),
-                                 float(sil_vcoef), float(sil_wmax), lr_tuple, param_ptrs, st_ptrs)
-                        cache = getattr(opt, "_ppo_cuda_graphs", None)
-                        if cache is None or g_key not in cache:
-                            init_t = {
-                                "obs": obs.index_select(0, idx),
-                                "act": act.index_select(0, idx),
-                                "old_lp": old_logp.index_select(0, idx),
-                                "adv": adv.index_select(0, idx),
-                                "ret": ret.index_select(0, idx),
-                                "tlp": t_logp.index_select(0, idx) if (use_teacher and not value_only) else None,
-                                "tmask": t_mask.index_select(0, idx) if (use_teacher and not value_only) else None,
-                                "tw": t_w.index_select(0, idx) if (use_teacher and not value_only and has_tw) else None,
-                                "dobs": d_obs.index_select(0, di) if use_demo else None,
-                                "dact": d_act.index_select(0, di) if use_demo else None,
-                                "dmask": d_mask_t if use_demo else None,
-                                "sobs": s_obs.index_select(0, si) if use_sil else None,
-                                "sact": s_act.index_select(0, si) if use_sil else None,
-                                "sret": s_ret.index_select(0, si) if use_sil else None,
-                                "smask": s_mask_t if use_sil else None,
-                                "alp": a_logp.index_select(0, idx) if (use_anchor and not value_only) else None,
-                                "aw": a_w.index_select(0, idx) if (use_anchor and not value_only) else None,
-                                "c_tcoef": c_tcoef_t, "c_dcoef": c_dcoef_t, "c_scoef": c_scoef_t,
-                                "c_sscale": c_sscale_t, "c_acoef": c_acoef_t,
-                                "c_ascale": torch.tensor(ascale, dtype=torch.float32, device=dev),
-                            }
-                            graph, bufs = _get_or_capture_graph(
-                                model, opt, params, act_p, dev, g_key, n_obs, n_act, M, dm_cap, sm_cap,
-                                clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
-                                use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, active_heads,
-                                init_t,
-                            )
-                        else:
-                            graph, bufs = cache[g_key]
-                            torch.index_select(obs, 0, idx, out=bufs["obs"])
-                            torch.index_select(act, 0, idx, out=bufs["act"])
-                            torch.index_select(old_logp, 0, idx, out=bufs["old_lp"])
-                            torch.index_select(adv, 0, idx, out=bufs["adv"])
-                            torch.index_select(ret, 0, idx, out=bufs["ret"])
-                            if use_teacher and not value_only:
-                                torch.index_select(t_logp, 0, idx, out=bufs["tlp"])
-                                torch.index_select(t_mask, 0, idx, out=bufs["tmask"])
-                                if has_tw:
-                                    torch.index_select(t_w, 0, idx, out=bufs["tw"])
-                            if use_demo:
-                                torch.index_select(d_obs, 0, di, out=bufs["dobs"])
-                                torch.index_select(d_act, 0, di, out=bufs["dact"])
-                                bufs["dmask"].copy_(d_mask_t)
-                            if use_sil:
-                                torch.index_select(s_obs, 0, si, out=bufs["sobs"])
-                                torch.index_select(s_act, 0, si, out=bufs["sact"])
-                                torch.index_select(s_ret, 0, si, out=bufs["sret"])
-                                bufs["smask"].copy_(s_mask_t)
-                            if use_anchor and not value_only:
-                                torch.index_select(a_logp, 0, idx, out=bufs["alp"])
-                                torch.index_select(a_w, 0, idx, out=bufs["aw"])
-                            bufs["c_tcoef"].copy_(c_tcoef_t)
-                            bufs["c_dcoef"].copy_(c_dcoef_t)
-                            bufs["c_scoef"].copy_(c_scoef_t)
-                            bufs["c_sscale"].copy_(c_sscale_t)
-                            bufs["c_acoef"].copy_(c_acoef_t)
-                            bufs["c_ascale"].fill_(ascale)
-                        graph.replay()
-                        ep_buf[mb].copy_(bufs["out_s"])
-                        used_graph = True
-
-                if not used_graph:
-                    _ppo_minibatch_compute(
-                        model, opt, params, dev,
-                        obs[idx], act[idx], old_logp[idx], adv[idx], ret[idx],
-                        t_logp[idx] if (use_teacher and not value_only) else None,
-                        t_mask[idx] if (use_teacher and not value_only) else None,
-                        t_w[idx] if (use_teacher and not value_only and has_tw) else None,
-                        c_tcoef_t,
-                        d_obs[di] if use_demo else None,
-                        d_act[di] if use_demo else None,
-                        d_mask_t if use_demo else None,
-                        c_dcoef_t,
-                        s_obs[si] if use_sil else None,
-                        s_act[si] if use_sil else None,
-                        s_ret[si] if use_sil else None,
-                        s_mask_t if use_sil else None,
-                        c_scoef_t, c_sscale_t,
-                        a_logp[idx] if (use_anchor and not value_only) else None,
-                        a_w[idx] if (use_anchor and not value_only) else None,
-                        c_acoef_t,
-                        torch.tensor(ascale, dtype=torch.float32, device=dev),
-                        clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
-                        use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, active_heads,
-                        eager_out, do_step=not sync_per_mb,
-                    )
-                    if sync_per_mb:
-                        row_np = eager_out.cpu().numpy()
-                        if not (np.isfinite(row_np[0]) and np.isfinite(row_np[1])):
-                            nonfinite = _build_nonfinite(row_np, ep, mb, idx_cpu.copy(),
-                                                         use_teacher, has_t, use_anchor, has_a, value_only)
-                            break
-                        opt.step()
-                        _record_mb_stats(stats, row_np, use_teacher, has_t, use_demo, use_sil,
-                                         use_anchor, has_a, value_only)
-                        if target_kl is not None and float(row_np[5]) > 1.5 * target_kl:
-                            stop = True
-                            break
-                    else:
-                        ep_buf[mb].copy_(eager_out)
+                _ppo_minibatch_compute(
+                    model, opt, params, dev,
+                    obs[idx], act[idx], old_logp[idx], adv[idx], ret[idx],
+                    t_logp[idx] if (use_teacher and not value_only) else None,
+                    t_mask[idx] if (use_teacher and not value_only) else None,
+                    t_w[idx] if (use_teacher and not value_only and has_tw) else None,
+                    c_tcoef_t,
+                    d_obs[di] if use_demo else None,
+                    d_act[di] if use_demo else None,
+                    d_mask_t if use_demo else None,
+                    c_dcoef_t,
+                    s_obs[si] if use_sil else None,
+                    s_act[si] if use_sil else None,
+                    s_ret[si] if use_sil else None,
+                    s_mask_t if use_sil else None,
+                    c_scoef_t, c_sscale_t,
+                    a_logp[idx] if (use_anchor and not value_only) else None,
+                    a_w[idx] if (use_anchor and not value_only) else None,
+                    c_acoef_t,
+                    torch.tensor(ascale, dtype=torch.float32, device=dev),
+                    clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
+                    use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, batch_active_heads,
+                    eager_out, do_step=not sync_per_mb,
+                )
+                if sync_per_mb:
+                    row_np = eager_out.cpu().numpy()
+                    has_t = bool(row_np[14] > 0.5)
+                    has_a = bool(row_np[15] > 0.5)
+                    if not (np.isfinite(row_np[0]) and np.isfinite(row_np[1])):
+                        bad_rows = perm_cpu[i:j].copy() if perm_cpu is not None else idx.cpu().numpy()
+                        nonfinite = _build_nonfinite(row_np, ep, mb, bad_rows,
+                                                     use_teacher, has_t, use_anchor, has_a, value_only)
+                        break
+                    opt.step()
+                    _record_mb_stats(stats, row_np, use_teacher, has_t, use_demo, use_sil,
+                                     use_anchor, has_a, value_only)
+                    if target_kl is not None and float(row_np[5]) > 1.5 * target_kl:
+                        stop = True
+                        break
+                else:
+                    ep_buf[mb].copy_(eager_out)
                 ran_mbs = mb + 1
 
             if not sync_per_mb and ran_mbs > 0:
@@ -1042,28 +1450,37 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                 if not fin.all():
                     bad_mb = int(np.flatnonzero(~fin)[0])
                     for k in range(bad_mb):
-                        _record_mb_stats(stats, ep_np[k], use_teacher, mb_has_t[k], use_demo, use_sil,
-                                         use_anchor, mb_has_a[k], value_only)
+                        _record_mb_stats(stats, ep_np[k], use_teacher, bool(ep_np[k, 14] > 0.5), use_demo, use_sil,
+                                         use_anchor, bool(ep_np[k, 15] > 0.5), value_only)
                     bi, bj = bounds[bad_mb]
-                    nonfinite = _build_nonfinite(ep_np[bad_mb], ep, bad_mb, perm_cpu[bi:bj].copy(),
-                                                 use_teacher, mb_has_t[bad_mb], use_anchor, mb_has_a[bad_mb], value_only)
+                    bad_rows = perm_cpu[bi:bj].copy() if perm_cpu is not None else perm[bi:bj].cpu().numpy()
+                    nonfinite = _build_nonfinite(ep_np[bad_mb], ep, bad_mb, bad_rows,
+                                                 use_teacher, bool(ep_np[bad_mb, 14] > 0.5),
+                                                 use_anchor, bool(ep_np[bad_mb, 15] > 0.5), value_only)
                 else:
                     for k in range(ran_mbs):
-                        _record_mb_stats(stats, ep_np[k], use_teacher, mb_has_t[k], use_demo, use_sil,
-                                         use_anchor, mb_has_a[k], value_only)
+                        _record_mb_stats(stats, ep_np[k], use_teacher, bool(ep_np[k, 14] > 0.5), use_demo, use_sil,
+                                         use_anchor, bool(ep_np[k, 15] > 0.5), value_only)
                     if target_kl is not None and bool((ep_np[:, 5] > 1.5 * target_kl).any()):
                         stop = True
             if stop or nonfinite is not None:
                 break
 
         if nonfinite is None:
-            params_ok = bool(torch.stack([torch.isfinite(p).all() for p in params]).all())
+            if dev.type == "cuda":
+                p_norms = torch._foreach_norm([p.detach() for p in params], float("inf"))
+                params_ok = bool(torch.isfinite(torch.stack(p_norms)).all())
+            else:
+                params_ok = bool(torch.stack([torch.isfinite(p).all() for p in params]).all())
             if not params_ok:
                 nonfinite = {"term": "params", "epoch": ep, "minibatch": -1, "rows": None}
 
     if nonfinite is not None:
-        model.load_state_dict(snap)
-        opt.load_state_dict(opt_snap)
+        if dev.type == "cuda":
+            _restore_cuda_backup(opt, params, cuda_backup)
+        else:
+            model.load_state_dict(snap)
+            opt.load_state_dict(opt_snap)
         if hasattr(opt, "_ppo_cuda_graphs"):
             opt._ppo_cuda_graphs.clear()
         opt.zero_grad(set_to_none=True)
