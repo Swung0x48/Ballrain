@@ -109,6 +109,21 @@ void PickupState::counts(int sector, int &n_sec, int &n_all) const {
     }
 }
 
+int PickupState::missed(int start_sector, int max_sector, bool finished) const {
+    if (items_.empty()) return 0;
+    int hi = max_sector - 1;
+    if (finished) {
+        std::set<int> secs;
+        for (const auto &it : items_) secs.insert(it.sector);
+        hi = int(secs.size());
+    }
+    int n = 0;
+    for (const auto &it : items_) {
+        if (it.sector >= start_sector && it.sector <= hi && !collected_.count(it.name)) ++n;
+    }
+    return n;
+}
+
 std::vector<PickupState::Nearest> PickupState::nearest(const double pos[3], int sector, int k) const {
     std::vector<Nearest> out;
     for (const auto &it : items_) {

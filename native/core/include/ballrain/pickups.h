@@ -32,6 +32,7 @@ public:
     std::vector<std::string> update(const GameTracker &t, const double *pos);
 
     void counts(int sector, int &n_sec, int &n_all) const;
+    int missed(int start_sector, int max_sector, bool finished) const;
     struct Nearest {
         double dist;
         bool is_life;

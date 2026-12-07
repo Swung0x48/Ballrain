@@ -19,6 +19,8 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import time
+import uuid
 
 import gymnasium as gym
 import numpy as np
@@ -195,15 +197,31 @@ def _load_native_dll():
         lib.br_vecenv_set_conformal.restype = ctypes.c_int32
         lib.br_vecenv_set_start_frames.argtypes = [_C_VOID_P, _C_I64_P, ctypes.c_uint64]
         lib.br_vecenv_set_start_frames.restype = ctypes.c_int32
+        lib.br_vecenv_set_curriculum.argtypes = [_C_VOID_P, _C_CHAR_P]
+        lib.br_vecenv_set_curriculum.restype = ctypes.c_int32
+        lib.br_vecenv_set_version.argtypes = [_C_VOID_P, ctypes.c_int32]
+        lib.br_vecenv_set_version.restype = ctypes.c_int32
         lib.br_vecenv_reset.argtypes = [
             _C_VOID_P, _C_F32_P, _C_I32_P, _C_I32_P, _C_I64_P, _C_U8_P, _C_U8_P, ctypes.c_int32,
         ]
         lib.br_vecenv_reset.restype = ctypes.c_int32
+        lib.br_vecenv_reset_ex.argtypes = [
+            _C_VOID_P, _C_F32_P, _C_I32_P, _C_I32_P, _C_I64_P, _C_U8_P, _C_U8_P, _C_I64_P, ctypes.c_int32,
+        ]
+        lib.br_vecenv_reset_ex.restype = ctypes.c_int32
         lib.br_vecenv_step.argtypes = [
             _C_VOID_P, _C_I32_P, _C_F32_P, _C_F32_P, _C_F32_P, _C_U8_P, _C_U8_P,
             _C_F32_P, _C_F32_P, _C_I32_P, _C_I32_P, _C_I64_P, _C_F64_P, _C_I32_P, _C_U8_P, _C_U8_P,
         ]
         lib.br_vecenv_step.restype = ctypes.c_int32
+        lib.br_vecenv_step_ex.argtypes = [
+            _C_VOID_P, _C_I32_P, _C_F32_P, _C_F32_P, _C_F32_P, _C_U8_P, _C_U8_P,
+            _C_F32_P, _C_F32_P, _C_I32_P, _C_I32_P, _C_I64_P, _C_F64_P, _C_I32_P, _C_U8_P, _C_U8_P,
+            _C_I64_P, _C_U8_P, _C_I64_P,
+        ]
+        lib.br_vecenv_step_ex.restype = ctypes.c_int32
+        lib.br_vecenv_drain_events.argtypes = [_C_VOID_P, _C_U32_P]
+        lib.br_vecenv_drain_events.restype = _C_VOID_P
         lib.br_vecenv_close.argtypes = [_C_VOID_P]
         lib.br_vecenv_close.restype = None
         _NATIVE_LIB = lib
@@ -231,10 +249,14 @@ def _serialize_feature_config(cfg) -> dict:
     for k in ("far_waypoints", "ref_speed_at"):
         if k in d and isinstance(d[k], tuple):
             d[k] = list(d[k])
-    if d.get("path_source", "tas") == "tas" and not d.get("path_dir"):
-        rp = _REPO_ROOT / "benchmarks" / "refpaths"
-        if rp.is_dir():
-            d["path_dir"] = str(rp)
+    if d.get("path_source", "tas") == "tas":
+        if not d.get("path_dir"):
+            rp = _REPO_ROOT / "benchmarks" / "refpaths"
+            if rp.is_dir():
+                d["path_dir"] = str(rp)
+        else:
+            from .path import resolve_path_dir
+            d["path_dir"] = str(resolve_path_dir(d["path_dir"]))
     if d.get("pickups") and not d.get("placements_dir"):
         pl = _REPO_ROOT / "benchmarks" / "placements"
         if pl.is_dir():
@@ -377,6 +399,87 @@ class NativeFeatureExtractor:
         return dst.copy() if out is None else dst
 
 
+_EP_END_NAMES = {
+    1: "BallOff",
+    2: "LevelFinish",
+    3: "GameOver",
+    4: "truncated",
+    5: "camera_off_quarter",
+    6: "stall",
+    7: "cap",
+    8: "zone_terminal",
+    9: "slow_fail",
+    10: "gate_truncate",
+    11: "error",
+}
+
+
+def _resolve_starts_pack(config: EnvConfig, starts_pack_path: str | None, starts_pack_sha256: str,
+                         want_pickups: bool) -> tuple[str, str, list]:
+    """Ensure a starts pack exists when config.start_record is set, and return (path, sha256, record_pickups)."""
+    import hashlib
+    record_pickups_list: list = []
+    if starts_pack_path:
+        p = Path(starts_pack_path)
+        sha = starts_pack_sha256 or hashlib.sha256(p.read_bytes()).hexdigest()
+        return str(p), sha, record_pickups_list
+    if not getattr(config, "start_record", None):
+        return "", "", record_pickups_list
+    from .curriculum import TasStarts
+    from .pool.task import export_starts_pack
+    ts = TasStarts(config.start_record, camera_tol=None)
+    ts.camera()
+    cache_dir = instances.runtime_dir() / "cache" / "starts_packs"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    rec_sha = str(ts.meta.get("record_sha256") or "")
+    idx_file = cache_dir / f"{ts.record}.json"
+    pack_path = None
+    pack_sha = ""
+    if idx_file.is_file():
+        try:
+            meta = json.loads(idx_file.read_text(encoding="utf-8"))
+            cand = Path(meta.get("path", ""))
+            if meta.get("record_sha256") == rec_sha and cand.is_file():
+                pack_path = cand
+                pack_sha = str(meta["sha256"])
+        except Exception:
+            pack_path = None
+    if pack_path is None:
+        pack_sha, pack_path = export_starts_pack(ts.dir, cache_dir)
+        idx_file.write_text(json.dumps({"record_sha256": rec_sha, "sha256": pack_sha, "path": str(pack_path)}),
+                            encoding="utf-8")
+    if want_pickups:
+        from .pickups import record_pickups
+        record_pickups_list = [[int(f), str(n)] for f, n in record_pickups(ts.dir, int(config.level))]
+    return str(pack_path), pack_sha, record_pickups_list
+
+
+def _extract_worker_cfg(worker_spec, extra_cfg: dict) -> dict:
+    """Build the C++ WorkerRolloutCfg JSON dict from a WorkerSpec / dict and keyword overrides."""
+    w: dict = {}
+    keys = (
+        "wid", "cap_mult", "cap_extra_s", "stall_s", "respawn_stall_s", "stall_progress",
+        "stall_terminal", "stall_extra", "stall_compensate", "stall_speed", "stall_max_s",
+        "gamma", "zone_stall_exempt", "gates", "zones", "zone_rearm", "wall_push_rate",
+        "wall_push_everywhere", "wall_gap", "wall_max_ny", "wall_min_rise", "wall_push_cos",
+        "wall_max_progress", "route_probes", "split_k", "split_min_ref_s", "split_rest_allow_s",
+        "split_extra", "slow_fail", "rail_gate", "p_early_respawn", "respawn_level_starts",
+        "skip_respawn_from_sector", "counter_rand", "prune", "trace_sample", "start_tags",
+        "copy_names", "version",
+    )
+    if worker_spec is not None:
+        src = worker_spec if isinstance(worker_spec, dict) else {
+            k: getattr(worker_spec, k) for k in keys if hasattr(worker_spec, k)
+        }
+        for k in keys:
+            if k in src and src[k] is not None:
+                w[k] = src[k]
+    for k in keys:
+        if k in extra_cfg and extra_cfg[k] is not None:
+            w[k] = extra_cfg[k]
+    return w
+
+
 class NativeVecEnv:
     """Multi-worker C++ SHM VectorEnv pool writing directly into pinned contiguous rollout buffers."""
 
@@ -399,21 +502,25 @@ class NativeVecEnv:
         stall_hard_limit: int = 0,
         stall_window: int = 0,
         stall_progress: float = 1.0,
-        own_cam_quarter: int = 0,
+        own_cam_quarter: int = -1,
         conformal_geo=None,
         use_pinned: bool = True,
+        worker_spec=None,
         **extra_cfg,
     ):
         self._lib = _load_native_dll()
         self.num_envs = int(n)
         self.config = config
         if run_root is None:
-            run_root = str(_REPO_ROOT / "runtime" / "native_vecenv" / f"p{os.getpid()}")
+            run_root = str(instances.runtime_dir() / "native_vecenv" / f"p{os.getpid()}")
 
+        hl_cfg = getattr(config, "headless", None) or {}
+        if not isinstance(hl_cfg, dict):
+            hl_cfg = asdict(hl_cfg) if is_dataclass(hl_cfg) else dict(hl_cfg)
         if hl_binary is None:
-            hl_binary = os.environ.get("BALLRAIN_HL_BIN", "")
+            hl_binary = hl_cfg.get("binary") or os.environ.get("BALLRAIN_HL_BIN", "")
         if hl_root is None:
-            hl_root = os.environ.get("BALLRAIN_HL_ROOT", "")
+            hl_root = hl_cfg.get("root") or os.environ.get("BALLRAIN_HL_ROOT", "")
         if not hl_binary:
             raise RuntimeError("BALLRAIN_HL_BIN or hl_binary must point to the headless binary")
         if not hl_root:
@@ -425,7 +532,7 @@ class NativeVecEnv:
                 if os.path.isdir(str(c)):
                     env_roots.append(str(c))
                 else:
-                    cand = _REPO_ROOT / "runtime" / str(c)
+                    cand = instances.runtime_dir() / str(c)
                     if cand.is_dir():
                         env_roots.append(str(cand))
 
@@ -433,10 +540,36 @@ class NativeVecEnv:
             env_mask = os.environ.get("BALLRAIN_AFFINITY_MASK")
             affinity_mask = int(env_mask, 0) if env_mask else 0
 
+        rew = reward_config if reward_config is not None else getattr(config, "reward", None)
+        rew_dict = (asdict(rew) if is_dataclass(rew) else dict(rew)) if rew is not None else {"mode": config.mode}
+        want_pickups = bool(getattr(config.features, "pickups", False) or rew_dict.get("pickup_shaping", 0.0))
+
+        sp_path, sp_sha, rec_pickups = _resolve_starts_pack(
+            config, starts_pack_path, starts_pack_sha256, want_pickups
+        )
+
+        worker_dict = _extract_worker_cfg(worker_spec, extra_cfg)
+        if "copy_names" not in worker_dict:
+            if copies and all(isinstance(c, str) for c in copies):
+                worker_dict["copy_names"] = [str(c) for c in copies]
+            else:
+                worker_dict["copy_names"] = [f"hl-{i:02d}" for i in range(self.num_envs)]
+        self._copy_names = list(worker_dict["copy_names"])
+        while len(self._copy_names) < self.num_envs:
+            self._copy_names.append(f"hl-{len(self._copy_names):02d}")
+        self._wid = int(worker_dict.get("wid", 0))
+        self._start_tags_enabled = bool(worker_dict.get("start_tags", False))
+        self._pool_uid = uuid.uuid4().hex[:16]
+        self._chunk_seq = 0
+        self._closed = False
+        self._closed_events: tuple[list[dict], list[dict]] = ([], [])
+        self._ep_start_tags: dict[tuple[int, int], dict] = {}
+
         env_dict = {
             "level": int(config.level),
             "delta_ms": float(config.delta_ms),
             "action_repeat": int(config.action_repeat),
+            "start_check": bool(extra_cfg.get("start_check", getattr(config, "start_check", True))),
             "world_actions": bool(config.world_actions),
             "repress_stale_keys": config.repress_stale_keys,
             "camera_quarter_tol": float(config.camera_quarter_tol),
@@ -446,35 +579,58 @@ class NativeVecEnv:
             "pause_keys": int(config.pause_keys),
             "max_pause_frames": config.max_pause_frames,
             "max_episode_pause_frames": config.max_episode_pause_frames,
-            "per_life": bool(config.per_life),
-            "max_episode_frames": config.max_episode_frames,
-            "max_process_frames": config.max_process_frames,
+            "per_life": bool(extra_cfg.get("per_life", config.per_life)),
+            "max_episode_frames": extra_cfg.get("max_episode_frames", config.max_episode_frames),
+            "max_process_frames": extra_cfg.get("max_process_frames", config.max_process_frames),
             "idle_keys": int(config.idle_keys),
             "skip_tutorial": bool(config.skip_tutorial),
             "own_camera": bool(getattr(config, "own_camera", False)),
             "own_cam_quarter": int(own_cam_quarter),
             "collect_invisible": bool(getattr(config, "collect_invisible", False)),
+            "auto_collect": bool(getattr(config, "auto_collect", False)),
+            "collect_hold_arrows": bool(getattr(config, "collect_hold_arrows", False)),
+            "collect_max_frames": int(getattr(config, "collect_max_frames", 1200)),
+            "collect_chunk": int(getattr(config, "collect_chunk", 8)),
+            "collect_margin_frames": int(getattr(config, "collect_margin_frames", 16)),
+            "esc_requires_control": bool(getattr(config, "esc_requires_control", True)),
             "stall_hard_limit": int(stall_hard_limit),
             "stall_window": int(stall_window),
             "stall_progress": float(stall_progress),
         }
-        if getattr(config.features, "pickups", False):
+        if getattr(config, "collect_points", None) is not None:
+            env_dict["collect_points"] = [[int(p[0]), float(p[1])] for p in config.collect_points]
+        if getattr(config, "exclude_starts", None):
+            env_dict["exclude_starts"] = [[int(r[0]), int(r[1])] for r in config.exclude_starts]
+        if want_pickups:
             env_dict["pickups_dir"] = str(_REPO_ROOT / "benchmarks" / "placements")
         if zone_wall is not None:
             env_dict["zone_wall"] = zone_wall
 
-        rew = reward_config if reward_config is not None else getattr(config, "reward", None)
-        rew_dict = (asdict(rew) if is_dataclass(rew) else dict(rew)) if rew is not None else {"mode": config.mode}
+        starts_cfg = {
+            "curriculum": getattr(config, "curriculum", None),
+            "rehearse_starts": getattr(config, "rehearse_starts", None),
+            "rehearse_always": getattr(config, "rehearse_always", None),
+            "p_rehearse": float(getattr(config, "p_rehearse", 0.0)),
+            "rehearse_behind_frontier": bool(getattr(config, "rehearse_behind_frontier", False)),
+            "rest_starts": getattr(config, "rest_starts", None),
+            "p_rest": float(getattr(config, "p_rest", 0.0)),
+            "record_pickups": rec_pickups,
+        }
 
         eng_dict = {
             "binary": str(hl_binary),
             "root": str(hl_root),
-            "log": bool(extra_cfg.get("log", False)),
+            "ball_order": str(extra_cfg.get("ball_order") or hl_cfg.get("ball_order") or "ckid"),
+            "log": bool(extra_cfg.get("log", hl_cfg.get("log", False))),
         }
-        if seed is not None:
-            eng_dict["reset_seed"] = int(seed)
+        for hk in ("boot_ticks", "hidden_ticks", "reset_nmc", "reset_seed", "reset_frame",
+                   "legacy_edit", "reset_precision", "orig_random"):
+            if hk in hl_cfg and hl_cfg[hk] is not None:
+                eng_dict[hk] = hl_cfg[hk]
         if "extra_env" in extra_cfg and extra_cfg["extra_env"]:
             eng_dict["extra_env"] = dict(extra_cfg["extra_env"])
+        elif hl_cfg.get("extra_env"):
+            eng_dict["extra_env"] = dict(hl_cfg["extra_env"])
 
         payload = {
             "n_envs": self.num_envs,
@@ -483,9 +639,12 @@ class NativeVecEnv:
             "use_shm": bool(use_shm),
             "affinity_mask": int(affinity_mask),
             "auto_reset": bool(extra_cfg.get("auto_reset", True)),
-            "starts_pack_path": str(starts_pack_path or ""),
-            "starts_pack_sha256": str(starts_pack_sha256 or ""),
+            "seed": int(seed or 0),
+            "starts_pack_path": sp_path,
+            "starts_pack_sha256": sp_sha,
             "start_frames": [int(f) for f in (start_frames or [])],
+            "starts_cfg": starts_cfg,
+            "worker": worker_dict,
             "engine": eng_dict,
             "env": env_dict,
             "features": _serialize_feature_config(config.features),
@@ -551,6 +710,9 @@ class NativeVecEnv:
         self.ep_end_buf = np.empty((N,), dtype=np.uint8)
         self.new_proc_buf = np.empty((N,), dtype=np.uint8)
         self.ok_buf = np.empty((N,), dtype=np.uint8)
+        self.ep_id_buf = np.empty((N,), dtype=np.int64)
+        self.past_cp_buf = np.empty((N,), dtype=np.uint8)
+        self.step_frames_buf = np.empty((N,), dtype=np.int64)
 
     def set_conformal_geometry(self, geo) -> None:
         ta, tb, tc, to, ra, rb, rc, ro, es0, es1, key = _conformal_arrays_from_geo(geo)
@@ -569,9 +731,64 @@ class NativeVecEnv:
         if self._lib.br_vecenv_set_start_frames(self._handle, _as_ptr(arr, _C_I64_P), len(arr)) < 0:
             raise RuntimeError(_native_error(self._lib))
 
+    def set_start_state(self, state: dict) -> None:
+        """Push ReverseCurriculum.state_dict() + optional rehearse/rest overrides to C++ StartSampler."""
+        payload = {}
+        for k, v in state.items():
+            if k == "bin_fail" and isinstance(v, dict):
+                payload["bin_fail"] = {str(int(bk)): float(bv) for bk, bv in v.items()}
+            elif k in ("frontier", "config", "rehearse_starts", "rehearse_always", "p_rehearse",
+                       "rehearse_behind_frontier", "rest_starts", "p_rest", "p_level_start",
+                       "weighted", "bin_frames", "bin_floor", "band", "recent", "step",
+                       "advance_at", "min_episodes"):
+                payload[k] = v
+        if self._lib.br_vecenv_set_curriculum(self._handle, json.dumps(payload).encode("utf-8")) < 0:
+            raise RuntimeError(_native_error(self._lib))
+
+    set_curriculum = set_start_state
+
+    def set_bin_fail(self, fail: dict) -> None:
+        self.set_start_state({"bin_fail": fail})
+
+    def set_version(self, version: int) -> None:
+        if self._lib.br_vecenv_set_version(self._handle, int(version)) < 0:
+            raise RuntimeError(_native_error(self._lib))
+
+    def _drain_handle_events(self, h) -> tuple[list[dict], list[dict]]:
+        n = ctypes.c_uint32(0)
+        ptr = self._lib.br_vecenv_drain_events(h, ctypes.byref(n))
+        if not ptr:
+            raise RuntimeError(_native_error(self._lib))
+        raw = ctypes.string_at(ptr, n.value).decode("utf-8")
+        doc = json.loads(raw) if raw else {}
+        for item in doc.get("start_tags") or ():
+            if isinstance(item, (list, tuple)) and len(item) == 3:
+                self._ep_start_tags[(int(item[0]), int(item[1]))] = item[2]
+        return list(doc.get("episodes") or ()), list(doc.get("runs") or ())
+
+    def drain_events(self) -> tuple[list[dict], list[dict]]:
+        eps_pre, runs_pre = self._closed_events
+        self._closed_events = ([], [])
+        h = getattr(self, "_handle", None)
+        if not h:
+            return eps_pre, runs_pre
+        eps, runs = self._drain_handle_events(h)
+        if eps_pre:
+            eps = eps_pre + eps
+        if runs_pre:
+            runs = runs_pre + runs
+        return eps, runs
+
+    def stop(self) -> None:
+        """Stop workers and flush final run/episode events while keeping the handle drainable."""
+        h = getattr(self, "_handle", None)
+        if h and not getattr(self, "_closed", False):
+            self._lib.br_vecenv_close(h)
+            self._closed = True
+
     def reset_into(self, obs_out: np.ndarray | None = None, relaunch: bool = True):
         dst = self.obs_buf if obs_out is None else obs_out
-        rc = self._lib.br_vecenv_reset(
+        rc = self._lib.br_vecenv_reset_ex(
             self._handle,
             dst.ctypes.data_as(_C_F32_P),
             self.sector_buf.ctypes.data_as(_C_I32_P),
@@ -579,6 +796,7 @@ class NativeVecEnv:
             self.frames_buf.ctypes.data_as(_C_I64_P),
             self.ok_buf.ctypes.data_as(_C_U8_P),
             self.new_proc_buf.ctypes.data_as(_C_U8_P),
+            self.ep_id_buf.ctypes.data_as(_C_I64_P),
             1 if relaunch else 0,
         )
         if rc < 0:
@@ -588,6 +806,7 @@ class NativeVecEnv:
             "ball_type": self.ball_type_buf.copy(),
             "frames_done": self.frames_buf.copy(),
             "new_process": self.new_proc_buf.astype(bool),
+            "episode_id": self.ep_id_buf.copy(),
         }
 
     def reset(self, *, seed: int | None = None, options=None):
@@ -600,7 +819,7 @@ class NativeVecEnv:
             np.copyto(self.act_buf, actions, casting="unsafe")
         dst_obs = self.obs_buf if obs_out is None else obs_out
         dst_tobs = self.trunc_obs_buf if trunc_obs_out is None else trunc_obs_out
-        rc = self._lib.br_vecenv_step(
+        rc = self._lib.br_vecenv_step_ex(
             self._handle,
             self.act_buf.ctypes.data_as(_C_I32_P),
             dst_obs.ctypes.data_as(_C_F32_P),
@@ -617,6 +836,9 @@ class NativeVecEnv:
             self.ep_steps_buf.ctypes.data_as(_C_I32_P),
             self.ep_end_buf.ctypes.data_as(_C_U8_P),
             self.new_proc_buf.ctypes.data_as(_C_U8_P),
+            self.ep_id_buf.ctypes.data_as(_C_I64_P),
+            self.past_cp_buf.ctypes.data_as(_C_U8_P),
+            self.step_frames_buf.ctypes.data_as(_C_I64_P),
         )
         if rc < 0:
             raise RuntimeError(_native_error(self._lib))
@@ -638,6 +860,9 @@ class NativeVecEnv:
             "ep_ret": self.ep_ret_buf.copy(),
             "ep_steps": self.ep_steps_buf.copy(),
             "ep_end_code": self.ep_end_buf.copy(),
+            "episode_id": self.ep_id_buf.copy(),
+            "past_cp": self.past_cp_buf.astype(bool),
+            "step_frames": self.step_frames_buf.copy(),
             "new_process": self.new_proc_buf.astype(bool),
             "final_observation": self.trunc_obs_buf.copy(),
         }
@@ -645,9 +870,16 @@ class NativeVecEnv:
     def close(self) -> None:
         h = getattr(self, "_handle", None)
         if h:
-            self._handle = None
-            self._lib.br_vecenv_close(h)
-            self._lib.br_vecenv_destroy(h)
+            try:
+                if not getattr(self, "_closed", False):
+                    self._lib.br_vecenv_close(h)
+                    self._closed = True
+                    eps, runs = self._drain_handle_events(h)
+                    self._closed_events[0].extend(eps)
+                    self._closed_events[1].extend(runs)
+            finally:
+                self._handle = None
+                self._lib.br_vecenv_destroy(h)
 
     def __del__(self):
         self.close()
@@ -841,10 +1073,14 @@ def collect_rollout(
     obs0: np.ndarray | None = None,
     temperature: float = 1.0,
     greedy: bool = False,
+    wid: int | None = None,
+    version: int | None = None,
 ) -> tuple[dict, np.ndarray]:
     """Collect `steps` transitions across `venv.num_envs` into pinned learner-ready arrays (#231 schema)."""
     import torch
 
+    if version is not None:
+        venv.set_version(int(version))
     N, T, D = venv.num_envs, int(steps), venv.obs_size
     if obs0 is None:
         obs_cur, _ = venv.reset_into()
@@ -861,10 +1097,13 @@ def collect_rollout(
     term_st = np.empty((T, N), dtype=bool)
     trunc_st = np.empty((T, N), dtype=bool)
     tval_st = np.zeros((T, N), dtype=np.float32)
+    ep_id_st = np.empty((T, N), dtype=np.int64)
+    sector_st = np.empty((T, N), dtype=np.int32)
+    ep_end_st = np.zeros((T, N), dtype=np.uint8)
+    past_cp_st = np.zeros((T, N), dtype=bool)
 
     raw_st_np = raw_st.numpy()
-    ep_end_codes = np.zeros((T, N), dtype=np.uint8)
-    episodes = []
+    total_frames = 0
 
     obs_in = venv.obs_tensor if venv.obs_tensor is not None else venv.obs_buf
     for t in range(T):
@@ -878,27 +1117,24 @@ def collect_rollout(
         rew_st[t] = rew
         term_st[t] = term
         trunc_st[t] = trunc
-        ep_end_codes[t] = venv.ep_end_buf
+        ep_end_st[t] = venv.ep_end_buf
+        ep_id_st[t] = venv.ep_id_buf
+        sector_st[t] = venv.sector_buf
+        past_cp_st[t] = venv.past_cp_buf != 0
+        total_frames += int(venv.step_frames_buf.sum())
 
         if np.any(trunc):
             tv = policy.value_batch(venv.trunc_obs_buf)
             tval_st[t, trunc] = tv[trunc]
 
-        done_idx = np.flatnonzero(venv.ep_end_buf)
-        for i in done_idx:
-            episodes.append({
-                "env": int(i),
-                "step": int(t),
-                "ep_ret": float(venv.ep_ret_buf[i]),
-                "ep_steps": int(venv.ep_steps_buf[i]),
-                "end_code": int(venv.ep_end_buf[i]),
-                "sr_ms": float(venv.sr_buf[i]) if np.isfinite(venv.sr_buf[i]) else None,
-                "s": float(venv.s_buf[i]) if np.isfinite(venv.s_buf[i]) else None,
-                "sector": int(venv.sector_buf[i]),
-            })
-
     last_values = policy.value_batch(venv.obs_buf).astype(np.float32, copy=False)
     last_values = np.where(term_st[-1], np.float32(0.0), last_values)
+
+    episodes, runs = venv.drain_events()
+    use_wid = int(venv._wid if wid is None else wid)
+    for e in episodes:
+        e["wid"] = use_wid
+        e["backend"] = venv.backend
 
     pin = torch.cuda.is_available()
 
@@ -907,7 +1143,76 @@ def collect_rollout(
         np.copyto(t.numpy().reshape(N, T, *arr_tn.shape[2:]), np.swapaxes(arr_tn, 0, 1))
         return t
 
+    ep_id_nt = np.ascontiguousarray(np.swapaxes(ep_id_st, 0, 1))
+    term_nt = np.ascontiguousarray(np.swapaxes(term_st, 0, 1))
+    trunc_nt = np.ascontiguousarray(np.swapaxes(trunc_st, 0, 1))
+    ep_end_nt = np.ascontiguousarray(np.swapaxes(ep_end_st, 0, 1))
+    sector_nt = np.ascontiguousarray(np.swapaxes(sector_st, 0, 1))
+    past_cp_nt = np.ascontiguousarray(np.swapaxes(past_cp_st, 0, 1))
+
+    ep_tag_cache = getattr(venv, "_ep_start_tags", None)
+    if ep_tag_cache is None:
+        ep_tag_cache = {}
+    if venv._start_tags_enabled:
+        copy_to_slot = {name: idx for idx, name in enumerate(venv._copy_names)}
+        for e in episodes:
+            tag = e.get("start_tag")
+            eid = e.get("episode_id")
+            if tag is not None and eid is not None:
+                s_idx = copy_to_slot.get(e.get("copy"))
+                if s_idx is not None:
+                    ep_tag_cache.setdefault((s_idx, int(eid)), tag)
+
+    cseq = venv._chunk_seq
+    venv._chunk_seq += 1
+    chunks = []
+    for i in range(N):
+        end_idx = np.flatnonzero(term_nt[i] | trunc_nt[i])
+        end_reasons = {
+            int(idx): _EP_END_NAMES.get(int(ep_end_nt[i, idx]), "truncated")
+            for idx in end_idx
+        }
+        c = {
+            "len": T,
+            "wid": use_wid,
+            "copy": venv._copy_names[i],
+            "worker_uid": f"{venv._pool_uid}-{i}",
+            "chunk_seq": cseq,
+            "episode_id": ep_id_nt[i],
+            "terminated": term_nt[i],
+            "truncated": trunc_nt[i],
+            "end_reasons": end_reasons,
+        }
+        if venv._start_tags_enabled:
+            tags_i = []
+            ref_map = {}
+            start_ref = np.full(T, -1, dtype=np.int16)
+            for t_i in range(T):
+                eid = int(ep_id_nt[i, t_i])
+                tag = ep_tag_cache.get((i, eid))
+                if tag is not None:
+                    r_idx = ref_map.get(eid)
+                    if r_idx is None:
+                        r_idx = len(tags_i)
+                        tags_i.append(tag)
+                        ref_map[eid] = r_idx
+                    start_ref[t_i] = r_idx
+            c["start_tags"] = tags_i
+            c["start_ref"] = start_ref
+            c["past_cp"] = past_cp_nt[i]
+            if T > 0:
+                last_eid = int(ep_id_nt[i, T - 1])
+                still_alive = not bool(term_nt[i, T - 1] or trunc_nt[i, T - 1])
+                stale = [
+                    k for k in ep_tag_cache
+                    if k[0] == i and (k[1] < last_eid or (not still_alive and k[1] == last_eid))
+                ]
+                for k in stale:
+                    ep_tag_cache.pop(k, None)
+        chunks.append(c)
+
     batch = {
+        "obs": None,
         "raw": _to_pinned_flat(raw_st_np, torch.float32),
         "actions": _to_pinned_flat(act_st, torch.int64),
         "logp": _to_pinned_flat(logp_st, torch.float32),
@@ -918,9 +1223,13 @@ def collect_rollout(
         "trunc_values": _to_pinned_flat(tval_st, torch.float32),
         "last_values": torch.as_tensor(last_values, dtype=torch.float32),
         "chunk_lens": torch.full((N,), T, dtype=torch.int64),
-        "frames": int(N * T * venv.config.action_repeat),
+        "episode_id": ep_id_nt.reshape(-1),
+        "sector": sector_nt.reshape(-1),
+        "finished": (ep_end_nt == 2).reshape(-1),
+        "frames": int(total_frames),
+        "chunks": chunks,
         "episodes": episodes,
-        "runs": [],
+        "runs": runs,
     }
     return batch, venv.obs_buf.copy()
 
@@ -959,33 +1268,14 @@ class SHMVecEnv:
             self.policy.load_state_dict(sd)
         if "rms" in msg and msg["rms"] is not None:
             self.policy.set_rms(msg["rms"])
+        if "version" in msg and msg["version"] is not None:
+            self.venv.set_version(int(msg["version"]))
+        if "curriculum" in msg and msg["curriculum"] is not None:
+            self.venv.set_start_state(msg["curriculum"])
 
     def collect(self, batch_steps: int) -> dict:
         steps_per_env = max(1, (int(batch_steps) + self.venv.num_envs - 1) // self.venv.num_envs)
         batch, self._obs0 = collect_rollout(self.venv, self.policy, steps_per_env, obs0=self._obs0)
-        end_names = {1: "LevelFinish", 2: "BallOff", 3: "stall", 4: "cap"}
-        episodes = []
-        for e in batch.get("episodes", ()):
-            code = int(e["end_code"])
-            is_fin = code == 1
-            sec = int(e["sector"])
-            episodes.append({
-                "kind": "level",
-                "start_frame": 0,
-                "start_sector": 1,
-                "end_sector": sec,
-                "sr_ms_end": float(e["sr_ms"] or 0.0),
-                "start_sr_ms": 0.0,
-                "s_start": 0.0,
-                "s_end": e["s"],
-                "terms": {},
-                "ret": e["ep_ret"],
-                "steps": e["ep_steps"],
-                "end": end_names.get(code, "Dead"),
-                "finish": is_fin,
-                "success_cp": is_fin or sec > 1,
-            })
-        batch["episodes"] = episodes
         return batch
 
     def close(self) -> None:

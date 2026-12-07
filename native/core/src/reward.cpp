@@ -54,6 +54,7 @@ void Reward::begin(const GameTracker &t, std::optional<double> s0, std::optional
     held = sector_paid = total = lane_held = 0.0;
     s3_paper_paid = false;
     prev_action.reset();
+    terms.clear();
     pk_phi = pk_phi_val(pickup_dist);
     auto v = t.sr_ms();
     sr = v ? *v : 0.0;
@@ -88,19 +89,24 @@ double Reward::step(const GameTracker &t, std::optional<double> s1, bool died, b
         else if (finished || !supported || *supported) pay = held, held = 0.0;
     }
     double r = 0.0;
+    auto add_term = [&](const char *name, double v) {
+        r += v;
+        terms[name] += v;
+    };
     double progress = c.progress_weight * pay;
-    r += progress;
+    add_term("progress", progress);
     sector_paid += progress;
-    r += -c.time_weight * dt_s;
+    add_term("time", -c.time_weight * dt_s);
     if (c.shaping_weight && s1 && s) {
         double phi0 = c.shaping_weight * *s, phi1 = terminal ? 0.0 : c.shaping_weight * *s1;
-        r += c.gamma * phi1 - phi0;
+        add_term("shaping", c.gamma * phi1 - phi0);
     }
-    if (c.checkpoint_bonus && t.checkpoints > checkpoints) r += c.checkpoint_bonus * (t.checkpoints - checkpoints);
-    if (finished) r += c.finish_bonus;
+    if (c.checkpoint_bonus && t.checkpoints > checkpoints)
+        add_term("checkpoint", c.checkpoint_bonus * (t.checkpoints - checkpoints));
+    if (finished) add_term("finish", c.finish_bonus);
     if (died) {
-        r += -c.death_penalty;
-        if (c.death_refund) r += -c.death_refund * std::max(sector_paid, 0.0);
+        add_term("death", -c.death_penalty);
+        if (c.death_refund) add_term("death_refund", -c.death_refund * std::max(sector_paid, 0.0));
     }
     if (c.pickup_weight) {
         int pts = t.points(), lvs = t.lives();
@@ -115,20 +121,20 @@ double Reward::step(const GameTracker &t, std::optional<double> s1, bool died, b
             int dp = pts - points;
             int picked = dp > 0 ? SMALL_BALL_POINTS * ((dp + SMALL_BALL_POINTS - 1) / SMALL_BALL_POINTS) : 0;
             int dl = std::max(0, lvs - lives) * t.life_bonus();
-            if (picked || dl) r += c.pickup_weight * double(picked + dl);
+            if (picked || dl) add_term("pickup", c.pickup_weight * double(picked + dl));
         }
         if (finished && !c.pending_followers_as_points) {
             int p_fin = t.followers_at_finish ? *t.followers_at_finish : t.followers();
-            if (p_fin) r += c.pickup_weight * double(SMALL_BALL_POINTS * p_fin);
+            if (p_fin) add_term("pickup_followers_finish", c.pickup_weight * double(SMALL_BALL_POINTS * p_fin));
         }
-        if (died && c.pickup_death_life) r += -c.pickup_weight * double(t.life_bonus());
+        if (died && c.pickup_death_life) add_term("pickup_death_life", -c.pickup_weight * double(t.life_bonus()));
         points = pts;
         lives = lvs;
         have_points = true;
     }
     if (c.pickup_shaping) {
         double phi1 = terminal ? 0.0 : pk_phi_val(pickup_dist);
-        r += c.gamma * phi1 - pk_phi;
+        add_term("pickup_shaping", c.gamma * phi1 - pk_phi);
         pk_phi = phi1;
     }
     if (c.lane_weight) {
@@ -157,12 +163,12 @@ double Reward::step(const GameTracker &t, std::optional<double> s1, bool died, b
         } else if (died) {
             lpay = 0.0;
         }
-        r += lpay;
+        add_term("lane", lpay);
     }
     if (c.key_switch_cost && action) {
         int a = *action;
         if (prev_action && a != *prev_action && s && *s >= c.key_switch_s[0] && *s < c.key_switch_s[1]) {
-            r += -c.key_switch_cost;
+            add_term("key_switch", -c.key_switch_cost);
         }
         prev_action = a;
     }
@@ -174,12 +180,12 @@ double Reward::step(const GameTracker &t, std::optional<double> s1, bool died, b
             double lat = std::abs((x - (*proj_point)[0]) * (*proj_tangent)[2] -
                                   (z - (*proj_point)[2]) * (*proj_tangent)[0]);
             double excess = std::min(2.0, std::max(0.0, lat - 0.25));
-            if (excess > 0.0 && dt_s > 0.0) r += -c.s3_lane_rate * dt_s * excess;
+            if (excess > 0.0 && dt_s > 0.0) add_term("s3_lane", -c.s3_lane_rate * dt_s * excess);
         }
         if (c.s3_paper_cost && !s3_paper_paid && bt == 1 && 914.0 <= x && x <= 919.0 && 46.0 <= y && y <= 52.0 &&
             -349.0 <= z && z <= -344.0) {
             s3_paper_paid = true;
-            r += -c.s3_paper_cost;
+            add_term("s3_paper", -c.s3_paper_cost);
         }
     }
     sr = srn;
@@ -236,6 +242,7 @@ ZoneWallConfig ZoneWallConfig::from_json(const Json &j) {
 void ZoneWallTracker::reset() {
     zone_in_.clear();
     zone_run_.clear();
+    zone_counts_.clear();
     zone_speed_.clear();
 }
 
@@ -248,12 +255,16 @@ double ZoneWallTracker::step(const GameTracker &t, const TriangleSet &static_tri
                              const std::vector<V3> &mind_normals, int n_rail_touch,
                              std::optional<double> s_before, std::optional<double> s_after,
                              uint32_t keys, bool world_actions, double dt_s,
-                             bool &zone_terminal, std::string *term_name) {
+                             bool &zone_terminal, std::string *term_name,
+                             double *zone_pen_out, double *wall_push_out) {
     zone_terminal = false;
+    if (zone_pen_out) *zone_pen_out = 0.0;
+    if (wall_push_out) *wall_push_out = 0.0;
     if (!t.obs || !t.obs->ball || !t.obs->ball->found) return 0.0;
     const BallSec &ball = *t.obs->ball;
     V3 pos{ball.pos[0], ball.pos[1], ball.pos[2]};
     double out = 0.0;
+    double zpen_tot = 0.0, wpush_tot = 0.0;
     bool wp_here = cfg_.wall_push_everywhere;
 
     for (const PenaltyZone &z : cfg_.zones) {
@@ -268,6 +279,8 @@ double ZoneWallTracker::step(const GameTracker &t, const TriangleSet &static_tri
             }
             if (hit) {
                 out += -z.penalty;
+                zpen_tot += -z.penalty;
+                zone_counts_[z.name] += 1;
                 zone_in_[z.name] = true;
                 if (z.terminal) {
                     zone_terminal = true;
@@ -298,6 +311,8 @@ double ZoneWallTracker::step(const GameTracker &t, const TriangleSet &static_tri
         if (inside && z.wall_push) wp_here = true;
         if (inside && !zone_in_[z.name]) {
             out += -z.penalty;
+            zpen_tot += -z.penalty;
+            zone_counts_[z.name] += 1;
             zone_in_[z.name] = true;
             if (z.terminal) {
                 zone_terminal = true;
@@ -348,7 +363,9 @@ double ZoneWallTracker::step(const GameTracker &t, const TriangleSet &static_tri
                     if (!std::isnan(top) && top > bottom + cfg_.wall_min_rise) {
                         double c = -(push[0] * nhx + push[2] * nhz);
                         if (c >= cfg_.wall_push_cos) {
-                            out += -cfg_.wall_push_rate * dt_s;
+                            double wp = -cfg_.wall_push_rate * dt_s;
+                            out += wp;
+                            wpush_tot += wp;
                             break;
                         }
                     }
@@ -356,6 +373,8 @@ double ZoneWallTracker::step(const GameTracker &t, const TriangleSet &static_tri
             }
         }
     }
+    if (zone_pen_out) *zone_pen_out = zpen_tot;
+    if (wall_push_out) *wall_push_out = wpush_tot;
     return out;
 }
 

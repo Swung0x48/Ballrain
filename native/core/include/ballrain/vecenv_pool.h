@@ -23,6 +23,12 @@ enum EpEndCode : uint8_t {
     EP_GAME_OVER = 3,
     EP_TRUNCATED = 4,
     EP_CAMERA_OFF_QUARTER = 5,
+    EP_STALL = 6,
+    EP_CAP = 7,
+    EP_ZONE_TERMINAL = 8,
+    EP_SLOW_FAIL = 9,
+    EP_GATE_TRUNCATE = 10,
+    EP_ERROR = 11,
 };
 
 struct VecEnvConfig {
@@ -41,6 +47,9 @@ struct VecEnvConfig {
     std::string starts_pack_path;
     std::string starts_pack_sha256;
     std::vector<int64_t> start_frames;  // per-worker start frame (empty -> 0)
+    uint64_t seed = 0;
+    Json starts_cfg = Json::object();
+    Json worker_cfg = Json::object();
 };
 
 struct VecEnvStepBuffers {
@@ -59,6 +68,9 @@ struct VecEnvStepBuffers {
     int32_t *ep_steps_out = nullptr;   // (N,) optional
     uint8_t *ep_end_out = nullptr;     // (N,) optional (EpEndCode)
     uint8_t *new_proc_out = nullptr;   // (N,) optional
+    int64_t *ep_id_out = nullptr;      // (N,) optional (episode_id of the step just taken)
+    uint8_t *past_cp_out = nullptr;    // (N,) optional (max_sector > start_sector before this step)
+    int64_t *step_frames_out = nullptr; // (N,) optional (actual game frames executed on this step)
 };
 
 struct VecEnvResetBuffers {
@@ -68,6 +80,7 @@ struct VecEnvResetBuffers {
     int64_t *frames_out = nullptr;     // (N,) optional
     uint8_t *ok_out = nullptr;         // (N,) optional
     uint8_t *new_proc_out = nullptr;   // (N,) optional
+    int64_t *ep_id_out = nullptr;      // (N,) optional
 };
 
 class VecEnvPool {
@@ -86,6 +99,9 @@ public:
     // Optional pre-built conformal geometry shared across all workers (call before reset_all / step_all).
     void set_conformal_geometry(std::shared_ptr<LevelGeometry> geo);
     void set_start_frames(const std::vector<int64_t> &frames);
+    void set_curriculum(const Json &cu_json);
+    void set_version(int32_t version);
+    std::string drain_events_json();
 
     void reset_all(const VecEnvResetBuffers &bufs, bool relaunch = true);
     void step_all(const VecEnvStepBuffers &bufs);
@@ -94,25 +110,36 @@ public:
 private:
     enum class Op : uint8_t { NONE = 0, RESET = 1, STEP = 2, STOP = 3 };
 
-    struct WorkerSlot {
-        int index = 0;
-        std::unique_ptr<BallanceEnv> env;
-        std::thread thread;
-        std::string error;
-    };
+public:
+    struct WorkerSlot;
 
+private:
     void worker_loop(int idx);
     void run_op(Op op);
     void ensure_env(int idx);
     void worker_reset(int idx);
     void worker_step(int idx);
+    void push_env_runs(int idx);
 
     VecEnvConfig cfg_;
     int obs_size_ = 0;
     std::shared_ptr<ShmMapping> shm_map_;
-    std::shared_ptr<const TasStarts> starts_;
+    std::shared_ptr<TasStarts> starts_;
+    StartSampler sampler_;
     std::shared_ptr<LevelGeometry> conformal_geo_;
     std::vector<std::unique_ptr<WorkerSlot>> slots_;
+    std::atomic<int32_t> version_{0};
+
+    struct ActiveTag {
+        int idx = 0;
+        int64_t ep_id = 0;
+        Json tag;
+    };
+
+    std::mutex events_mu_;
+    std::vector<Json> completed_episodes_;
+    std::vector<RunSummary> completed_runs_;
+    std::vector<ActiveTag> started_tags_;
 
     std::mutex mu_;
     std::condition_variable cv_work_;
