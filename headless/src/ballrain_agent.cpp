@@ -38,6 +38,7 @@
 #include "ivp_environment.hxx"
 
 #include <physics/physics_state.hpp>
+#include <physics/physics_savestate.hpp>
 
 #include "../../BallanceMMOCommon/src/physics/physics_savestate_internal.hpp"
 #include "ivp_compact_ledge.hxx"
@@ -54,6 +55,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <string>
 #include <unordered_map>
@@ -63,18 +65,27 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #pragma comment(lib, "ws2_32.lib")
 typedef SOCKET sock_t;
 #define BR_BADSOCK INVALID_SOCKET
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 typedef int sock_t;
 #define BR_BADSOCK (-1)
 #endif
@@ -89,7 +100,6 @@ typedef int sock_t;
 #ifdef BALLRAIN_PHYS2002_HOST
 #include "phys2002.hpp"
 #include "Ivp2002.h"
-#include <windows.h>
 bool SafeRead(const void *p, void *out, size_t n) {   // BallrainIO Agent.cpp: SEH + memcpy
     if (!p)
         return false;
@@ -105,6 +115,414 @@ bool SafeRead(const void *p, void *out, size_t n) {   // BallrainIO Agent.cpp: S
 int ivp_srand_read();      // ivu_os_dep.cxx
 void ivp_srand(int seed);
 
+class BallrainSnapshot {
+public:
+    bool Valid() const { return m_Valid; }
+
+    bool Capture(CKContext *ctx, CKIpionManager *physics, bmmo::sim::headless_engine *engine, std::string &err) {
+        Clear();
+        if (!ctx || !physics || !engine) {
+            err = "snapshot: null context/physics/engine";
+            return false;
+        }
+        if (!bmmo::physics::get_savestate(physics, m_IvpBlob, err))
+            return false;
+        m_IvpSeed = ivp_srand_read();
+        m_EngineTicks = engine->ticks();
+
+        static const CK_CLASSID kCountCids[] = {
+            CKCID_3DENTITY, CKCID_BEHAVIOR, CKCID_BEHAVIORIO, CKCID_BEHAVIORLINK,
+            CKCID_DATAARRAY, CKCID_PARAMETERLOCAL, CKCID_PARAMETEROUT};
+        for (size_t i = 0; i < sizeof(kCountCids) / sizeof(kCountCids[0]); ++i)
+            m_ObjCounts[i] = ctx->GetObjectsCountByClassID(kCountCids[i]);
+
+        // 1. CKTimeManager
+        if (CKTimeManager *tm = ctx->GetTimeManager()) {
+            m_TmMainTick = tm->m_MainTickCount;
+            m_TmLastTime = tm->m_LastTime;
+            m_TmCurrentTime = tm->m_CurrentTime;
+            m_TmPlayTime = tm->m_PlayTime;
+            m_TmDeltaTime = tm->m_DeltaTime;
+            m_TmDeltaFree = tm->m_DeltaTimeFree;
+            m_TmPaused = tm->m_Paused;
+            m_TmScale = tm->m_TimeScaleFactor;
+        }
+
+        // 2. CKBehaviorManager
+        if (CKBehaviorManager *bm = ctx->GetBehaviorManager()) {
+            m_BmBehaviors.assign(bm->m_Behaviors.Begin(), bm->m_Behaviors.End());
+            m_BmBeObjects.assign(bm->m_BeObjects.Begin(), bm->m_BeObjects.End());
+            for (auto it = bm->m_BeObjectNextFrame.Begin(); it != bm->m_BeObjectNextFrame.End(); ++it)
+                m_BmNextFrame.emplace_back(it.GetKey(), *it);
+        }
+
+        // 3. CKBehavior, CKBehaviorIO, CKBehaviorLink
+        {
+            const int n = ctx->GetObjectsCountByClassID(CKCID_BEHAVIOR);
+            CK_ID *ids = ctx->GetObjectsListByClassID(CKCID_BEHAVIOR);
+            m_Behs.reserve((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                auto *b = (CKBehavior *) ctx->GetObject(ids[i]);
+                if (!b)
+                    continue;
+                BehSnap bs;
+                bs.id = ids[i];
+                bs.flags = b->m_Flags;
+                bs.lastExec = b->m_LastExecutionTime;
+                if (b->m_GraphData) {
+                    bs.hasGraph = true;
+                    bs.links.assign(b->m_GraphData->m_Links.Begin(), b->m_GraphData->m_Links.End());
+                    bs.iterIndex = b->m_GraphData->m_BehaviorIteratorIndex;
+                    if (b->m_GraphData->m_BehaviorIterators && bs.iterIndex > 0)
+                        bs.iters.assign(b->m_GraphData->m_BehaviorIterators,
+                                        b->m_GraphData->m_BehaviorIterators + bs.iterIndex);
+                }
+                m_Behs.push_back(std::move(bs));
+            }
+        }
+        {
+            const int n = ctx->GetObjectsCountByClassID(CKCID_BEHAVIORIO);
+            CK_ID *ids = ctx->GetObjectsListByClassID(CKCID_BEHAVIORIO);
+            m_Bios.reserve((size_t) n);
+            for (int i = 0; i < n; ++i)
+                if (auto *io = (CKBehaviorIO *) ctx->GetObject(ids[i]))
+                    m_Bios.push_back({ids[i], io->m_ObjectFlags});
+        }
+        {
+            const int n = ctx->GetObjectsCountByClassID(CKCID_BEHAVIORLINK);
+            CK_ID *ids = ctx->GetObjectsListByClassID(CKCID_BEHAVIORLINK);
+            m_Blinks.reserve((size_t) n);
+            for (int i = 0; i < n; ++i)
+                if (auto *lk = (CKBehaviorLink *) ctx->GetObject(ids[i]))
+                    m_Blinks.push_back({ids[i], lk->m_ActivationDelay, lk->m_OldFlags, lk->m_ObjectFlags});
+        }
+
+        // 4. Parameters (local & output POD values; skip pointers/IVP_Handle)
+        for (CK_CLASSID cid : {CKCID_PARAMETERLOCAL, CKCID_PARAMETEROUT}) {
+            const int n = ctx->GetObjectsCountByClassID(cid);
+            CK_ID *ids = ctx->GetObjectsListByClassID(cid);
+            for (int i = 0; i < n; ++i) {
+                auto *p = (CKParameter *) ctx->GetObject(ids[i]);
+                if (!p)
+                    continue;
+                if (p->GetGUID() == CKPGUID_POINTER)
+                    continue;
+                if (p->GetName() && std::strcmp(p->GetName(), "IVP_Handle") == 0)
+                    continue;
+                const int sz = p->GetDataSize();
+                const void *ptr = sz > 0 && sz <= 256 ? p->GetReadDataPtr(FALSE) : nullptr;
+                if (!ptr)
+                    continue;
+                ParamSnap ps;
+                ps.id = ids[i];
+                ps.data.resize((size_t) sz);
+                std::memcpy(ps.data.data(), ptr, (size_t) sz);
+                m_Params.push_back(std::move(ps));
+            }
+        }
+
+        // 5. CKDataArray
+        {
+            const int n = ctx->GetObjectsCountByClassID(CKCID_DATAARRAY);
+            CK_ID *ids = ctx->GetObjectsListByClassID(CKCID_DATAARRAY);
+            m_Arrays.reserve((size_t) n);
+            char sbuf[1024];
+            for (int i = 0; i < n; ++i) {
+                auto *a = (CKDataArray *) ctx->GetObject(ids[i]);
+                if (!a)
+                    continue;
+                ArraySnap as;
+                as.id = ids[i];
+                as.rows = a->GetRowCount();
+                as.cols = a->GetColumnCount();
+                if (as.rows <= 0 || as.cols <= 0 || (int64_t) as.rows * as.cols > 100000)
+                    continue;
+                for (int r = 0; r < as.rows; ++r) {
+                    for (int c = 0; c < as.cols; ++c) {
+                        ArrayCellSnap cs;
+                        cs.type = a->GetColumnType(c);
+                        if (cs.type == CKARRAYTYPE_INT || cs.type == CKARRAYTYPE_FLOAT || cs.type == CKARRAYTYPE_OBJECT) {
+                            a->GetElementValue(r, c, &cs.u32);
+                        } else if (cs.type == CKARRAYTYPE_STRING) {
+                            sbuf[0] = 0;
+                            if (a->GetElementStringValue(r, c, sbuf, (int) sizeof(sbuf)) > 0)
+                                cs.str = sbuf;
+                        }
+                        as.cells.push_back(std::move(cs));
+                    }
+                }
+                m_Arrays.push_back(std::move(as));
+            }
+        }
+
+        // 6. CK3dEntity transforms & visibility
+        {
+            const XObjectPointerArray &list = ctx->GetObjectListByType(CKCID_3DENTITY, TRUE);
+            m_Ents.reserve((size_t) list.Size());
+            for (int i = 0; i < list.Size(); ++i) {
+                auto *e = (CK3dEntity *) list[i];
+                if (!e)
+                    continue;
+                EntSnap es;
+                es.id = e->GetID();
+                es.localMat = e->GetLocalMatrix();
+                es.visible = e->IsVisible() != FALSE;
+                m_Ents.push_back(es);
+            }
+        }
+
+        // 7. CKMessageManager
+        if (CKMessageManager *mm = ctx->GetMessageManager()) {
+            const int nTypes = mm->m_RegisteredMessageTypes.Size();
+            m_WaitLists.resize((size_t) nTypes);
+            for (int t = 0; t < nTypes; ++t) {
+                if (mm->m_MsgWaitingList && mm->m_MsgWaitingList[t]) {
+                    CKWaitingObjectArray *wa = mm->m_MsgWaitingList[t];
+                    m_WaitLists[(size_t) t].assign(wa->Begin(), wa->End());
+                }
+            }
+            for (int i = 0; i < mm->m_ReceivedMsgThisFrame.Size(); ++i) {
+                if (CKMessage *m = mm->m_ReceivedMsgThisFrame[i]) {
+                    m->AddRef();
+                    m_RecvMsgs.push_back(m);
+                }
+            }
+            for (int i = 0; i < mm->m_LastFrameObjects.Size(); ++i) {
+                auto *bo = (CKBeObject *) mm->m_LastFrameObjects[i];
+                if (!bo)
+                    continue;
+                m_LastMsgObjs.push_back(bo->GetID());
+                if (bo->m_LastFrameMessages) {
+                    LastObjMsgs lom;
+                    lom.id = bo->GetID();
+                    for (int k = 0; k < bo->m_LastFrameMessages->Size(); ++k) {
+                        if (CKMessage *m = (*bo->m_LastFrameMessages)[k]) {
+                            m->AddRef();
+                            lom.msgs.push_back(m);
+                        }
+                    }
+                    m_LastObjMsgs.push_back(std::move(lom));
+                }
+            }
+        }
+
+        m_Valid = true;
+        return true;
+    }
+
+    bool Restore(CKContext *ctx, CKIpionManager *physics, bmmo::sim::headless_engine *engine, std::string &err) {
+        if (!m_Valid || !ctx || !physics || !engine) {
+            err = "snapshot: invalid state";
+            return false;
+        }
+        static const CK_CLASSID kCountCids[] = {
+            CKCID_3DENTITY, CKCID_BEHAVIOR, CKCID_BEHAVIORIO, CKCID_BEHAVIORLINK,
+            CKCID_DATAARRAY, CKCID_PARAMETERLOCAL, CKCID_PARAMETEROUT};
+        for (size_t i = 0; i < sizeof(kCountCids) / sizeof(kCountCids[0]); ++i) {
+            if (ctx->GetObjectsCountByClassID(kCountCids[i]) != m_ObjCounts[i]) {
+                err = "snapshot: CK object count changed (sector birth/destroy); falling back";
+                return false;
+            }
+        }
+
+        // Restore IVP first (strict)
+        if (!bmmo::physics::set_savestate(physics, m_IvpBlob.data(), m_IvpBlob.size(),
+                                          bmmo::physics::SAVESTATE_STRICT, err))
+            return false;
+        ivp_srand(m_IvpSeed);
+        engine->reset_ticks(m_EngineTicks);
+
+        if (CKTimeManager *tm = ctx->GetTimeManager()) {
+            tm->m_MainTickCount = m_TmMainTick;
+            tm->m_LastTime = m_TmLastTime;
+            tm->m_CurrentTime = m_TmCurrentTime;
+            tm->m_PlayTime = m_TmPlayTime;
+            tm->m_DeltaTime = m_TmDeltaTime;
+            tm->m_DeltaTimeFree = m_TmDeltaFree;
+            tm->m_Paused = m_TmPaused;
+            tm->m_TimeScaleFactor = m_TmScale;
+        }
+
+        for (const ParamSnap &ps : m_Params)
+            if (auto *p = (CKParameter *) ctx->GetObject(ps.id))
+                p->SetValue(ps.data.data(), (int) ps.data.size());
+
+        for (const ArraySnap &as : m_Arrays) {
+            auto *a = (CKDataArray *) ctx->GetObject(as.id);
+            if (!a || a->GetRowCount() != as.rows || a->GetColumnCount() != as.cols)
+                continue;
+            size_t idx = 0;
+            for (int r = 0; r < as.rows; ++r) {
+                for (int c = 0; c < as.cols; ++c, ++idx) {
+                    const ArrayCellSnap &cs = as.cells[idx];
+                    if (cs.type == CKARRAYTYPE_INT || cs.type == CKARRAYTYPE_FLOAT || cs.type == CKARRAYTYPE_OBJECT) {
+                        uint32_t v = cs.u32;
+                        a->SetElementValue(r, c, &v, 4);
+                    } else if (cs.type == CKARRAYTYPE_STRING) {
+                        a->SetElementStringValue(r, c, const_cast<CKSTRING>(cs.str.c_str()));
+                    }
+                }
+            }
+        }
+
+        for (const EntSnap &es : m_Ents) {
+            if (auto *e = (CK3dEntity *) ctx->GetObject(es.id)) {
+                e->SetLocalMatrix(es.localMat, FALSE);
+                e->Show(es.visible ? CKSHOW : CKHIDE);
+            }
+        }
+
+        for (const BioSnap &io : m_Bios)
+            if (auto *p = (CKBehaviorIO *) ctx->GetObject(io.id))
+                p->m_ObjectFlags = io.objFlags;
+
+        for (const BlinkSnap &lk : m_Blinks)
+            if (auto *p = (CKBehaviorLink *) ctx->GetObject(lk.id)) {
+                p->m_ActivationDelay = lk.delay;
+                p->m_OldFlags = lk.oldFlags;
+                p->m_ObjectFlags = lk.objFlags;
+            }
+
+        for (const BehSnap &bs : m_Behs) {
+            auto *b = (CKBehavior *) ctx->GetObject(bs.id);
+            if (!b)
+                continue;
+            b->m_Flags = bs.flags;
+            b->m_LastExecutionTime = bs.lastExec;
+            if (bs.hasGraph && b->m_GraphData) {
+                b->m_GraphData->m_Links.Resize((int) bs.links.size());
+                for (size_t i = 0; i < bs.links.size(); ++i)
+                    b->m_GraphData->m_Links[(int) i] = bs.links[i];
+                if (bs.iterIndex > 0 && bs.iterIndex > b->m_GraphData->m_BehaviorIteratorCount) {
+                    delete[] b->m_GraphData->m_BehaviorIterators;
+                    b->m_GraphData->m_BehaviorIterators = new CKBehavior *[bs.iterIndex];
+                    b->m_GraphData->m_BehaviorIteratorCount = bs.iterIndex;
+                }
+                b->m_GraphData->m_BehaviorIteratorIndex = bs.iterIndex;
+                for (CKWORD i = 0; i < bs.iterIndex; ++i)
+                    b->m_GraphData->m_BehaviorIterators[i] = bs.iters[i];
+            }
+        }
+
+        if (CKBehaviorManager *bm = ctx->GetBehaviorManager()) {
+            bm->m_Behaviors.Resize((int) m_BmBehaviors.size());
+            for (size_t i = 0; i < m_BmBehaviors.size(); ++i)
+                bm->m_Behaviors[(int) i] = m_BmBehaviors[i];
+            bm->m_BeObjects.Resize((int) m_BmBeObjects.size());
+            for (size_t i = 0; i < m_BmBeObjects.size(); ++i)
+                bm->m_BeObjects[(int) i] = m_BmBeObjects[i];
+            bm->m_BeObjectNextFrame.Clear();
+            for (const auto &kv : m_BmNextFrame)
+                bm->m_BeObjectNextFrame.Insert(kv.first, kv.second, TRUE);
+        }
+
+        if (CKMessageManager *mm = ctx->GetMessageManager()) {
+            const int nTypes = std::min<int>(mm->m_RegisteredMessageTypes.Size(), (int) m_WaitLists.size());
+            for (int t = 0; t < nTypes; ++t) {
+                const auto &src = m_WaitLists[(size_t) t];
+                if (src.empty()) {
+                    if (mm->m_MsgWaitingList && mm->m_MsgWaitingList[t])
+                        mm->m_MsgWaitingList[t]->Resize(0);
+                } else if (mm->m_MsgWaitingList) {
+                    if (!mm->m_MsgWaitingList[t])
+                        mm->m_MsgWaitingList[t] = new CKWaitingObjectArray;
+                    mm->m_MsgWaitingList[t]->Resize((int) src.size());
+                    for (size_t i = 0; i < src.size(); ++i)
+                        (*mm->m_MsgWaitingList[t])[(int) i] = src[i];
+                }
+            }
+            for (int i = 0; i < mm->m_ReceivedMsgThisFrame.Size(); ++i)
+                if (CKMessage *m = mm->m_ReceivedMsgThisFrame[i])
+                    m->Release();
+            mm->m_ReceivedMsgThisFrame.Resize(0);
+            for (CKMessage *m : m_RecvMsgs) {
+                m->AddRef();
+                mm->m_ReceivedMsgThisFrame.PushBack(m);
+            }
+            for (int i = 0; i < mm->m_LastFrameObjects.Size(); ++i)
+                if (auto *bo = (CKBeObject *) mm->m_LastFrameObjects[i])
+                    bo->RemoveAllLastFrameMessage();
+            mm->m_LastFrameObjects.Resize(0);
+            for (CK_ID id : m_LastMsgObjs)
+                if (CKObject *o = ctx->GetObject(id))
+                    mm->m_LastFrameObjects.PushBack(o);
+            for (const LastObjMsgs &lom : m_LastObjMsgs)
+                if (auto *bo = (CKBeObject *) ctx->GetObject(lom.id)) {
+                    bo->RemoveAllLastFrameMessage();
+                    for (CKMessage *m : lom.msgs)
+                        bo->AddLastFrameMessage(m);
+                }
+        }
+        return true;
+    }
+
+    ~BallrainSnapshot() { Clear(); }
+
+private:
+    void Clear() {
+        for (CKMessage *m : m_RecvMsgs)
+            if (m)
+                m->Release();
+        m_RecvMsgs.clear();
+        for (LastObjMsgs &lom : m_LastObjMsgs)
+            for (CKMessage *m : lom.msgs)
+                if (m)
+                    m->Release();
+        m_LastObjMsgs.clear();
+        m_WaitLists.clear();
+        m_IvpBlob.clear();
+        m_Behs.clear();
+        m_Bios.clear();
+        m_Blinks.clear();
+        m_Params.clear();
+        m_Arrays.clear();
+        m_Ents.clear();
+        m_BmBehaviors.clear();
+        m_BmBeObjects.clear();
+        m_BmNextFrame.clear();
+        m_LastMsgObjs.clear();
+        m_Valid = false;
+    }
+
+    struct BehSnap {
+        CK_ID id = 0;
+        CKDWORD flags = 0;
+        float lastExec = 0.0f;
+        bool hasGraph = false;
+        std::vector<CKObject *> links;
+        CKWORD iterIndex = 0;
+        std::vector<CKBehavior *> iters;
+    };
+    struct BioSnap { CK_ID id; CKDWORD objFlags; };
+    struct BlinkSnap { CK_ID id; short delay; CKDWORD oldFlags; CKDWORD objFlags; };
+    struct ParamSnap { CK_ID id; std::vector<unsigned char> data; };
+    struct ArrayCellSnap { CK_ARRAYTYPE type = CKARRAYTYPE_INT; uint32_t u32 = 0; std::string str; };
+    struct ArraySnap { CK_ID id = 0; int rows = 0, cols = 0; std::vector<ArrayCellSnap> cells; };
+    struct EntSnap { CK_ID id = 0; VxMatrix localMat; bool visible = false; };
+    struct LastObjMsgs { CK_ID id = 0; std::vector<CKMessage *> msgs; };
+
+    bool m_Valid = false;
+    std::vector<uint8_t> m_IvpBlob;
+    int m_IvpSeed = 0;
+    uint64_t m_EngineTicks = 0;
+    int m_ObjCounts[7] = {};
+    CKDWORD m_TmMainTick = 0;
+    float m_TmLastTime = 0, m_TmCurrentTime = 0, m_TmPlayTime = 0, m_TmDeltaTime = 0, m_TmDeltaFree = 0, m_TmScale = 1.0f;
+    CKBOOL m_TmPaused = FALSE;
+    std::vector<CKObject *> m_BmBehaviors, m_BmBeObjects;
+    std::vector<std::pair<CK_ID, int>> m_BmNextFrame;
+    std::vector<BehSnap> m_Behs;
+    std::vector<BioSnap> m_Bios;
+    std::vector<BlinkSnap> m_Blinks;
+    std::vector<ParamSnap> m_Params;
+    std::vector<ArraySnap> m_Arrays;
+    std::vector<EntSnap> m_Ents;
+    std::vector<std::vector<CKWaitingObject>> m_WaitLists;
+    std::vector<CKMessage *> m_RecvMsgs;
+    std::vector<CK_ID> m_LastMsgObjs;
+    std::vector<LastObjMsgs> m_LastObjMsgs;
+};
+
 namespace {
 
 typedef unsigned char u8;
@@ -119,7 +537,7 @@ enum : uint32_t { ERR_NONE, ERR_SHM, ERR_ENV, ERR_DLL, ERR_ACT, ERR_SEQ };
 
 constexpr uint32_t ACT_MAGIC = 0x31544341;   // 'ACT1'
 constexpr uint32_t ACT_HEADER = 0x24;
-constexpr uint32_t ACT_STOP = 1, ACT_TRAC = 2, ACT_LEVELMSG = 4;
+constexpr uint32_t ACT_STOP = 1, ACT_TRAC = 2, ACT_LEVELMSG = 4, ACT_SNAPSHOT_SAVE = 8, ACT_SNAPSHOT_RESTORE = 16;
 constexpr size_t ACT_MAX_FRAMES = 1u << 20;
 
 constexpr uint16_t OBS_FINAL = 1, OBS_PREFIX = 2, OBS_DROPPED = 4, OBS_MINIMAL = 8, OBS_HEADLESS = 16;
@@ -352,11 +770,13 @@ void WriteFrcp(Wire &w, const FrcpItem *items, uint32_t n) {
     w.End();
 }
 
-// ------------------------------------------------------------------------------------------- socket
+// ------------------------------------------------------------------------------------------- socket / shm
 class Channel {
 public:
     ~Channel() { Close(); }
     bool Connect(const std::string &addr) {
+        if (addr.rfind("shm:", 0) == 0)
+            return ConnectShm(addr.substr(4));
 #ifdef _WIN32
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -415,6 +835,36 @@ public:
         return false;
     }
     void Close() {
+        if (m_Slot) {
+            WaitRespAck(1000);
+            m_Slot->agent_flags.fetch_or(BR_SHM_AGENT_CLOSED, std::memory_order_release);
+            WakeResp();
+            m_Slot = nullptr;
+        }
+#ifdef _WIN32
+        if (m_ShmBase) {
+            UnmapViewOfFile(m_ShmBase);
+            m_ShmBase = nullptr;
+        }
+        if (m_ShmMap) {
+            CloseHandle(m_ShmMap);
+            m_ShmMap = nullptr;
+        }
+        if (m_ReqEvt) {
+            CloseHandle(m_ReqEvt);
+            m_ReqEvt = nullptr;
+        }
+        if (m_RespEvt) {
+            CloseHandle(m_RespEvt);
+            m_RespEvt = nullptr;
+        }
+#else
+        if (m_ShmBase && m_ShmMapBytes) {
+            munmap(m_ShmBase, m_ShmMapBytes);
+            m_ShmBase = nullptr;
+            m_ShmMapBytes = 0;
+        }
+#endif
         if (m_Sock != BR_BADSOCK) {
 #ifdef _WIN32
             closesocket(m_Sock);
@@ -424,16 +874,159 @@ public:
             m_Sock = BR_BADSOCK;
         }
     }
-    bool Ok() const { return m_Sock != BR_BADSOCK; }
+    bool Ok() const { return m_Slot != nullptr || m_Sock != BR_BADSOCK; }
+    bool IsShm() const { return m_Slot != nullptr; }
+
+    u8 *AcquireObsBuf(size_t &cap) {
+        if (!m_Slot) {
+            cap = 0;
+            return nullptr;
+        }
+        if (!WaitRespAck(5000)) {
+            cap = 0;
+            return nullptr;
+        }
+        cap = m_Slot->obs_cap;
+        return reinterpret_cast<u8 *>(m_Slot) + m_Slot->obs_offset;
+    }
+
+    bool CommitObs(uint32_t type, size_t len, uint32_t state, uint32_t end, uint32_t frames, uint32_t err, uint64_t modSeq) {
+        if (!m_Slot || len > m_Slot->obs_cap)
+            return false;
+        m_Slot->resp_type = type;
+        m_Slot->resp_len = (uint32_t) len;
+        m_Slot->mod_state = state;
+        m_Slot->end_reason = end;
+        m_Slot->frames_done = frames;
+        m_Slot->last_error = err;
+        m_Slot->mod_seq = modSeq;
+        m_Slot->resp_seq.store(++m_ShmLastRespSeq, std::memory_order_seq_cst);
+        if (m_Slot->resp_waiters.load(std::memory_order_seq_cst) != 0)
+            WakeResp();
+        return true;
+    }
 
     bool Send(uint32_t type, const void *a, size_t na, const void *b = nullptr, size_t nb = 0) {
+        if (m_Slot) {
+            size_t cap = 0;
+            u8 *dst = AcquireObsBuf(cap);
+            if (!dst || na + nb > cap)
+                return false;
+            if (na && a)
+                std::memcpy(dst, a, na);
+            if (nb && b)
+                std::memcpy(dst + na, b, nb);
+            uint32_t st = m_Slot->mod_state, er = m_Slot->end_reason, fd = m_Slot->frames_done, le = m_Slot->last_error;
+            uint64_t ms = m_Slot->mod_seq;
+            if (type == BR_STATE && na >= 16) {
+                std::memcpy(&st, (const u8 *) a + 0, 4);
+                std::memcpy(&er, (const u8 *) a + 4, 4);
+                std::memcpy(&fd, (const u8 *) a + 8, 4);
+                std::memcpy(&le, (const u8 *) a + 12, 4);
+            } else if (type == BR_PONG && na >= 12) {
+                std::memcpy(&st, (const u8 *) a + 8, 4);
+            } else if (type == BR_OBS && na >= 24) {
+                std::memcpy(&st, (const u8 *) a + 0, 4);
+                std::memcpy(&er, (const u8 *) a + 4, 4);
+                std::memcpy(&fd, (const u8 *) a + 8, 4);
+                std::memcpy(&le, (const u8 *) a + 12, 4);
+                std::memcpy(&ms, (const u8 *) a + 16, 8);
+            }
+            return CommitObs(type, na + nb, st, er, fd, le, ms);
+        }
         if (m_Sock == BR_BADSOCK)
             return false;
         uint32_t hdr[2] = {type, (uint32_t) (na + nb)};
         return SendAll(hdr, sizeof(hdr)) && SendAll(a, na) && SendAll(b, nb);
     }
+
+    // Zero-copy receive: in SHM mode returns pointer directly into act_buf; in socket mode fills scratch.
+    // 1: message, 0: timeout, -1: closed / error.
+    int RecvZeroCopy(uint32_t &type, const u8 *&ptr, size_t &len, std::vector<u8> &scratch, uint32_t timeout_ms) {
+        if (!m_Slot) {
+            const int r = Recv(type, scratch, timeout_ms);
+            if (r > 0) {
+                ptr = scratch.data();
+                len = scratch.size();
+            } else {
+                ptr = nullptr;
+                len = 0;
+            }
+            return r;
+        }
+        const uint32_t expected = m_ShmLastReqSeq;
+        for (int spin = 0; spin < 2000; ++spin) {
+            if (m_Slot->req_seq.load(std::memory_order_acquire) != expected)
+                goto ready;
+            if (m_Slot->host_flags.load(std::memory_order_acquire) & BR_SHM_HOST_CLOSED)
+                return -1;
+            br_cpu_pause();
+        }
+        {
+            const auto deadline = timeout_ms > 0
+                ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+                : std::chrono::steady_clock::time_point::max();
+            for (;;) {
+                m_Slot->req_waiters.store(1, std::memory_order_seq_cst);
+                if (m_Slot->req_seq.load(std::memory_order_seq_cst) != expected) {
+                    m_Slot->req_waiters.store(0, std::memory_order_release);
+                    break;
+                }
+                if (m_Slot->host_flags.load(std::memory_order_seq_cst) & BR_SHM_HOST_CLOSED) {
+                    m_Slot->req_waiters.store(0, std::memory_order_release);
+                    return -1;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    m_Slot->req_waiters.store(0, std::memory_order_release);
+                    return 0;
+                }
+                const uint32_t rem_ms = timeout_ms == 0
+                    ? 100u
+                    : (uint32_t) std::min<int64_t>(
+                          100, std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+#ifdef _WIN32
+                if (m_ReqEvt)
+                    WaitForSingleObject(m_ReqEvt, rem_ms);
+                else
+                    Sleep(1);
+#elif defined(__linux__)
+                struct timespec ts;
+                ts.tv_sec = rem_ms / 1000;
+                ts.tv_nsec = (long) (rem_ms % 1000) * 1000000L;
+                syscall(SYS_futex, reinterpret_cast<uint32_t *>(&m_Slot->req_seq), FUTEX_WAIT, expected, &ts, nullptr, 0);
+#else
+                sched_yield();
+                usleep(50);
+#endif
+                m_Slot->req_waiters.store(0, std::memory_order_release);
+                if (m_Slot->req_seq.load(std::memory_order_acquire) != expected)
+                    break;
+            }
+        }
+    ready:
+        m_ShmLastReqSeq = m_Slot->req_seq.load(std::memory_order_acquire);
+        type = m_Slot->req_type;
+        len = m_Slot->req_len;
+        if (len > m_Slot->act_cap)
+            return -1;
+        ptr = reinterpret_cast<const u8 *>(m_Slot) + m_Slot->act_offset;
+        return 1;
+    }
+
     // 1: message, 0: timeout, -1: closed / error.
     int Recv(uint32_t &type, std::vector<u8> &payload, uint32_t timeout_ms) {
+        if (m_Slot) {
+            const u8 *ptr = nullptr;
+            size_t len = 0;
+            const int r = RecvZeroCopy(type, ptr, len, payload, timeout_ms);
+            if (r > 0) {
+                payload.resize(len);
+                if (len && ptr)
+                    std::memcpy(payload.data(), ptr, len);
+            }
+            return r;
+        }
         uint32_t hdr[2];
         int r = RecvAll(hdr, sizeof(hdr), timeout_ms);
         if (r <= 0)
@@ -447,6 +1040,116 @@ public:
     }
 
 private:
+    bool ConnectShm(const std::string &spec) {
+        std::string mapName = spec;
+        uint32_t slotIdx = 0;
+        const size_t colon = spec.rfind(':');
+        if (colon != std::string::npos && colon + 1 < spec.size()) {
+            const std::string tail = spec.substr(colon + 1);
+            if (tail.find_first_not_of("0123456789") == std::string::npos) {
+                mapName = spec.substr(0, colon);
+                slotIdx = (uint32_t) std::strtoul(tail.c_str(), nullptr, 10);
+            }
+        }
+        if (mapName.empty())
+            return false;
+#ifdef _WIN32
+        m_ShmMap = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, mapName.c_str());
+        if (!m_ShmMap)
+            return false;
+        m_ShmBase = (u8 *) MapViewOfFile(m_ShmMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!m_ShmBase) {
+            Close();
+            return false;
+        }
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(m_ShmBase, &mbi, sizeof(mbi)) || mbi.RegionSize < sizeof(BrShmFileHeader)) {
+            Close();
+            return false;
+        }
+        const size_t totalBytes = mbi.RegionSize;
+#else
+        std::string posixName = mapName[0] == '/' ? mapName : ("/" + mapName);
+        int fd = shm_open(posixName.c_str(), O_RDWR, 0600);
+        if (fd < 0)
+            return false;
+        struct stat st = {};
+        if (fstat(fd, &st) != 0 || st.st_size < (off_t) sizeof(BrShmFileHeader)) {
+            ::close(fd);
+            return false;
+        }
+        const size_t totalBytes = (size_t) st.st_size;
+        void *p = mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED)
+            return false;
+        m_ShmBase = (u8 *) p;
+        m_ShmMapBytes = totalBytes;
+#endif
+        const auto *fh = reinterpret_cast<const BrShmFileHeader *>(m_ShmBase);
+        if (fh->magic != BR_SHM_MAGIC || fh->version != BR_SHM_VERSION || fh->header_bytes < sizeof(BrShmFileHeader) ||
+            slotIdx >= fh->num_slots || fh->slot_stride < sizeof(BrShmSlotHeader)) {
+            Close();
+            return false;
+        }
+        const size_t slotOff = (size_t) fh->header_bytes + (size_t) slotIdx * (size_t) fh->slot_stride;
+        if (slotOff + fh->slot_stride > totalBytes) {
+            Close();
+            return false;
+        }
+        auto *slot = reinterpret_cast<BrShmSlotHeader *>(m_ShmBase + slotOff);
+        if ((size_t) slot->act_offset + slot->act_cap > fh->slot_stride ||
+            (size_t) slot->obs_offset + slot->obs_cap > fh->slot_stride || slot->obs_cap < 256) {
+            Close();
+            return false;
+        }
+        m_Slot = slot;
+        m_ShmLastReqSeq = 0;
+        m_ShmLastRespSeq = m_Slot->resp_seq.load(std::memory_order_acquire);
+#ifdef _WIN32
+        const std::string idxStr = std::to_string(slotIdx);
+        m_ReqEvt = OpenEventA(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, (mapName + "_req_" + idxStr).c_str());
+        m_RespEvt = OpenEventA(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, (mapName + "_resp_" + idxStr).c_str());
+#endif
+        return true;
+    }
+
+    bool WaitRespAck(uint32_t timeout_ms) {
+        if (!m_Slot || m_ShmLastRespSeq == 0)
+            return true;
+        for (int spin = 0; spin < 2000; ++spin) {
+            if (m_Slot->resp_ack_seq.load(std::memory_order_acquire) == m_ShmLastRespSeq)
+                return true;
+            if (m_Slot->host_flags.load(std::memory_order_acquire) & BR_SHM_HOST_CLOSED)
+                return false;
+            br_cpu_pause();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (m_Slot->resp_ack_seq.load(std::memory_order_acquire) != m_ShmLastRespSeq) {
+            if (m_Slot->host_flags.load(std::memory_order_acquire) & BR_SHM_HOST_CLOSED)
+                return false;
+            if (std::chrono::steady_clock::now() >= deadline)
+                return false;
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+        }
+        return true;
+    }
+
+    void WakeResp() {
+        if (!m_Slot)
+            return;
+#ifdef _WIN32
+        if (m_RespEvt)
+            SetEvent(m_RespEvt);
+#elif defined(__linux__)
+        syscall(SYS_futex, reinterpret_cast<uint32_t *>(&m_Slot->resp_seq), FUTEX_WAKE, 1, nullptr, nullptr, 0);
+#endif
+    }
+
     bool SendAll(const void *p, size_t n) {
         const char *c = (const char *) p;
         while (n > 0) {
@@ -500,6 +1203,17 @@ private:
 #endif
 #endif
     sock_t m_Sock = BR_BADSOCK;
+    u8 *m_ShmBase = nullptr;
+    BrShmSlotHeader *m_Slot = nullptr;
+    uint32_t m_ShmLastReqSeq = 0;
+    uint32_t m_ShmLastRespSeq = 0;
+#ifdef _WIN32
+    HANDLE m_ShmMap = nullptr;
+    HANDLE m_ReqEvt = nullptr;
+    HANDLE m_RespEvt = nullptr;
+#else
+    size_t m_ShmMapBytes = 0;
+#endif
 };
 
 // ------------------------------------------------------------------------------------------- ball-pair order
@@ -914,7 +1628,7 @@ private:
     std::vector<Ev> m_Evs;
     std::vector<uint32_t> m_PhysNew;
     std::vector<TracRec> m_Trac;
-    std::vector<u8> m_StateBuf;
+    std::vector<u8> m_StateBuf, m_PubBuf, m_ActScratch;
     size_t m_StateLen = 0;
     uint32_t m_StateSections = 0;
     bool m_StateDropped = false, m_StateMinimal = false;
@@ -946,6 +1660,28 @@ private:
     std::vector<ArrSnap> m_Arrs;
     CK_ID m_EnergyId = 0, m_AllLevelId = 0;
     int m_HooksInstalled = 0;
+
+    struct AgentSnap {
+        bool valid = false;
+        size_t frameIndex = 0, frameLogSize = 0;
+        double sr = 0.0, srAtFinish = 0.0;
+        float sr32 = 0.0f, sr32AtFinish = 0.0f, lastDelta = 1000.0f / 132.0f;
+        bool srRunning = false, levelFinished = false, srInactiveSeen = false;
+        bool clockReset = false, gameOverPending = false, inPrefix = false, prefixObs = false;
+        uint32_t ballOffs = 0, lastBallOff = 0, lastBallNav = 0;
+        uint32_t endAtNextTime = 0, tailFrames = 0, traceHashed = 0;
+        HsSnap hsAtFinish;
+        uint16_t followersAtFinish = 0;
+        uint64_t traceHash = 0;
+        CK3dEntity *lastBall = nullptr;
+        std::vector<ArrSnap> arrs;
+        std::vector<WatchLast> watchLast;
+        std::vector<int8_t> sourceMainVis;
+    } m_AgentSnap;
+    BallrainSnapshot m_CkSnap;
+
+    bool SaveSnapshot();
+    bool RestoreSnapshot();
 };
 
 // ------------------------------------------------------------------------------------------- BML+ hooks
@@ -2149,15 +2885,108 @@ const Frame *Agent::GetFrame(size_t index) const {
     return k < m_ActFrames.size() ? &m_ActFrames[k] : nullptr;
 }
 
+bool Agent::SaveSnapshot() {
+    if (m_P2 || !m_Physics) {
+        Log("snapshot save skipped (2002 DLL / no open IVP physics)");
+        return false;
+    }
+    std::string err;
+    if (!m_CkSnap.Capture(Ctx(), m_Physics, m_Engine.get(), err)) {
+        Log("snapshot capture failed: %s", err.c_str());
+        return false;
+    }
+    AgentSnap &s = m_AgentSnap;
+    s.frameIndex = m_FrameIndex;
+    s.frameLogSize = m_FrameLog.size();
+    s.sr = m_Sr;
+    s.srAtFinish = m_SrAtFinish;
+    s.sr32 = m_Sr32;
+    s.sr32AtFinish = m_Sr32AtFinish;
+    s.lastDelta = m_LastDelta;
+    s.srRunning = m_SrRunning;
+    s.levelFinished = m_LevelFinished;
+    s.srInactiveSeen = m_SrInactiveSeen;
+    s.clockReset = m_ClockReset;
+    s.gameOverPending = m_GameOverPending;
+    s.inPrefix = m_InPrefix;
+    s.prefixObs = m_PrefixObs;
+    s.ballOffs = m_BallOffs;
+    s.lastBallOff = m_LastBallOff;
+    s.lastBallNav = m_LastBallNav;
+    s.endAtNextTime = m_EndAtNextTime;
+    s.tailFrames = m_TailFrames;
+    s.traceHashed = m_TraceHashed;
+    s.hsAtFinish = m_HsAtFinish;
+    s.followersAtFinish = m_FollowersAtFinish;
+    s.traceHash = m_TraceHash;
+    s.lastBall = m_LastBall;
+    s.arrs = m_Arrs;
+    s.watchLast = m_WatchLast;
+    s.sourceMainVis = m_SourceMainVis;
+    s.valid = true;
+    return true;
+}
+
+bool Agent::RestoreSnapshot() {
+    if (m_P2 || !m_Physics || !m_AgentSnap.valid || !m_CkSnap.Valid())
+        return false;
+    std::string err;
+    if (!m_CkSnap.Restore(Ctx(), m_Physics, m_Engine.get(), err)) {
+        Log("snapshot restore failed: %s", err.c_str());
+        return false;
+    }
+    const AgentSnap &s = m_AgentSnap;
+    m_FrameIndex = s.frameIndex;
+    if (m_FrameLog.size() > s.frameLogSize)
+        m_FrameLog.resize(s.frameLogSize);
+    m_Sr = s.sr;
+    m_SrAtFinish = s.srAtFinish;
+    m_Sr32 = s.sr32;
+    m_Sr32AtFinish = s.sr32AtFinish;
+    m_LastDelta = s.lastDelta;
+    m_SrRunning = s.srRunning;
+    m_LevelFinished = s.levelFinished;
+    m_SrInactiveSeen = s.srInactiveSeen;
+    m_ClockReset = s.clockReset;
+    m_GameOverPending = s.gameOverPending;
+    m_InPrefix = s.inPrefix;
+    m_PrefixObs = s.prefixObs;
+    m_BallOffs = s.ballOffs;
+    m_LastBallOff = s.lastBallOff;
+    m_LastBallNav = s.lastBallNav;
+    m_EndAtNextTime = s.endAtNextTime;
+    m_TailFrames = s.tailFrames;
+    m_TraceHashed = s.traceHashed;
+    m_HsAtFinish = s.hsAtFinish;
+    m_FollowersAtFinish = s.followersAtFinish;
+    m_TraceHash = s.traceHash;
+    m_LastBall = s.lastBall;
+    m_Arrs = s.arrs;
+    m_WatchLast = s.watchLast;
+    m_SourceMainVis = s.sourceMainVis;
+    m_Phase = Phase::Running;
+    m_EndReason = END_NONE;
+    m_LastError = ERR_NONE;
+    SetState(ST_RUNNING);
+    m_Evs.clear();
+    m_PhysNew.clear();
+    m_Trac.clear();
+    m_TracOverflow = false;
+    m_Covered = 0;
+    m_FrameEvMask = 0;
+    return true;
+}
+
 bool Agent::WaitAction() {
-    std::vector<u8> msg;
     for (;;) {
         const uint32_t resume = m_ModState == ST_WAITING ? ST_RUNNING : m_ModState;
         SetState(ST_WAITING);
         uint32_t type = 0;
+        const u8 *a = nullptr;
+        size_t alen = 0;
         int r = 0;
         do {
-            r = m_Chan.Recv(type, msg, m_TimeoutMs);
+            r = m_Chan.RecvZeroCopy(type, a, alen, m_ActScratch, m_TimeoutMs);
         } while (r > 0 && type != BR_ACT);
         SetState(resume);
         if (r <= 0) {
@@ -2169,10 +2998,9 @@ bool Agent::WaitAction() {
         uint32_t magic = 0, pySeq = 0, nFrames = 0, repeat = 0, maskLo = 0, maskHi = 0, obsMask = 0;
         uint16_t version = 0, flags = 0;
         const char *bad = nullptr;
-        if (msg.size() < ACT_HEADER) {
+        if (alen < ACT_HEADER) {
             bad = "short ACT1 message";
         } else {
-            const u8 *a = msg.data();
             std::memcpy(&magic, a + 0x00, 4);
             std::memcpy(&version, a + 0x04, 2);
             std::memcpy(&flags, a + 0x06, 2);
@@ -2186,7 +3014,7 @@ bool Agent::WaitAction() {
                 bad = "py_seq is not the previous one + 1";
             else if (magic != ACT_MAGIC || version != 1)
                 bad = "bad ACT1 magic / version";
-            else if (nFrames > ACT_MAX_FRAMES || (size_t) nFrames * sizeof(Frame) + ACT_HEADER > msg.size())
+            else if (nFrames > ACT_MAX_FRAMES || (size_t) nFrames * sizeof(Frame) + ACT_HEADER > alen)
                 bad = "n_frames exceeds the message";
         }
         if (bad) {
@@ -2206,6 +3034,21 @@ bool Agent::WaitAction() {
             Stop(StopReason::RecordEnd);
             return false;
         }
+        if (flags & ACT_SNAPSHOT_SAVE)
+            SaveSnapshot();
+        if (flags & ACT_SNAPSHOT_RESTORE) {
+            if (!RestoreSnapshot()) {
+                m_LastError = ERR_ENV;
+                m_EndReason = END_ERROR;
+                Stop(StopReason::RecordEnd);
+                return false;
+            }
+            if (nFrames == 0) {
+                BuildState(m_FrameIndex == 0);
+                Publish(false);
+                continue;
+            }
+        }
         if (nFrames == 0) {
             if (m_InPrefix && m_PrefixEvents) {
                 m_BlockEnd = std::min(m_FrameIndex + 1, m_Prefix.size());
@@ -2215,7 +3058,7 @@ bool Agent::WaitAction() {
             continue;
         }
         m_ActFrames.resize(nFrames);
-        std::memcpy(m_ActFrames.data(), msg.data() + ACT_HEADER, nFrames * sizeof(Frame));
+        std::memcpy(m_ActFrames.data(), a + ACT_HEADER, nFrames * sizeof(Frame));
         m_Repeat = repeat ? repeat : 1;
         m_StopMask = (uint64_t) maskHi << 32 | maskLo;
         m_InPrefix = false;
@@ -2297,9 +3140,27 @@ void Agent::Finish(uint32_t endReason) {
 }
 
 void Agent::Publish(bool final) {
-    std::vector<u8> buf;
-    buf.reserve(m_StateLen + 4096 + m_Trac.size() * sizeof(TracRec) + m_Evs.size() * 8);
-    Wire w(&buf);
+    struct ObsHdr {
+        uint32_t state, end, frames, error;
+        uint64_t seq;
+    };
+    static_assert(sizeof(ObsHdr) == 24, "OBS header");
+
+    const bool useShm = m_Chan.IsShm();
+    size_t shmCap = 0;
+    u8 *shmBase = useShm ? m_Chan.AcquireObsBuf(shmCap) : nullptr;
+    if (useShm && (!shmBase || shmCap <= sizeof(ObsHdr) + 24))
+        return;
+
+    std::optional<Wire> wp;
+    if (useShm) {
+        wp.emplace(shmBase + sizeof(ObsHdr), shmCap - sizeof(ObsHdr));
+    } else {
+        m_PubBuf.clear();
+        m_PubBuf.reserve(m_StateLen + 4096 + m_Trac.size() * sizeof(TracRec) + m_Evs.size() * 8);
+        wp.emplace(&m_PubBuf);
+    }
+    Wire &w = *wp;
     uint16_t flags = OBS_HEADLESS;
     if (final)
         flags |= OBS_FINAL;
@@ -2380,12 +3241,14 @@ void Agent::Publish(bool final) {
     m_Covered = 0;
 
     ++m_ModSeq;
-    struct {
-        uint32_t state, end, frames, error;
-        uint64_t seq;
-    } hdr = {m_ModState, m_EndReason, (uint32_t) m_FrameLog.size(), m_LastError, m_ModSeq};
-    static_assert(sizeof(hdr) == 24, "OBS header");
-    m_Chan.Send(BR_OBS, &hdr, sizeof(hdr), buf.data(), buf.size());
+    ObsHdr hdr = {m_ModState, m_EndReason, (uint32_t) m_FrameLog.size(), m_LastError, m_ModSeq};
+    if (useShm) {
+        std::memcpy(shmBase, &hdr, sizeof(hdr));
+        m_Chan.CommitObs(BR_OBS, sizeof(hdr) + w.Size(), m_ModState, m_EndReason, (uint32_t) m_FrameLog.size(),
+                         m_LastError, m_ModSeq);
+    } else {
+        m_Chan.Send(BR_OBS, &hdr, sizeof(hdr), m_PubBuf.data(), m_PubBuf.size());
+    }
 }
 
 void Agent::SnapHs(HsSnap &h) {
