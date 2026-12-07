@@ -3,9 +3,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <mutex>
+#include <random>
 
+#include "miniz.h"
 #include "platform.h"
 #include "ballrain/json.h"
+#include "ballrain/sha256.h"
 #include "ballrain/shm_channel.h"
 
 namespace ballrain {
@@ -168,6 +172,7 @@ std::vector<std::pair<std::string, std::string>> engine_env(const SessionConfig 
     set("BALLRAIN_LOADS", "1");
     if (s.max_frames) set("BALLRAIN_MAX_FRAMES", std::to_string(*s.max_frames));
     if (!s.prefix.empty()) set("BALLRAIN_PREFIX", platform::absolute_path(s.prefix));
+    if (s.trace) set("BALLRAIN_TRACE", d + "/trace.txt");
     if (s.events_txt) set("BALLRAIN_EVENTS", d + "/events.txt");
     for (auto &kv : e.extra_env) set(kv.first, kv.second);
     bool have_order = false;
@@ -202,6 +207,54 @@ void Session::close_chan() {
     if (chan_) chan_->close(), chan_.reset();
 }
 
+std::string Session::resolve_ball_order(const std::string &spec) {
+    std::string s = spec.empty() ? "ckid" : spec;
+    if (s == "retail" || s == "perm") {
+        static std::mutex rng_mu;
+        static std::mt19937 rng{std::random_device{}()};
+        uint32_t seed = 0;
+        {
+            std::lock_guard<std::mutex> lk(rng_mu);
+            seed = rng();
+        }
+        return s + ":" + std::to_string(seed);
+    }
+    return s;
+}
+
+std::vector<Frame> Session::read_framelog_bin(const std::string &path) {
+    Bytes b;
+    if (!read_file(path, b) || b.size() % 8 != 0) return {};
+    size_t n = b.size() / 8;
+    std::vector<Frame> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        std::memcpy(&out[i].delta, b.data() + 8 * i, 4);
+        std::memcpy(&out[i].keys, b.data() + 8 * i + 4, 4);
+    }
+    return out;
+}
+
+bool Session::export_tas_file(const std::string &path, const std::vector<Frame> &frames, std::string *sha256_out) {
+    uint32_t raw_bytes = uint32_t(frames.size() * 8);
+    Bytes raw;
+    raw.resize(raw_bytes);
+    for (size_t i = 0; i < frames.size(); ++i) {
+        std::memcpy(&raw[8 * i], &frames[i].delta, 4);
+        std::memcpy(&raw[8 * i + 4], &frames[i].keys, 4);
+    }
+    mz_ulong dst_len = mz_compressBound(raw_bytes);
+    Bytes out;
+    out.resize(4 + dst_len);
+    std::memcpy(&out[0], &raw_bytes, 4);
+    int rc = mz_compress2(reinterpret_cast<unsigned char *>(&out[4]), &dst_len,
+                          reinterpret_cast<const unsigned char *>(raw.data()), raw_bytes, MZ_BEST_COMPRESSION);
+    if (rc != MZ_OK) return false;
+    out.resize(4 + dst_len);
+    write_file(path, out);
+    if (sha256_out) *sha256_out = Sha256::hex(out);
+    return true;
+}
+
 const Observation &Session::start() {
     if (!platform::make_dirs(cfg_.out_dir)) throw Error("cannot create " + cfg_.out_dir);
     std::string d = platform::absolute_path(cfg_.out_dir);
@@ -219,11 +272,15 @@ const Observation &Session::start() {
         chan_ = std::make_unique<SocketChannel>();
         chan_name = chan_->name();
     }
+    EngineConfig eng_eff = eng_;
+    eng_eff.ball_order = resolve_ball_order(eng_.ball_order);
+    resolved_ball_order_ =
+        (cfg_.level != 1 && eng_eff.ball_order.rfind("retail:", 0) == 0) ? "ckid" : eng_eff.ball_order;
     platform::Process::Spec spec;
-    spec.argv = engine_argv(eng_);
-    spec.env = engine_env(cfg_, eng_, chan_name);
-    if (eng_.log) spec.stderr_path = d + "/headless.log";
-    spec.background = eng_.background;
+    spec.argv = engine_argv(eng_eff);
+    spec.env = engine_env(cfg_, eng_eff, chan_name);
+    if (eng_eff.log) spec.stderr_path = d + "/headless.log";
+    spec.background = eng_eff.background;
     spec.affinity_mask = cfg_.affinity_mask;
     try {
         timing.launch = platform::monotonic_s();
@@ -238,6 +295,11 @@ const Observation &Session::start() {
         const Observation *o = next_obs();
         timing.first_obs = platform::monotonic_s();
         if (!o) throw Error("game ended before the first observation");
+        if (cfg_.log_frames_enabled && !cfg_.prefix.empty()) {
+            std::vector<Frame> pf = read_framelog_bin(cfg_.prefix);
+            size_t take = std::min<size_t>(pf.size(), size_t(frames_done()));
+            sent_frames_.insert(sent_frames_.end(), pf.begin(), pf.begin() + std::ptrdiff_t(take));
+        }
         return *o;
     } catch (...) {
         close(true);
@@ -294,10 +356,21 @@ const Observation *Session::next_obs() {
 
 const Observation *Session::step(const Action &a) {
     if (ing_->ended) throw Error("session has ended");
+    uint32_t n0 = frames_done();
     Bytes b = send_action(a);
     if (rec_) rec_->put(K_ACT, b);
     try {
-        return next_obs();
+        const Observation *o = next_obs();
+        if (cfg_.log_frames_enabled && !a.frames.empty()) {
+            uint32_t n1 = frames_done();
+            if (tracker().levelfinish_frame) n1 = std::min(n1, *tracker().levelfinish_frame);
+            uint32_t executed = n1 > n0 ? (n1 - n0) : 0;
+            uint32_t nf = uint32_t(a.frames.size());
+            for (uint32_t i = 0; i < executed; ++i) {
+                sent_frames_.push_back(a.frames[i % nf]);
+            }
+        }
+        return o;
     } catch (const PeerGone &) {
         ing_->mark_ended(chan_header());
         throw;

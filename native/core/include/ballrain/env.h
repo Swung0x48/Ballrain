@@ -4,6 +4,8 @@
 
 #include <memory>
 #include <optional>
+#include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -62,28 +64,30 @@ struct EnvConfig {
     int64_t stall_window = 0;
     double stall_progress = 1.0;
 
+    // Auto-collect & run management extensions (env.py / worker.py)
+    bool auto_collect = false;
+    bool collect_hold_arrows = false;
+    int collect_max_frames = 1200;
+    int collect_chunk = 8;
+    int collect_margin_frames = 16;
+    bool esc_requires_control = true;
+    bool has_collect_points = false;
+    std::vector<std::pair<int, double>> collect_points;
+    std::string copy_name = "hl-00";
+    std::string prune = "finish";
+    double trace_sample = 0.0;
+    bool keep_run_files = false;
+
     // The manifest's "env" block (ballrain/pool/weights.py ENV_FIELDS). Refuses what this port does not support
     // (camera / Esc / collect actions, HS mode).
     static EnvConfig from_manifest(const Json &env);
 };
 
-// An at-rest start after the hand-over at the start frame (protocol TASK "rest"; env.py _drive / _brake): with a target,
-// drive the ball to (x, z) within max_frames (default rest_max_frames), then brake it below rest_speed
-struct RestStart {
-    bool drive = false;
-    double x = 0.0, z = 0.0;
-    std::optional<int64_t> max_frames;
-    // the stone branch's at-rest start (env._branch_rest): replay <branch_dir>/drive.npz's verified key stream from the
-    // prefix frame through the trafo to this arc length of the branch line, drive onto it and brake
-    std::optional<double> branch_s;
-    std::string branch_id;  // wire v2: the member (TASK.rest.branch_id; "" = the unique legacy member)
-    static std::optional<RestStart> from_json(const Json *rest);  // nullptr / null: no at-rest start
-};
-
 // info["start"]: how the current episode started
 struct StartInfo {
-    std::string kind = "tas";  // "tas" (a new process: TAS start k, k = 0 from level load) | "tas_rest" | "respawn"
+    std::string kind = "tas";  // "tas" (a new process: TAS start k, k = 0 from level load) | "tas_rest" | "respawn" | "level"
     int64_t frame = 0;
+    int64_t process_start_frame = 0;
     bool new_process = true;
     int handover_mismatches = 0;
     int64_t drive_frames = 0, rest_frames = 0;
@@ -94,6 +98,39 @@ struct StartInfo {
     int branch_rest_failures = 0;  // the env's running count (env.branch_rest_failures), set on a fallback start
     std::optional<double> branch_rest_target;
     std::string branch_rest_error;
+    std::string source_src;
+    std::string source_entry_json;
+    std::string copy;
+    std::string run_id;
+    std::string ball_order;
+};
+
+struct LifeMeta {
+    int index = 0;
+    uint32_t start_frame = 0;
+    std::optional<uint32_t> end_frame;
+    std::string end_reason;
+    std::optional<double> sr_ms_end;
+    std::optional<int> points_end;
+    std::optional<int> lives_end;
+    int64_t steps = 0;
+    double reward = 0.0;
+};
+
+struct RunSummary {
+    std::string run_id;
+    std::string copy;
+    std::string end_reason;
+    std::optional<int64_t> sr_ms;
+    int64_t start_frame = 0;
+    int64_t frames = 0;
+    int lives = 0;
+    int deaths = 0;
+    std::optional<bool> framelog_match;
+    int handover_mismatches = 0;
+    std::string invalid;
+    std::string ball_order;
+    std::string dir;
 };
 
 // reward_inputs_v1 (ballrain/pool/server_rewards.py RIN_*): what the reward and its shaping read, per step, so the
@@ -123,6 +160,10 @@ struct StepInfo {
     double local_s = 0, ref_elapsed_ms = 0, ref_remaining_ms = 0;
     std::optional<std::string> error;
     FeatureInfo feat;
+    double zone_penalty = 0.0;
+    double wall_push = 0.0;
+    double camera_off_quarter_pen = 0.0;
+    std::string zone_terminal_name;
 };
 
 class BallanceEnv {
@@ -147,14 +188,23 @@ public:
     int64_t ep_frames() const { return ep_frames_; }
     int64_t ep_steps() const { return ep_steps_; }
     Reward &reward() { return reward_; }
+    const Reward &reward() const { return reward_; }
     const EnvConfig &config() const { return cfg_; }
     // pool tasks: the digest every session of this env feeds (reset at each launch)
     void set_digest(EngineDigest *d) { digest_ = d; }
+    void set_sampler(const StartSampler *sampler, uint64_t seed);
+    void set_start_frame(int64_t k) { start_frame_ = k; }
+    const PickupState *pickups() const { return pickups_.get(); }
+    const ZoneWallTracker &zone_wall() const { return zone_wall_; }
+    void record_life_end(const std::string &reason, int64_t steps, double ret);
+    std::vector<RunSummary> drain_runs();
 
     // A new process (or, after a death in a per-life run, the respawn in the same one). relaunch=false: when the
     // process ended (e.g. GameOver during the respawn), returns nullopt instead of starting another.
-    std::optional<std::vector<float>> reset(bool relaunch = true, StepInfo *info = nullptr);
-    bool reset_into(float *obs_out, bool relaunch = true, StepInfo *info = nullptr);
+    std::optional<std::vector<float>> reset(bool relaunch = true, StepInfo *info = nullptr,
+                                            bool force_new_process = false);
+    bool reset_into(float *obs_out, bool relaunch = true, StepInfo *info = nullptr,
+                    bool force_new_process = false);
     // info.reward: the env's reward of this step (rewards.Reward + the camera-guard penalty)
     std::vector<float> step(int action, bool &terminated, bool &truncated, StepInfo &info, double *reward = nullptr);
     void step_into(int action, float *obs_out, bool &terminated, bool &truncated, StepInfo &info,
@@ -179,7 +229,7 @@ private:
     int rest_branch_phase_ = -1;
     BranchRules rest_rules_cache_;
     void intro();
-    void finish_process();
+    void finish_process(const std::string &reason = "");
     std::vector<float> features(StepInfo *info);
     void features_into(float *obs_out, StepInfo *info);
     std::optional<int> cam_quarter() const;
@@ -188,7 +238,10 @@ private:
     void invalidate_held();
     void set_held(uint32_t keys);
     uint32_t stale(uint32_t keys) const;
-    std::string esc();
+    std::string esc(uint32_t hold = 0);
+    bool esc_allowed() const;
+    bool collect_point_reached() const;
+    std::string collect_macro(uint32_t hold = 0);
     bool pause_budget_spent() const;
 
     EnvConfig cfg_;
@@ -208,6 +261,9 @@ private:
     bool press_known_[4] = {false, false, false, false};
     double ms_since_turn_;
     const TasStarts *starts_;
+    const StartSampler *sampler_ = nullptr;
+    std::mt19937_64 start_rng_{1};
+    std::mt19937_64 trace_rng_{99992};
     int64_t start_frame_;
     std::optional<RestStart> rest_;
     Reward reward_;
@@ -217,6 +273,13 @@ private:
     std::optional<double> prev_s_;
     StartInfo start_;
     EngineDigest *digest_ = nullptr;
+    std::set<int> collected_sectors_;
+    std::string cur_run_id_, cur_out_dir_, cur_invalid_;
+    bool cur_trace_ = false;
+    int cur_handover_mismatches_ = 0;
+    int64_t cur_process_start_frame_ = 0;
+    std::vector<LifeMeta> lives_;
+    std::vector<RunSummary> finished_runs_;
 };
 
 // env.world_to_camera_keys

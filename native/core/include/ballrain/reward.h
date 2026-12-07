@@ -58,6 +58,7 @@ public:
     std::optional<double> lane_s_max;
     double lane_held = 0.0;
     std::optional<int> prev_action;
+    std::map<std::string, double> terms;
 
 private:
     double pk_phi_val(std::optional<double> d) const;
@@ -102,12 +103,15 @@ public:
     // Evaluate zones & wall_push for the step just taken. Sets zone_terminal if a terminal zone fired.
     double step(const GameTracker &t, const TriangleSet &static_tris, const std::vector<V3> &mind_normals,
                 int n_rail_touch, std::optional<double> s_before, std::optional<double> s_after,
-                uint32_t keys, bool world_actions, double dt_s, bool &zone_terminal, std::string *term_name = nullptr);
+                uint32_t keys, bool world_actions, double dt_s, bool &zone_terminal, std::string *term_name = nullptr,
+                double *zone_pen_out = nullptr, double *wall_push_out = nullptr);
+    const std::map<std::string, int> &zone_counts() const { return zone_counts_; }
 
 private:
     ZoneWallConfig cfg_;
     std::map<std::string, bool> zone_in_;
     std::map<std::string, int> zone_run_;
+    std::map<std::string, int> zone_counts_;
     struct SpeedState { bool seen_out = false; int slow = 0; bool has_prev = false; V3 prev{}; };
     std::map<std::string, SpeedState> zone_speed_;
 };

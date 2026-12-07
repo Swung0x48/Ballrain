@@ -24,6 +24,7 @@ using namespace ballrain;
 namespace {
 
 thread_local std::string g_last_err;
+thread_local std::string g_last_events;
 
 void set_err(const char *msg) { g_last_err = msg ? msg : ""; }
 
@@ -122,9 +123,31 @@ EnvConfig parse_env_cfg(const Json &j) {
     c.collect_invisible = j.get_bool("collect_invisible", c.collect_invisible);
     c.pickups_dir = j.get_string("pickups_dir", c.pickups_dir);
     if (const Json *zw = j.find("zone_wall"); zw && zw->is_object()) c.zone_wall = ZoneWallConfig::from_json(*zw);
+    if (const Json *xs = j.find("exclude_starts"); xs && xs->is_array()) {
+        for (const auto &r : xs->items()) {
+            if (r.is_array() && r.items().size() >= 2)
+                c.exclude_starts.emplace_back(r.at(size_t(0)).as_int(), r.at(size_t(1)).as_int());
+        }
+    }
     c.stall_hard_limit = j.get_int("stall_hard_limit", c.stall_hard_limit);
     c.stall_window = j.get_int("stall_window", c.stall_window);
     c.stall_progress = j.get_double("stall_progress", c.stall_progress);
+    c.auto_collect = j.get_bool("auto_collect", c.auto_collect);
+    c.collect_hold_arrows = j.get_bool("collect_hold_arrows", c.collect_hold_arrows);
+    c.collect_max_frames = int(j.get_int("collect_max_frames", c.collect_max_frames));
+    c.collect_chunk = int(j.get_int("collect_chunk", c.collect_chunk));
+    c.collect_margin_frames = int(j.get_int("collect_margin_frames", c.collect_margin_frames));
+    c.esc_requires_control = j.get_bool("esc_requires_control", c.esc_requires_control);
+    if (const Json *cp = j.find("collect_points"); cp && cp->is_array()) {
+        c.has_collect_points = true;
+        for (const auto &pt : cp->items()) {
+            if (pt.is_array() && pt.items().size() >= 2)
+                c.collect_points.emplace_back(int(pt.at(size_t(0)).as_int()), pt.at(size_t(1)).as_double());
+        }
+    }
+    c.prune = j.get_string("prune", c.prune);
+    c.trace_sample = j.get_double("trace_sample", c.trace_sample);
+    c.copy_name = j.get_string("copy_name", c.copy_name);
     return c;
 }
 
@@ -389,13 +412,27 @@ void *br_vecenv_create(const char *cfg_json) {
         c.auto_reset = j.get_bool("auto_reset", c.auto_reset);
         c.starts_pack_path = j.get_string("starts_pack_path", "");
         c.starts_pack_sha256 = j.get_string("starts_pack_sha256", "");
+        c.seed = uint64_t(j.get_int("seed", 0));
         if (const Json *sf = j.find("start_frames"); sf && sf->is_array()) {
             for (const auto &it : sf->items()) c.start_frames.push_back(it.as_int());
         }
+        if (const Json *sc = j.find("starts_cfg"); sc && sc->is_object()) c.starts_cfg = *sc;
+        if (const Json *wc = j.find("worker"); wc && wc->is_object()) c.worker_cfg = *wc;
         if (const Json *ej = j.find("engine")) c.eng_cfg = parse_engine_cfg(*ej);
         if (const Json *evj = j.find("env")) c.env_cfg = parse_env_cfg(*evj);
         if (const Json *fj = j.find("features")) c.feat_cfg = FeatureConfig::from_json(*fj);
         if (const Json *rj = j.find("reward")) c.rew_cfg = parse_reward_cfg(*rj);
+        if (c.env_cfg.zone_wall.zones.empty() && !c.env_cfg.zone_wall.wall_push_everywhere &&
+            (c.worker_cfg.find("zones") || c.worker_cfg.find("wall_push_rate") ||
+             c.worker_cfg.find("wall_push_everywhere"))) {
+            c.env_cfg.zone_wall = ZoneWallConfig::from_json(c.worker_cfg);
+        }
+        if (const Json *pr = c.worker_cfg.find("prune"); pr && pr->is_string()) {
+            c.env_cfg.prune = pr->as_string();
+        }
+        if (const Json *ts = c.worker_cfg.find("trace_sample"); ts && ts->is_number()) {
+            c.env_cfg.trace_sample = ts->as_double();
+        }
         return new VecEnvPool(std::move(c));
     } catch (const std::exception &e) {
         set_err(e.what());
@@ -457,8 +494,32 @@ int32_t br_vecenv_set_start_frames(void *pool, const int64_t *frames, uint64_t n
     }
 }
 
-int32_t br_vecenv_reset(void *pool, float *obs_out, int32_t *sector_out, int32_t *ball_type_out,
-                        int64_t *frames_out, uint8_t *ok_out, uint8_t *new_proc_out, int32_t relaunch) {
+int32_t br_vecenv_set_curriculum(void *pool, const char *curriculum_json) {
+    try {
+        if (!pool) throw Error("null pool");
+        Json j = Json::parse(curriculum_json ? curriculum_json : "{}");
+        static_cast<VecEnvPool *>(pool)->set_curriculum(j);
+        return 0;
+    } catch (const std::exception &e) {
+        set_err(e.what());
+        return -1;
+    }
+}
+
+int32_t br_vecenv_set_version(void *pool, int32_t version) {
+    try {
+        if (!pool) throw Error("null pool");
+        static_cast<VecEnvPool *>(pool)->set_version(version);
+        return 0;
+    } catch (const std::exception &e) {
+        set_err(e.what());
+        return -1;
+    }
+}
+
+int32_t br_vecenv_reset_ex(void *pool, float *obs_out, int32_t *sector_out, int32_t *ball_type_out,
+                           int64_t *frames_out, uint8_t *ok_out, uint8_t *new_proc_out, int64_t *ep_id_out,
+                           int32_t relaunch) {
     try {
         VecEnvResetBuffers b;
         b.obs_out = obs_out;
@@ -467,6 +528,7 @@ int32_t br_vecenv_reset(void *pool, float *obs_out, int32_t *sector_out, int32_t
         b.frames_out = frames_out;
         b.ok_out = ok_out;
         b.new_proc_out = new_proc_out;
+        b.ep_id_out = ep_id_out;
         static_cast<VecEnvPool *>(pool)->reset_all(b, relaunch != 0);
         return 0;
     } catch (const std::exception &e) {
@@ -475,12 +537,19 @@ int32_t br_vecenv_reset(void *pool, float *obs_out, int32_t *sector_out, int32_t
     }
 }
 
-int32_t br_vecenv_step(void *pool, const int32_t *actions,
-                       float *obs_out, float *trunc_obs_out, float *rew_out,
-                       uint8_t *term_out, uint8_t *trunc_out, float *sr_out, float *s_out,
-                       int32_t *sector_out, int32_t *ball_type_out, int64_t *frames_out,
-                       double *ep_ret_out, int32_t *ep_steps_out,
-                       uint8_t *ep_end_out, uint8_t *new_proc_out) {
+int32_t br_vecenv_reset(void *pool, float *obs_out, int32_t *sector_out, int32_t *ball_type_out,
+                        int64_t *frames_out, uint8_t *ok_out, uint8_t *new_proc_out, int32_t relaunch) {
+    return br_vecenv_reset_ex(pool, obs_out, sector_out, ball_type_out, frames_out, ok_out, new_proc_out, nullptr,
+                              relaunch);
+}
+
+int32_t br_vecenv_step_ex(void *pool, const int32_t *actions,
+                          float *obs_out, float *trunc_obs_out, float *rew_out,
+                          uint8_t *term_out, uint8_t *trunc_out, float *sr_out, float *s_out,
+                          int32_t *sector_out, int32_t *ball_type_out, int64_t *frames_out,
+                          double *ep_ret_out, int32_t *ep_steps_out,
+                          uint8_t *ep_end_out, uint8_t *new_proc_out,
+                          int64_t *ep_id_out, uint8_t *past_cp_out, int64_t *step_frames_out) {
     try {
         VecEnvStepBuffers b;
         b.actions = actions;
@@ -498,11 +567,38 @@ int32_t br_vecenv_step(void *pool, const int32_t *actions,
         b.ep_steps_out = ep_steps_out;
         b.ep_end_out = ep_end_out;
         b.new_proc_out = new_proc_out;
+        b.ep_id_out = ep_id_out;
+        b.past_cp_out = past_cp_out;
+        b.step_frames_out = step_frames_out;
         static_cast<VecEnvPool *>(pool)->step_all(b);
         return 0;
     } catch (const std::exception &e) {
         set_err(e.what());
         return -1;
+    }
+}
+
+int32_t br_vecenv_step(void *pool, const int32_t *actions,
+                       float *obs_out, float *trunc_obs_out, float *rew_out,
+                       uint8_t *term_out, uint8_t *trunc_out, float *sr_out, float *s_out,
+                       int32_t *sector_out, int32_t *ball_type_out, int64_t *frames_out,
+                       double *ep_ret_out, int32_t *ep_steps_out,
+                       uint8_t *ep_end_out, uint8_t *new_proc_out) {
+    return br_vecenv_step_ex(pool, actions, obs_out, trunc_obs_out, rew_out, term_out, trunc_out, sr_out, s_out,
+                             sector_out, ball_type_out, frames_out, ep_ret_out, ep_steps_out, ep_end_out,
+                             new_proc_out, nullptr, nullptr, nullptr);
+}
+
+const char *br_vecenv_drain_events(void *pool, uint32_t *len_out) {
+    try {
+        if (!pool) throw Error("null pool");
+        g_last_events = static_cast<VecEnvPool *>(pool)->drain_events_json();
+        if (len_out) *len_out = uint32_t(g_last_events.size());
+        return g_last_events.c_str();
+    } catch (const std::exception &e) {
+        set_err(e.what());
+        if (len_out) *len_out = 0;
+        return nullptr;
     }
 }
 

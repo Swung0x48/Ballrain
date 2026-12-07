@@ -77,6 +77,8 @@ public:
     std::optional<uint32_t> end_reason;
     std::optional<uint64_t> trace_hash;
     std::optional<double> sr_at_levelfinish;
+    std::optional<TimeSec> final_time;
+    std::optional<SrenSec> sren;
     EngineDigest *digest = nullptr;  // pool tasks: fed with every level-message read (Session feeds the OBS1 messages)
 
 private:
@@ -130,6 +132,8 @@ struct SessionConfig {
     double body_radius = 60.0;
     int sr_tail = 32;
     bool skip_render = true, exit_game = true, events_txt = true;
+    bool trace = false;
+    bool log_frames_enabled = false;
     std::string prefix;  // raw frames replayed before hand-over ("" = none)
     double hello_timeout_s = 120.0, obs_timeout_s = 300.0;
     std::shared_ptr<ShmMapping> shm_map;
@@ -163,9 +167,17 @@ public:
     const Observation *obs() const { return ing_->tracker.obs ? &*ing_->tracker.obs : nullptr; }
     std::optional<uint64_t> trace_hash() const { return ing_->trace_hash; }
     std::optional<uint32_t> end_reason() const { return ing_->end_reason; }
+    std::optional<double> sr_at_levelfinish() const { return ing_->sr_at_levelfinish; }
+    const std::optional<TimeSec> &final_time() const { return ing_->final_time; }
+    const std::optional<SrenSec> &sren() const { return ing_->sren; }
+    const std::string &resolved_ball_order() const { return resolved_ball_order_; }
+    const std::vector<Frame> &frame_log() const { return sent_frames_; }
     const ChanHeader &hello() const { return hello_; }
     int pid() const;
     void set_digest(EngineDigest *d) { ing_->digest = d; }
+    static std::string resolve_ball_order(const std::string &spec);
+    static bool export_tas_file(const std::string &path, const std::vector<Frame> &frames, std::string *sha256_out = nullptr);
+    static std::vector<Frame> read_framelog_bin(const std::string &path);
 
     struct Timing { double launch = 0, hello = 0, first_obs = 0; } timing;
 
@@ -185,6 +197,8 @@ private:
     std::unique_ptr<ShmSlotChannel> shm_chan_;
     std::unique_ptr<platform::Process> proc_;
     ChanHeader hello_;
+    std::string resolved_ball_order_;
+    std::vector<Frame> sent_frames_;
 };
 
 }  // namespace ballrain

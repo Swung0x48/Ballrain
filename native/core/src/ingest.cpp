@@ -61,8 +61,11 @@ void Ingest::ingest(Observation obs, const ChanHeader &h) {
     if (level_loaded && (!obs.phys.empty() || start)) load_increments();
     bool lf = obs.has_event(Ev::LevelFinish);
     std::optional<double> sren_finish, time_sr;
-    if (obs.sren && obs.sren->level_finished) sren_finish = obs.sren->sr_double_at_finish;
-    if (obs.time) time_sr = obs.time->sr_double;
+    if (obs.time) final_time = obs.time, time_sr = obs.time->sr_double;
+    if (obs.sren) {
+        sren = obs.sren;
+        if (obs.sren->level_finished) sren_finish = obs.sren->sr_double_at_finish;
+    }
     bool end = h.mod_state == ModState::ENDED || h.mod_state == ModState::ERROR || obs.has_event(Ev::RunEnd) ||
                obs.final();
     tracker.update(std::move(obs));

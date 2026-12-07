@@ -66,14 +66,27 @@ BR_API int32_t br_vecenv_set_conformal(
     const double *edge_s0, const double *edge_s1, uint64_t n_edges,
     uint64_t key);
 BR_API int32_t br_vecenv_set_start_frames(void *pool, const int64_t *frames, uint64_t n_frames);
+BR_API int32_t br_vecenv_set_curriculum(void *pool, const char *curriculum_json);
+BR_API int32_t br_vecenv_set_version(void *pool, int32_t version);
 BR_API int32_t br_vecenv_reset(void *pool, float *obs_out, int32_t *sector_out, int32_t *ball_type_out,
                                  int64_t *frames_out, uint8_t *ok_out, uint8_t *new_proc_out, int32_t relaunch);
+BR_API int32_t br_vecenv_reset_ex(void *pool, float *obs_out, int32_t *sector_out, int32_t *ball_type_out,
+                                    int64_t *frames_out, uint8_t *ok_out, uint8_t *new_proc_out, int64_t *ep_id_out,
+                                    int32_t relaunch);
 BR_API int32_t br_vecenv_step(void *pool, const int32_t *actions,
                               float *obs_out, float *trunc_obs_out, float *rew_out,
                               uint8_t *term_out, uint8_t *trunc_out, float *sr_out, float *s_out,
                               int32_t *sector_out, int32_t *ball_type_out, int64_t *frames_out,
                               double *ep_ret_out, int32_t *ep_steps_out,
                               uint8_t *ep_end_out, uint8_t *new_proc_out);
+BR_API int32_t br_vecenv_step_ex(void *pool, const int32_t *actions,
+                                 float *obs_out, float *trunc_obs_out, float *rew_out,
+                                 uint8_t *term_out, uint8_t *trunc_out, float *sr_out, float *s_out,
+                                 int32_t *sector_out, int32_t *ball_type_out, int64_t *frames_out,
+                                 double *ep_ret_out, int32_t *ep_steps_out,
+                                 uint8_t *ep_end_out, uint8_t *new_proc_out,
+                                 int64_t *ep_id_out, uint8_t *past_cp_out, int64_t *step_frames_out);
+BR_API const char *br_vecenv_drain_events(void *pool, uint32_t *len_out);
 BR_API void br_vecenv_close(void *pool);
 
 #ifdef __cplusplus
