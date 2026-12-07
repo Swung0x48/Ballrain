@@ -182,6 +182,155 @@ def build_broadcast_msg(version: int, rms, cu, model=None) -> dict:
     return msg
 
 
+def _to_cpu_np(x):
+    import torch
+    if torch.is_tensor(x):
+        return x.detach().cpu().numpy() if x.device.type != "cpu" else x.detach().numpy()
+    return np.asarray(x)
+
+
+_NATIVE_END_MAP = {
+    1: "BallOff",
+    2: "LevelFinish",
+    3: "GameOver",
+    4: "truncated",
+    5: "camera_off_quarter",
+}
+
+
+def _normalize_episode_record(e: dict, wid, backend: str, default_copy: str, version: int) -> dict:
+    """Fill safe defaults for handle_episode() on minimal/raw NativeVecEnv episode dicts."""
+    if "ret" in e and "end" in e and "terms" in e and "sr_ms_end" in e:
+        e.setdefault("wid", wid)
+        e.setdefault("backend", backend)
+        e.setdefault("copy", default_copy)
+        e.setdefault("version_start", version)
+        e.setdefault("start_sr_ms", 0.0)
+        e.setdefault("s_start", None)
+        e.setdefault("s_end", e.get("s"))
+        return e
+    end_s = e.get("end") or _NATIVE_END_MAP.get(int(e.get("end_code", 0)), "truncated")
+    fin = bool(e.get("finish", end_s == "LevelFinish"))
+    sec_start = int(e.get("start_sector", 1) or 1)
+    sec_end = int(e.get("end_sector", e.get("sector") or sec_start) or sec_start)
+    max_sec = int(e.get("max_sector", max(sec_end, sec_start)))
+    steps = int(e.get("steps", e.get("ep_steps", 0)))
+    e.setdefault("wid", wid)
+    e.setdefault("backend", backend)
+    e.setdefault("copy", default_copy)
+    e.setdefault("kind", "tas")
+    e.setdefault("start_frame", 0)
+    e["start_sector"] = sec_start
+    e["end_sector"] = sec_end
+    e["max_sector"] = max_sec
+    e.setdefault("start_sr_ms", 0.0)
+    e["sr_ms_end"] = float(e.get("sr_ms_end", e.get("sr_ms") or 0.0))
+    e.setdefault("s_start", None)
+    e["s_end"] = e.get("s_end", e.get("s"))
+    e["end"] = end_s
+    e["finish"] = fin
+    e["success_cp"] = bool(e.get("success_cp", fin or max_sec > sec_start))
+    e["ret"] = float(e.get("ret", e.get("ep_ret", 0.0)))
+    e["steps"] = steps
+    e.setdefault("frames", steps)
+    e.setdefault("terms", {})
+    e.setdefault("jumps", 0)
+    e.setdefault("actions", [])
+    e.setdefault("version_start", version)
+    return e
+
+
+def unpack_vecenv_batch(m: dict) -> list[dict]:
+    """Expand a #231 multi-env NativeRolloutWorker batch into per-env standard chunk dicts.
+
+    Preserves zero-copy numpy views over pinned host arrays/tensors and carries SIL/anchor
+    metadata from either ``m['chunks']`` or flat ``episode_id`` / ``finished`` arrays.
+    """
+    raw_clens = m.get("chunk_lens")
+    clens = [int(x) for x in raw_clens] if raw_clens is not None else []
+    if not clens:
+        return [m]
+    raw_np = _to_cpu_np(m["raw"])
+    act_np = _to_cpu_np(m["actions"])
+    lp_np = _to_cpu_np(m["logp"])
+    val_np = _to_cpu_np(m["values"])
+    rew_np = _to_cpu_np(m["rewards"])
+    term_np = _to_cpu_np(m["terminated"]).astype(bool, copy=False)
+    trunc_np = _to_cpu_np(m["truncated"]).astype(bool, copy=False)
+    tval_np = _to_cpu_np(m["trunc_values"])
+    lv_src = m.get("last_values", m.get("last_value"))
+    lv_np = _to_cpu_np(lv_src).reshape(-1) if lv_src is not None else np.zeros(len(clens), dtype=np.float32)
+    ep_id_flat = _to_cpu_np(m["episode_id"]) if m.get("episode_id") is not None else None
+    fin_flat = _to_cpu_np(m["finished"]).astype(bool, copy=False) if m.get("finished") is not None else None
+    chunks_meta = m.get("chunks")
+    base_wid = int(m.get("wid", 0))
+    base_copy = m.get("copy") or "native"
+    wuid = m.get("worker_uid") or f"native-{base_wid}"
+    cseq = m.get("chunk_seq")
+    be = m.get("backend", "shm")
+    ver = int(m.get("version", 0))
+    ep_reason_map = {}
+    for e in m.get("episodes") or ():
+        if "env" in e and "step" in e and ("end" in e or "end_code" in e):
+            ep_reason_map[(int(e["env"]), int(e["step"]))] = e.get("end") or _NATIVE_END_MAP.get(
+                int(e.get("end_code", 0)), "truncated"
+            )
+
+    out = []
+    off = 0
+    for idx, T_c in enumerate(clens):
+        end = off + T_c
+        t_slice = term_np[off:end]
+        tr_slice = trunc_np[off:end]
+        meta = chunks_meta[idx] if (chunks_meta is not None and idx < len(chunks_meta)) else {}
+        ep_ids_i = meta.get("episode_id")
+        if ep_ids_i is None and ep_id_flat is not None:
+            ep_ids_i = ep_id_flat[off:end]
+        end_reasons_i = meta.get("end_reasons")
+        if end_reasons_i is None:
+            end_reasons_i = {}
+            for t_loc in np.flatnonzero(t_slice | tr_slice).tolist():
+                if (idx, t_loc) in ep_reason_map:
+                    end_reasons_i[t_loc] = ep_reason_map[(idx, t_loc)]
+                elif fin_flat is not None and bool(fin_flat[off + t_loc]):
+                    end_reasons_i[t_loc] = "LevelFinish"
+                elif bool(t_slice[t_loc]):
+                    end_reasons_i[t_loc] = "BallOff"
+                else:
+                    end_reasons_i[t_loc] = "truncated"
+        c_i = {
+            "obs": None,
+            "raw": raw_np[off:end],
+            "actions": act_np[off:end],
+            "logp": lp_np[off:end],
+            "values": val_np[off:end],
+            "rewards": rew_np[off:end],
+            "terminated": t_slice,
+            "truncated": tr_slice,
+            "trunc_values": tval_np[off:end],
+            "last_value": float(lv_np[idx]) if idx < len(lv_np) else 0.0,
+            "wid": int(meta.get("wid", base_wid)),
+            "copy": meta.get("copy") or f"{base_copy}-{idx:02d}",
+            "backend": be,
+            "version": ver,
+            "worker_uid": meta.get("worker_uid") or wuid,
+            "chunk_seq": meta.get("chunk_seq") if meta.get("chunk_seq") is not None else cseq,
+            "episode_id": ep_ids_i,
+            "end_reasons": end_reasons_i,
+        }
+        if meta.get("start_tags") is not None:
+            c_i["start_tags"] = meta["start_tags"]
+            c_i["start_ref"] = meta.get("start_ref")
+            c_i["past_cp"] = meta.get("past_cp")
+        if "remote" in m:
+            c_i["remote"] = m["remote"]
+        if "host" in m:
+            c_i["host"] = m["host"]
+        out.append(c_i)
+        off = end
+    return out
+
+
 class PinnedBatchBuffer:
     """Double-buffered pinned host + device staging for zero-concatenate async H2D rollout uploads."""
 
@@ -777,6 +926,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="fraction of game processes traced and kept for export spot-checks (scripts/sim2real_m2.py)")
     p.add_argument("--vecenv", action="store_true",
                    help="opt-in zero-copy SHM vecenv rollout collection (ballrain.vecenv)")
+    p.add_argument("--native-local", "--vecenv-hybrid", dest="native_local", action="store_true",
+                   help="spawn one local NativeRolloutWorker process owning --workers C++ SHM NativeVecEnv envs + "
+                        "BatchedCudaPolicy, feeding data_q alongside --remote-listen workers")
     p.add_argument("--gpusim", action="store_true",
                    help="opt-in Track B GPU-resident rollout engine (ballrain.gpusim)")
     p.add_argument("--fused-ppo", action="store_true",
@@ -934,9 +1086,9 @@ def make_env_config(a, out_root: Path, ck=None, init=None):
     cu = {"start_back": a.start_back, "step": a.cu_step, "band": a.cu_band, "recent": a.cu_recent,
           "advance_at": a.advance_at, "min_episodes": a.min_episodes, "p_level_start": a.p_level_start}
     hl = None
-    if a.backend == "headless":
+    if a.backend == "headless" or getattr(a, "native_local", False) or getattr(a, "vecenv", False):
         hl = {k: v for k, v in (("binary", a.hl_bin), ("root", a.hl_root), ("socket", a.hl_socket),
-                                ("ball_order", a.hl_ball_order)) if v}
+                                ("ball_order", a.hl_ball_order)) if v} or None
     rest_starts = parse_rest_starts(a.rest_starts)
     if getattr(a, "pool_ingest", False) and any(len(e) == 3 and isinstance(e[2], dict) and e[2].get("branch_move")
                                                for e in rest_starts or ()):
@@ -988,6 +1140,11 @@ def main(argv=None) -> int:
     a = parse(argv)
     if not 0.0 <= a.p_early_respawn <= 1.0:
         raise SystemExit(f"--p-early-respawn {a.p_early_respawn}: must be in [0, 1]")
+    use_native_worker = bool(a.native_local or a.vecenv)
+    if a.gpusim and use_native_worker:
+        raise SystemExit("cannot combine --gpusim and --native-local / --vecenv")
+    if use_native_worker and a.workers <= 0:
+        raise SystemExit("--native-local / --vecenv requires --workers > 0")
     import torch
     from ballrain import instances
     from ballrain.curriculum import CurriculumConfig, ReverseCurriculum, TasStarts
@@ -1193,9 +1350,9 @@ def main(argv=None) -> int:
         cu.outcomes.clear()
         cu.finishes.clear()
         log.msg(f"curriculum: frontier set {old} -> {cu.frontier} (--set-frontier)")
-    if a.fake:
+    if a.fake and not use_native_worker:
         names = [f"fake-{i:02d}" for i in range(a.workers)]
-    elif a.backend == "headless":
+    elif a.backend == "headless" or use_native_worker:
         names = [f"hl-{a.copy_offset + i:02d}" for i in range(a.workers)]
     else:
         names = instances.training_copy_names(a.copy_offset + a.workers)[a.copy_offset:]
@@ -1272,7 +1429,47 @@ def main(argv=None) -> int:
         if hub is not None and qs is None and with_model:
             hub.publish(msg)
 
+    native_starts_pack = (None, "")
+    if use_native_worker and not a.fake and starts is not None and (starts.dir / "raw.npz").is_file():
+        try:
+            from ballrain.pool.task import export_starts_pack
+            starts.camera()
+            sp_sha, sp_path = export_starts_pack(starts.dir, run_dir / "starts_pack")
+            native_starts_pack = (str(sp_path), sp_sha)
+        except Exception as exc:  # noqa: BLE001
+            log.msg(f"native starts pack skipped: {exc}")
+
+    def native_spec_for(restart=0):
+        s = spec_for(0, restart)
+        s.copy = f"native-{a.copy_offset:02d}"
+        if not a.fake:
+            s.env.backend = "headless"
+        aff_env = os.environ.get("BALLRAIN_AFFINITY_MASK")
+        s.extra.update({
+            "native_vecenv": True,
+            "strict_native": True,
+            "n_envs": int(a.workers),
+            "copy_names": list(names),
+            "use_shm": True,
+            "run_root": str(run_dir / "episodes" / "native"),
+            "hl_binary": a.hl_bin or os.environ.get("BALLRAIN_HL_BIN"),
+            "hl_root": a.hl_root or os.environ.get("BALLRAIN_HL_ROOT"),
+            "ball_order": a.hl_ball_order,
+            "policy_device": "cuda:0" if is_cuda else str(dev),
+            "affinity_mask": int(aff_env, 0) if aff_env else None,
+            "version": int(counters["update"]),
+            "starts_pack_path": native_starts_pack[0],
+            "starts_pack_sha256": native_starts_pack[1],
+        })
+        return s
+
     def start_worker(i, restart=0):
+        if use_native_worker:
+            s = native_spec_for(restart)
+            q = ctx.Queue()
+            p = ctx.Process(target=worker_main, args=(s, q, data_q), daemon=True, name="ballrain-native0")
+            p.start()
+            return s, q, p
         s = spec_for(i, restart)
         q = ctx.Queue()
         p = ctx.Process(target=worker_main, args=(s, q, data_q), daemon=True, name=f"ballrain-w{i}")
@@ -1348,16 +1545,16 @@ def main(argv=None) -> int:
         gpusim_env = GPUSimVecEnv(gcfg, path_dir=g_path_dir)
         log.msg(f"run {a.run}: gpusim Track B engine ({gpusim_envs} envs x {gpusim_T} steps), obs {n_obs}, "
                 f"seed {a.seed}, frontier {cu.frontier}, device {a.device}")
-    elif a.vecenv:
-        from ballrain import vecenv as _vecenv_mod
-        vec_cls = getattr(_vecenv_mod, "SHMVecEnv", getattr(_vecenv_mod, "VecEnv", None))
-        if vec_cls is None:
-            raise SystemExit("--vecenv: ballrain.vecenv has no SHMVecEnv / VecEnv class")
-        vecenv_pool = vec_cls(env_cfg, n_workers=a.workers, copy_offset=a.copy_offset, seed=a.seed,
-                              chunk=a.chunk, hidden=hidden, activation=a.activation, actor_heads=a.actor_heads,
-                              device=a.device)
-        log.msg(f"run {a.run}: vecenv SHM pool ({a.workers} workers), obs {n_obs}, seed {a.seed}, "
-                f"frontier {cu.frontier}, device {a.device}")
+    elif use_native_worker:
+        s, q, p = start_worker(0)
+        specs.append(s), ctrl_qs.append(q), procs.append(p)
+        (run_dir / "pids.json").write_text(
+            json.dumps({"learner": os.getpid(), "workers": [p.pid for p in procs],
+                        "copies": names, "native_local": True}),
+            encoding="utf-8",
+        )
+        log.msg(f"run {a.run}: native-local SHM worker ({a.workers} envs on {names[0]}..{names[-1]}), "
+                f"obs {n_obs}, seed {a.seed}, frontier {cu.frontier}, policy_device {s.extra['policy_device']}")
     else:
         for i in range(a.workers):
             s, q, p = start_worker(i)
@@ -2038,18 +2235,22 @@ def main(argv=None) -> int:
                 chunks = vec_batch.get("chunks") or []
                 n = int(len(vec_batch["actions"]))
             else:
+                idle_checks = 0
                 while n < a.batch_steps:
                     if (run_dir / "STOP").is_file():
                         stop = True
                         break
                     try:
                         tw0 = time.perf_counter()
-                        m = in_q.get(timeout=30)
+                        m = in_q.get(timeout=2.0)
                         t_wait += time.perf_counter() - tw0
+                        idle_checks = 0
                     except queue.Empty:
-                        dead = [i for i, p in enumerate(procs) if not p.is_alive()]
-                        if dead:
-                            log.msg(f"workers not alive: {dead}")
+                        idle_checks += 1
+                        if idle_checks % 15 == 0:
+                            dead = [i for i, p in enumerate(procs) if not p.is_alive()]
+                            if dead:
+                                log.msg(f"workers not alive: {dead}")
                         continue
                     if "fatal" in m and m.get("remote"):
                         if sil is not None:
@@ -2059,12 +2260,12 @@ def main(argv=None) -> int:
                     if "fatal" in m:
                         i = m["wid"]
                         if sil is not None:
-                            sil.drop_worker(i, names[i])
+                            sil.drop_worker(i, None if use_native_worker else names[i])
                         restarts[i] += 1
                         counters["worker_restarts"] += 1
                         log.msg(f"worker {i} fatal (restart {restarts[i]}): {m['fatal'][-1500:]}")
                         procs[i].join(timeout=30)
-                        if not a.fake and a.backend == "retail":
+                        if not a.fake and not use_native_worker and a.backend == "retail":
                             stop_copies([names[i]], log.msg)
                         if restarts[i] > 20:
                             raise RuntimeError(f"worker {i} keeps failing")
@@ -2076,7 +2277,7 @@ def main(argv=None) -> int:
                         log.msg(f"worker {m['wid']} error: {e[-800:]}")
                     for r in m.get("runs", []):
                         handle_run(r)
-                    if "obs" not in m:
+                    if "obs" not in m and "raw" not in m:
                         continue
                     be = m.get("backend", a.backend)
                     if m.get("pool"):  # volunteer-pool data (ballrain.pool.learner_link): its own flag and lag bound; nothing
@@ -2093,38 +2294,46 @@ def main(argv=None) -> int:
                             counters["pool_dropped_steps"] = counters.get("pool_dropped_steps", 0) + len(m["rewards"])
                             continue
                         counters["steps_pool"] = counters.get("steps_pool", 0) + len(m["rewards"])
-                        counters["frames"] += m["frames"]
+                        counters["frames"] += int(m.get("frames", 0))
                         pool_lags.append(lag)
                         chunks.append(m)
                         n += len(m["rewards"])
                         continue
-                    for e in m["episodes"]:
-                        e["wid"] = m["wid"]
-                        e["backend"] = be
+                    is_multi_env = "chunk_lens" in m
+                    for e in m.get("episodes") or ():
+                        if m.get("remote"):
+                            e["wid"] = m["wid"]
+                            e["backend"] = be
+                        else:
+                            _normalize_episode_record(e, m.get("wid", 0), be, m.get("copy", ""), m.get("version", 0))
                         handle_episode(e)
-                    counters[f"steps_{be}"] = counters.get(f"steps_{be}", 0) + len(m["rewards"])
+                    n_m = len(m["rewards"])
+                    counters[f"steps_{be}"] = counters.get(f"steps_{be}", 0) + n_m
                     if m.get("remote"):
                         remote_last[0] = time.time()
                         remote_chunks[0] += 1
-                    counters["frames"] += m["frames"]
-                    reset_frac.append(m["t_reset"] / max(m["t_chunk"], 1e-9))
+                    counters["frames"] += int(m.get("frames", 0))
+                    reset_frac.append(m.get("t_reset", 0.0) / max(m.get("t_chunk", 1e-9), 1e-9))
                     if m["raw"].shape[1] != n_obs:  # a worker still on an older observation layout (remote, before its restart)
                         if sil is not None:
-                            sil.drop_worker(m.get("wid"), m.get("copy"))
+                            sil.drop_worker(m.get("wid"), None if is_multi_env else m.get("copy"))
                         counters["dropped_chunks"] += 1
                         continue
                     if counters["update"] - m["version"] > (a.max_stale_remote if m.get("remote") else a.max_stale):
                         # by source and lag (versions behind), for the log line: are drops a backlog or late arrivals?
                         if sil is not None:
-                            sil.drop_worker(m.get("wid"), m.get("copy"))
+                            sil.drop_worker(m.get("wid"), None if is_multi_env else m.get("copy"))
                         dk = f"{'remote' if m.get('remote') else 'local'}:{min(counters['update'] - m['version'], 9)}"
                         drop_hist[dk] = drop_hist.get(dk, 0) + 1
                         counters["dropped_chunks"] += 1
                         counters[f"dropped_{be}"] = counters.get(f"dropped_{be}", 0) + 1
-                        counters[f"dropped_steps_{be}"] = counters.get(f"dropped_steps_{be}", 0) + len(m["rewards"])
+                        counters[f"dropped_steps_{be}"] = counters.get(f"dropped_steps_{be}", 0) + n_m
                         continue
-                    chunks.append(m)
-                    n += len(m["rewards"])
+                    if is_multi_env:
+                        chunks.extend(unpack_vecenv_batch(m))
+                    else:
+                        chunks.append(m)
+                    n += n_m
             if stop or n == 0 or (gpu_rollout is None and vec_batch is None and not chunks):
                 break
             collect_times.append(time.perf_counter() - tc)
@@ -2655,7 +2864,7 @@ def main(argv=None) -> int:
             p.join(timeout=10)
             if p.is_alive():
                 p.terminate()
-        if not a.fake and a.backend == "retail":
+        if not a.fake and not use_native_worker and a.backend == "retail":
             st = stop_copies(names, log.msg)
             if st:
                 log.msg(f"stopped leftover game processes: {st}")
