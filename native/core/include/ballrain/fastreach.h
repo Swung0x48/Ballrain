@@ -46,6 +46,9 @@ public:
 // out: N_FEATURES raw values; dbg (N_DBG) and pdd (8 x N_PDD), when not null, the kernel's debug arrays (validation).
 void perceive(const Fields &fields, Workspace &ws, const std::vector<double> &uzones, int ball_type, int quarter,
               const double pos[3], const double vel[3], double *out, double *dbg = nullptr, double *pdd = nullptr);
+void perceive(const Fields &fields, Workspace &ws, const std::vector<double> &uzones, int ball_type, int quarter,
+              const double pos[3], const double vel[3], double *out, double *dbg, double *pdd,
+              const std::vector<double> *fans_override);
 
 int n_dbg();  // len(DBG_NAMES)
 int n_pdd();  // len(PER_DIR_DBG)

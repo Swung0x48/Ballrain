@@ -216,6 +216,31 @@ bool LevelData::physical_position(const std::string &nm, double out[3]) const {
     return true;
 }
 
+bool LevelData::mesh_world_bbox(uint32_t ck, double lo[3], double hi[3]) const {
+    std::vector<const Mesh *> ms;
+    for (auto &kv : phys_meshes)
+        if (kv.first.first == ck) ms.push_back(&kv.second.second);
+    if (ms.empty())
+        for (auto *e : meshes_of(ck)) ms.push_back(&e->mesh);
+    bool any = false;
+    for (auto *m : ms) {
+        size_t nv = m->vertices.size() / 3;
+        if (!nv) continue;
+        const float *M = m->matrix;
+        for (size_t i = 0; i < nv; ++i) {
+            const float *v = &m->vertices[3 * i];
+            for (int c = 0; c < 3; ++c) {
+                double w = double(v[0]) * M[0 * 4 + c] + double(v[1]) * M[1 * 4 + c] + double(v[2]) * M[2 * 4 + c] +
+                           double(M[3 * 4 + c]);
+                if (!any) lo[c] = hi[c] = w;
+                else lo[c] = std::min(lo[c], w), hi[c] = std::max(hi[c], w);
+            }
+            any = true;
+        }
+    }
+    return any;
+}
+
 // ---------------------------------------------------------------------------------------------- GameTracker
 
 static std::atomic<uint64_t> g_tracker_serial{0};
@@ -287,6 +312,21 @@ void GameTracker::update(Observation o) {
         }
     }
     obs = std::move(o);
+    if (obs && obs->has_event(Ev::LevelFinish)) {
+        bool hook_ok = obs->sren && obs->sren->level_finished && obs->sren->hs.hs_valid == 1;
+        uint32_t post = obs->sren_ext ? obs->sren_ext->post_frames : 0;
+        if (post == 0 || !hook_ok) {
+            points_at_finish = points();
+            lives_at_finish = lives();
+            life_bonus_at_finish = life_bonus();
+            followers_at_finish = obs->sren_ext ? int(obs->sren_ext->followers_end) : followers();
+        } else {
+            points_at_finish = int(int32_t(obs->sren->hs.energy[0]));
+            lives_at_finish = int(int32_t(obs->sren->hs.energy[1]));
+            life_bonus_at_finish = int(int32_t(obs->sren->hs.energy[5]));
+            followers_at_finish = obs->sren_ext ? int(obs->sren_ext->followers_at_finish) : followers();
+        }
+    }
 }
 
 int GameTracker::points() const { return int(arrays.get_int("Energy", 0, 0, 0)); }

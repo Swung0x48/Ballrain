@@ -12,6 +12,7 @@ project(ballrain_native VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
@@ -70,7 +71,8 @@ endif()
 
 add_library(ballrain_core STATIC
     core/src/util.cpp core/src/json.cpp core/src/sha256.cpp core/src/npz.cpp core/src/wire.cpp core/src/state.cpp
-    core/src/geometry.cpp core/src/path.cpp core/src/branch.cpp core/src/features.cpp core/src/policy.cpp core/src/graph.cpp core/src/ingest.cpp core/src/stream.cpp
+    core/src/geometry.cpp core/src/path.cpp core/src/branch.cpp core/src/pickups.cpp core/src/features.cpp
+    core/src/policy.cpp core/src/graph.cpp core/src/ingest.cpp core/src/stream.cpp
     core/src/engine_chain.cpp core/src/chunk.cpp core/src/starts.cpp core/src/reward.cpp core/src/fastreach.cpp
     core/src/reach_block.cpp)
 target_include_directories(ballrain_core PUBLIC core/include)
@@ -81,7 +83,8 @@ if(WIN32)
 else()
     set(BALLRAIN_PLATFORM_SRC platform/platform_posix.cpp)
 endif()
-add_library(ballrain_engine STATIC core/src/session.cpp core/src/env.cpp core/src/task_runner.cpp core/src/pool_client.cpp
+add_library(ballrain_engine STATIC core/src/session.cpp core/src/shm_channel.cpp core/src/env.cpp
+    core/src/vecenv_pool.cpp core/src/task_runner.cpp core/src/pool_client.cpp
     core/src/pool_task.cpp core/src/controller.cpp core/src/update.cpp core/src/diagnostics.cpp
     core/src/feature_module.cpp ${BALLRAIN_PLATFORM_SRC})
 target_compile_definitions(ballrain_engine PRIVATE BALLRAIN_MODULE_PUBKEY="${BALLRAIN_MODULE_PUBKEY}")
@@ -113,6 +116,18 @@ elseif(NOT ANDROID)
         message(WARNING "libcurl not found: this build cannot reach an https gateway")
     endif()
 endif()
+
+add_library(ballrain_vecenv SHARED core/src/c_api.cpp)
+target_link_libraries(ballrain_vecenv PRIVATE ballrain_engine)
+target_compile_definitions(ballrain_vecenv PRIVATE BALLRAIN_BUILD_DLL)
+if(WIN32)
+    target_compile_definitions(ballrain_vecenv PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+elseif(UNIX AND NOT APPLE)
+    target_link_libraries(ballrain_vecenv PRIVATE rt)
+endif()
+set_target_properties(ballrain_vecenv PROPERTIES PREFIX ""
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 if(BALLRAIN_APPS)
     add_executable(nc_golden apps/nc_golden.cpp)

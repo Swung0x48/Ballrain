@@ -10,7 +10,13 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <sched.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <dirent.h>
@@ -579,6 +585,120 @@ HttpResponse http_request(const std::string &method, const std::string &url,
     if (b.size() > max_body) throw Error("http: response too large");
     out.body = b;
     return out;
+}
+
+class PosixSharedMemory : public SharedMemory {
+public:
+    PosixSharedMemory(int fd, void *ptr, size_t sz, std::string nm, bool unlink_on_close)
+        : fd_(fd), ptr_(ptr), size_(sz), name_(std::move(nm)), unlink_(unlink_on_close) {}
+    ~PosixSharedMemory() override {
+        if (ptr_ && ptr_ != MAP_FAILED) munmap(ptr_, size_);
+        if (fd_ >= 0) ::close(fd_);
+        if (unlink_ && !name_.empty()) shm_unlink(name_.c_str());
+    }
+    void *data() const override { return ptr_; }
+    size_t size() const override { return size_; }
+    const std::string &name() const override { return name_; }
+
+private:
+    int fd_ = -1;
+    void *ptr_ = nullptr;
+    size_t size_ = 0;
+    std::string name_;
+    bool unlink_ = false;
+};
+
+static std::string posix_shm_name(const std::string &name) {
+    if (!name.empty() && name[0] == '/') return name;
+    return "/" + name;
+}
+
+std::unique_ptr<SharedMemory> SharedMemory::create(const std::string &name, size_t size) {
+    std::string pn = posix_shm_name(name);
+    int fd = shm_open(pn.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) throw Error("shm_open create failed for " + pn);
+    if (ftruncate(fd, off_t(size)) != 0) {
+        ::close(fd);
+        shm_unlink(pn.c_str());
+        throw Error("ftruncate failed for " + pn);
+    }
+    void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        ::close(fd);
+        shm_unlink(pn.c_str());
+        throw Error("mmap failed for " + pn);
+    }
+    return std::make_unique<PosixSharedMemory>(fd, p, size, pn, true);
+}
+
+std::unique_ptr<SharedMemory> SharedMemory::open(const std::string &name, size_t size) {
+    std::string pn = posix_shm_name(name);
+    int fd = shm_open(pn.c_str(), O_RDWR, 0600);
+    if (fd < 0) throw Error("shm_open open failed for " + pn);
+    void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        ::close(fd);
+        throw Error("mmap failed for " + pn);
+    }
+    return std::make_unique<PosixSharedMemory>(fd, p, size, pn, false);
+}
+
+class PosixNoopEvent : public NamedEvent {
+public:
+    void set() override {}
+    bool wait(double timeout_s) override {
+        if (timeout_s > 0) std::this_thread::sleep_for(std::chrono::duration<double>(std::min(timeout_s, 0.001)));
+        return false;
+    }
+};
+
+std::unique_ptr<NamedEvent> NamedEvent::create(const std::string &) { return std::make_unique<PosixNoopEvent>(); }
+std::unique_ptr<NamedEvent> NamedEvent::open(const std::string &) { return std::make_unique<PosixNoopEvent>(); }
+
+void set_current_thread_affinity(uint64_t mask) {
+#ifdef __linux__
+    if (mask != 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int i = 0; i < 64; ++i)
+            if ((mask >> i) & 1ull) CPU_SET(i, &set);
+        sched_setaffinity(0, sizeof(set), &set);
+    }
+#else
+    (void)mask;
+#endif
+}
+
+void cpu_pause() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
+void futex_wait(void *addr, uint32_t expected, double timeout_s) {
+#ifdef __linux__
+    timespec ts{};
+    timespec *pt = nullptr;
+    if (timeout_s >= 0) {
+        ts.tv_sec = time_t(timeout_s);
+        ts.tv_nsec = long((timeout_s - double(ts.tv_sec)) * 1e9);
+        pt = &ts;
+    }
+    syscall(SYS_futex, addr, FUTEX_WAIT, expected, pt, nullptr, 0);
+#else
+    (void)addr; (void)expected;
+    if (timeout_s > 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
+#endif
+}
+
+void futex_wake(void *addr, int count) {
+#ifdef __linux__
+    syscall(SYS_futex, addr, FUTEX_WAKE, count, nullptr, nullptr, 0);
+#else
+    (void)addr; (void)count;
+#endif
 }
 
 }  // namespace platform

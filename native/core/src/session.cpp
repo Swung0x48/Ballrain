@@ -6,6 +6,7 @@
 
 #include "platform.h"
 #include "ballrain/json.h"
+#include "ballrain/shm_channel.h"
 
 namespace ballrain {
 
@@ -188,6 +189,19 @@ Session::~Session() { close(true); }
 
 int Session::pid() const { return proc_ ? proc_->pid() : 0; }
 
+const ChanHeader &Session::chan_header() const {
+    return shm_chan_ ? shm_chan_->header() : chan_->header();
+}
+
+Bytes Session::send_action(const Action &a) {
+    return shm_chan_ ? shm_chan_->send_action(a) : chan_->send_action(a);
+}
+
+void Session::close_chan() {
+    if (shm_chan_) shm_chan_->close(), shm_chan_.reset();
+    if (chan_) chan_->close(), chan_.reset();
+}
+
 const Observation &Session::start() {
     if (!platform::make_dirs(cfg_.out_dir)) throw Error("cannot create " + cfg_.out_dir);
     std::string d = platform::absolute_path(cfg_.out_dir);
@@ -197,16 +211,26 @@ const Observation &Session::start() {
     }
     if (eng_.binary.empty() || !file_exists(eng_.binary)) throw Error("headless binary not found: " + eng_.binary);
     if (eng_.root.empty() || !file_exists(eng_.root + "/base.cmo")) throw Error("no base.cmo in the game root " + eng_.root);
-    chan_ = std::make_unique<SocketChannel>();
+    std::string chan_name;
+    if (cfg_.shm_map && cfg_.shm_slot >= 0) {
+        shm_chan_ = std::make_unique<ShmSlotChannel>(cfg_.shm_map, static_cast<uint32_t>(cfg_.shm_slot));
+        chan_name = shm_chan_->name();
+    } else {
+        chan_ = std::make_unique<SocketChannel>();
+        chan_name = chan_->name();
+    }
     platform::Process::Spec spec;
     spec.argv = engine_argv(eng_);
-    spec.env = engine_env(cfg_, eng_, chan_->name());
+    spec.env = engine_env(cfg_, eng_, chan_name);
     if (eng_.log) spec.stderr_path = d + "/headless.log";
     spec.background = eng_.background;
+    spec.affinity_mask = cfg_.affinity_mask;
     try {
         timing.launch = platform::monotonic_s();
         proc_ = platform::Process::spawn(spec);
-        hello_ = chan_->wait_hello(cfg_.hello_timeout_s, [this] { return proc_->running(); });
+        auto alive = [this] { return proc_->running(); };
+        hello_ = shm_chan_ ? shm_chan_->wait_hello(cfg_.hello_timeout_s, alive)
+                           : chan_->wait_hello(cfg_.hello_timeout_s, alive);
         timing.hello = platform::monotonic_s();
         if (rec_) rec_->put(K_HELLO, hello_.mod_version);
         if (hello_.mod_version.find("headless") == std::string::npos)
@@ -222,22 +246,45 @@ const Observation &Session::start() {
 }
 
 const Observation *Session::next_obs() {
+    auto alive = [this] { return !proc_ || proc_->running(); };
     for (;;) {
-        auto data = chan_->wait_obs(cfg_.obs_timeout_s);
-        if (!data) {
-            ing_->mark_ended(chan_->header());
-            if (chan_->header().mod_state == ModState::ERROR)
-                throw Error("engine error (last_error " + std::to_string(chan_->header().last_error) + ")");
-            return nullptr;
+        bool prefix = false;
+        if (shm_chan_) {
+            const char *ptr = nullptr;
+            size_t len = 0;
+            if (!shm_chan_->wait_obs_view(cfg_.obs_timeout_s, ptr, len, alive)) {
+                ing_->mark_ended(shm_chan_->header());
+                if (shm_chan_->header().mod_state == ModState::ERROR)
+                    throw Error("engine error (last_error " + std::to_string(shm_chan_->header().last_error) + ")");
+                return nullptr;
+            }
+            if (len < 24) {
+                shm_chan_->ack_obs();
+                throw Error("short shm observation packet");
+            }
+            if (rec_) rec_->put(K_OBS, Bytes(ptr, len));
+            if (ing_->digest) ing_->digest->obs(ptr + 24, len - 24);
+            Observation o = parse_observation(ptr + 24, len - 24);
+            prefix = (o.flags & OBS_PREFIX) && !o.final();
+            shm_chan_->ack_obs();
+            ing_->ingest(std::move(o), shm_chan_->header());
+        } else {
+            auto data = chan_->wait_obs(cfg_.obs_timeout_s);
+            if (!data) {
+                ing_->mark_ended(chan_->header());
+                if (chan_->header().mod_state == ModState::ERROR)
+                    throw Error("engine error (last_error " + std::to_string(chan_->header().last_error) + ")");
+                return nullptr;
+            }
+            if (rec_) rec_->put(K_OBS, *data);
+            if (ing_->digest) ing_->digest->obs(data->data() + 24, data->size() - 24);
+            Observation o = parse_observation(data->data() + 24, data->size() - 24);
+            prefix = (o.flags & OBS_PREFIX) && !o.final();
+            ing_->ingest(std::move(o), chan_->header());
         }
-        if (rec_) rec_->put(K_OBS, *data);
-        if (ing_->digest) ing_->digest->obs(data->data() + 24, data->size() - 24);
-        Observation o = parse_observation(data->data() + 24, data->size() - 24);
-        bool prefix = (o.flags & OBS_PREFIX) && !o.final();
-        ing_->ingest(std::move(o), chan_->header());
         if (prefix && !ing_->ended) {
             Action ack;
-            Bytes b = chan_->send_action(ack);
+            Bytes b = send_action(ack);
             if (rec_) rec_->put(K_ACT, b);
             continue;
         }
@@ -247,15 +294,15 @@ const Observation *Session::next_obs() {
 
 const Observation *Session::step(const Action &a) {
     if (ing_->ended) throw Error("session has ended");
-    Bytes b = chan_->send_action(a);
+    Bytes b = send_action(a);
     if (rec_) rec_->put(K_ACT, b);
     try {
         return next_obs();
     } catch (const PeerGone &) {
-        ing_->mark_ended(chan_->header());
+        ing_->mark_ended(chan_header());
         throw;
     } catch (const Timeout &) {
-        ing_->mark_ended(chan_->header());
+        ing_->mark_ended(chan_header());
         throw;
     }
 }
@@ -289,12 +336,12 @@ const Observation *Session::run_until(uint32_t keys, uint64_t mask, float delta,
 }
 
 void Session::stop(double wait_s) {
-    if (!chan_) return;
+    if (!chan_ && !shm_chan_) return;
     if (!ing_->ended) {
         try {
             Action a;
             a.flags = ACT_STOP;
-            Bytes b = chan_->send_action(a);
+            Bytes b = send_action(a);
             if (rec_) rec_->put(K_ACT, b);
             const Observation *o = nullptr;
             try {
@@ -302,7 +349,7 @@ void Session::stop(double wait_s) {
             } catch (const Timeout &) {
             } catch (const PeerGone &) {
             }
-            if (o && !ing_->ended) ing_->mark_ended(chan_->header());
+            if (o && !ing_->ended) ing_->mark_ended(chan_header());
         } catch (const PeerGone &) {
         }
         ing_->ended = true;
@@ -322,7 +369,7 @@ void Session::finish_process(double wait_s) {
 
 void Session::close(bool kill) {
     if (proc_) finish_process(kill ? 0.0 : 30.0);
-    if (chan_) chan_->close(), chan_.reset();
+    close_chan();
 }
 
 }  // namespace ballrain

@@ -11,6 +11,7 @@
 #include "ballrain/branch.h"
 #include "ballrain/features.h"
 #include "ballrain/json.h"
+#include "ballrain/pickups.h"
 #include "ballrain/reward.h"
 #include "ballrain/session.h"
 #include "ballrain/starts.h"
@@ -47,6 +48,19 @@ struct EnvConfig {
     std::vector<std::pair<int64_t, int64_t>> exclude_starts;  // record frames [lo, hi) never used as start states
     double rest_speed = 0.5;       // at-rest starts: braked until the horizontal speed is below this
     int64_t rest_max_frames = 600;  // the brake's (and by default the drive's) frame limit
+
+    // Native VecEnv / SHM / Track A extensions (optional, backwards-compatible defaults)
+    std::shared_ptr<ShmMapping> shm_map;
+    int shm_slot = -1;
+    uint64_t affinity_mask = 0;
+    bool own_camera = false;
+    int own_cam_quarter = 0;
+    bool collect_invisible = false;
+    std::string pickups_dir;
+    ZoneWallConfig zone_wall;
+    int64_t stall_hard_limit = 0;  // 0 = disabled
+    int64_t stall_window = 0;
+    double stall_progress = 1.0;
 
     // The manifest's "env" block (ballrain/pool/weights.py ENV_FIELDS). Refuses what this port does not support
     // (camera / Esc / collect actions, HS mode).
@@ -131,6 +145,7 @@ public:
     bool after_death() const { return after_death_; }
     const StartInfo &start_info() const { return start_; }
     int64_t ep_frames() const { return ep_frames_; }
+    int64_t ep_steps() const { return ep_steps_; }
     Reward &reward() { return reward_; }
     const EnvConfig &config() const { return cfg_; }
     // pool tasks: the digest every session of this env feeds (reset at each launch)
@@ -139,8 +154,11 @@ public:
     // A new process (or, after a death in a per-life run, the respawn in the same one). relaunch=false: when the
     // process ended (e.g. GameOver during the respawn), returns nullopt instead of starting another.
     std::optional<std::vector<float>> reset(bool relaunch = true, StepInfo *info = nullptr);
+    bool reset_into(float *obs_out, bool relaunch = true, StepInfo *info = nullptr);
     // info.reward: the env's reward of this step (rewards.Reward + the camera-guard penalty)
     std::vector<float> step(int action, bool &terminated, bool &truncated, StepInfo &info, double *reward = nullptr);
+    void step_into(int action, float *obs_out, bool &terminated, bool &truncated, StepInfo &info,
+                   double *reward = nullptr);
     void close();
 
     uint64_t processes = 0;
@@ -163,6 +181,7 @@ private:
     void intro();
     void finish_process();
     std::vector<float> features(StepInfo *info);
+    void features_into(float *obs_out, StepInfo *info);
     std::optional<int> cam_quarter() const;
     double camera_dev() const;
     bool camera_off_quarter() const;
@@ -192,6 +211,10 @@ private:
     int64_t start_frame_;
     std::optional<RestStart> rest_;
     Reward reward_;
+    std::shared_ptr<PickupState> pickups_;
+    ZoneWallTracker zone_wall_;
+    StallTracker stall_;
+    std::optional<double> prev_s_;
     StartInfo start_;
     EngineDigest *digest_ = nullptr;
 };

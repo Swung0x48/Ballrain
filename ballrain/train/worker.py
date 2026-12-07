@@ -1239,7 +1239,122 @@ class Worker:
         self.data_q.put({"wid": sp.wid, "closed": True, "runs": self.pending_runs, "errors": self.errors})
 
 
+class NativeRolloutWorker:
+    """Multi-env C++ SHM + BatchedCudaPolicy rollout collector emitting #231 pinned batch schema."""
+
+    def __init__(self, spec: WorkerSpec, ctrl_q, data_q):
+        from .ppo import ActorCritic
+        from ..vecenv import BatchedCudaPolicy, NativeVecEnv
+
+        self.spec = spec
+        self.ctrl_q = ctrl_q
+        self.data_q = data_q
+        self.version = 0
+        self.temperature = 1.0
+        self.stop = False
+        self._chunk_seq = 0
+        self.env = None
+
+        n_envs = int(spec.extra.get("n_envs", 8))
+        copies = spec.extra.get("copies")
+        affinity_mask = spec.extra.get("affinity_mask")
+        use_shm = bool(spec.extra.get("use_shm", True))
+        device = spec.extra.get("policy_device") or os.environ.get("BALLRAIN_POLICY_DEVICE")
+
+        self.venv = NativeVecEnv(
+            spec.env,
+            n=n_envs,
+            copies=copies,
+            use_shm=use_shm,
+            seed=spec.seed,
+            run_root=spec.extra.get("run_root"),
+            hl_binary=spec.extra.get("hl_binary"),
+            hl_root=spec.extra.get("hl_root"),
+            affinity_mask=affinity_mask,
+            starts_pack_path=spec.extra.get("starts_pack_path"),
+            starts_pack_sha256=spec.extra.get("starts_pack_sha256", ""),
+            start_frames=spec.extra.get("start_frames"),
+            reward_config=getattr(spec, "reward", None) or getattr(spec.env, "reward", None),
+            zone_wall=spec.extra.get("zone_wall"),
+            stall_hard_limit=int(spec.extra.get("stall_hard_limit", 0)),
+            stall_window=int(spec.extra.get("stall_window", 0)),
+            stall_progress=float(spec.extra.get("stall_progress", 1.0)),
+            conformal_geo=spec.extra.get("conformal_geo"),
+        )
+        n_obs = self.venv.obs_size
+        model = ActorCritic(n_obs, self.venv.single_action_space.n, spec.hidden, spec.activation, spec.actor_heads)
+        self.policy = BatchedCudaPolicy(model, device=device)
+
+    def _drain(self):
+        while not self.ctrl_q.empty():
+            m = self.ctrl_q.get_nowait()
+            kind = m.get("type")
+            if kind == "stop":
+                self.stop = True
+            elif kind == "weights":
+                self.policy.load_state_dict(m["state_dict"])
+                if m.get("rms") is not None:
+                    self.policy.set_rms(m["rms"])
+                self.version = int(m.get("version", self.version))
+                self.temperature = float(m.get("temperature", self.temperature))
+            elif kind == "starts":
+                if m.get("start_frames") is not None:
+                    self.venv.set_start_frames(list(m["start_frames"]))
+
+    def run(self):
+        from ..vecenv import collect_rollout
+
+        sp = self.spec
+        T = int(sp.chunk)
+        obs_cur = None
+        try:
+            obs_cur, _ = self.venv.reset_into()
+            obs_cur = obs_cur.copy()
+            while not self.stop:
+                self._drain()
+                if self.stop:
+                    break
+                t0 = time.perf_counter()
+                batch, obs_cur = collect_rollout(
+                    self.venv, self.policy, T, obs0=obs_cur, temperature=self.temperature,
+                )
+                self._chunk_seq += 1
+                batch.update(
+                    wid=sp.wid,
+                    copy=sp.copy,
+                    version=self.version,
+                    backend=self.venv.backend,
+                    chunk_seq=self._chunk_seq,
+                    t_chunk=time.perf_counter() - t0,
+                    t_reset=0.0,
+                    errors=[],
+                )
+                self.data_q.put(batch)
+                self._drain()
+        finally:
+            self.venv.close()
+        self.data_q.put({"wid": sp.wid, "closed": True, "runs": [], "errors": []})
+
+
 def worker_main(spec: WorkerSpec, ctrl_q, data_q):
+    use_native = bool(spec.extra.get("native_vecenv") or os.environ.get("BALLRAIN_NATIVE_VECENV") == "1")
+    if use_native:
+        from ..vecenv import native_available
+        if native_available():
+            nw = None
+            try:
+                nw = NativeRolloutWorker(spec, ctrl_q, data_q)
+                nw.run()
+                return
+            except BaseException as e:  # noqa: BLE001
+                data_q.put({"wid": spec.wid, "fatal": f"{type(e).__name__}: {e}\n{traceback.format_exc()}"})
+                if nw is not None and getattr(nw, "venv", None) is not None:
+                    try:
+                        nw.venv.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+
     w = None
     try:
         w = Worker(spec, ctrl_q, data_q)

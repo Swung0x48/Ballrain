@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <chrono>
@@ -297,6 +298,7 @@ public:
         if (err != nul_out && err != INVALID_HANDLE_VALUE) CloseHandle(err);
         if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
         if (!ok) throw Error("CreateProcess failed (" + std::to_string(e) + ") for " + spec.argv[0]);
+        if (spec.affinity_mask != 0) SetProcessAffinityMask(pi.hProcess, DWORD_PTR(spec.affinity_mask));
         if (spec.background) {  // created suspended: in the job before it runs a single instruction
             HANDLE job = client_job();
             if (!job || !AssignProcessToJobObject(job, pi.hProcess)) {
@@ -574,6 +576,107 @@ HttpResponse http_request(const std::string &method, const std::string &url,
     }
     return r;
 }
+
+class WinSharedMemory : public SharedMemory {
+public:
+    WinSharedMemory(HANDLE map, void *ptr, size_t sz, std::string nm)
+        : map_(map), ptr_(ptr), size_(sz), name_(std::move(nm)) {}
+    ~WinSharedMemory() override {
+        if (ptr_) UnmapViewOfFile(ptr_);
+        if (map_) CloseHandle(map_);
+    }
+    void *data() const override { return ptr_; }
+    size_t size() const override { return size_; }
+    const std::string &name() const override { return name_; }
+
+private:
+    HANDLE map_ = nullptr;
+    void *ptr_ = nullptr;
+    size_t size_ = 0;
+    std::string name_;
+};
+
+std::unique_ptr<SharedMemory> SharedMemory::create(const std::string &name, size_t size) {
+    DWORD hi = DWORD(uint64_t(size) >> 32), lo = DWORD(uint64_t(size) & 0xFFFFFFFFu);
+    std::wstring wn = widen(name);
+    SetLastError(0);
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, hi, lo, wn.c_str());
+    if (!h) throw Error("CreateFileMapping failed (" + std::to_string(GetLastError()) + ") for " + name);
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        throw Error("SharedMemory already exists: " + name);
+    }
+    void *p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    if (!p) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        throw Error("MapViewOfFile failed (" + std::to_string(e) + ") for " + name);
+    }
+    return std::make_unique<WinSharedMemory>(h, p, size, name);
+}
+
+std::unique_ptr<SharedMemory> SharedMemory::open(const std::string &name, size_t size) {
+    std::wstring wn = widen(name);
+    HANDLE h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, wn.c_str());
+    if (!h) throw Error("OpenFileMapping failed (" + std::to_string(GetLastError()) + ") for " + name);
+    void *p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    if (!p) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        throw Error("MapViewOfFile failed (" + std::to_string(e) + ") for " + name);
+    }
+    return std::make_unique<WinSharedMemory>(h, p, size, name);
+}
+
+class WinNamedEvent : public NamedEvent {
+public:
+    explicit WinNamedEvent(HANDLE h) : h_(h) {}
+    ~WinNamedEvent() override {
+        if (h_) CloseHandle(h_);
+    }
+    void set() override { SetEvent(h_); }
+    bool wait(double timeout_s) override {
+        DWORD ms = timeout_s < 0 ? INFINITE : DWORD(std::min(timeout_s * 1000.0, 4.0e9));
+        return WaitForSingleObject(h_, ms) == WAIT_OBJECT_0;
+    }
+
+private:
+    HANDLE h_ = nullptr;
+};
+
+std::unique_ptr<NamedEvent> NamedEvent::create(const std::string &name) {
+    std::wstring wn = widen(name);
+    SetLastError(0);
+    HANDLE h = CreateEventW(nullptr, FALSE, FALSE, wn.c_str());
+    if (!h) throw Error("CreateEvent failed (" + std::to_string(GetLastError()) + ") for " + name);
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        throw Error("NamedEvent already exists: " + name);
+    }
+    return std::make_unique<WinNamedEvent>(h);
+}
+
+std::unique_ptr<NamedEvent> NamedEvent::open(const std::string &name) {
+    std::wstring wn = widen(name);
+    HANDLE h = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, wn.c_str());
+    if (!h) throw Error("OpenEvent failed (" + std::to_string(GetLastError()) + ") for " + name);
+    return std::make_unique<WinNamedEvent>(h);
+}
+
+void set_current_thread_affinity(uint64_t mask) {
+    if (mask != 0) SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(mask));
+}
+
+void cpu_pause() {
+#if defined(_M_X64) || defined(_M_IX86)
+    _mm_pause();
+#else
+    YieldProcessor();
+#endif
+}
+
+void futex_wait(void *, uint32_t, double) {}
+void futex_wake(void *, int) {}
 
 }  // namespace platform
 }  // namespace ballrain

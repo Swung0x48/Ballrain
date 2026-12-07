@@ -119,6 +119,10 @@ void rd_fric(Reader &r, FricItem &f) {
     r.arr(f.lt_point, 3);
     f.lt_valid = r.u8();
 }
+void rd_frcp(Reader &r, FrcpItem &f) {
+    f.partner = r.u32();
+    f.pressure = r.f32();
+}
 void rd_mind(Reader &r, MindItem &m) {
     m.partner = r.u32();
     m.self_status = r.u8(), m.partner_status = r.u8();
@@ -237,6 +241,8 @@ Observation parse_observation(const char *data, size_t n) {
             if (s.n < 30) throw ProtocolError("GLCT: short payload");
         } else if (t == "FRIC") {
             o.fric = rd_list<FricItem>(s, 53, false, rd_fric);
+        } else if (t == "FRCP") {
+            o.frcp = rd_list<FrcpItem>(s, 8, false, rd_frcp);
         } else if (t == "MIND") {
             o.mind = rd_list<MindItem>(s, 112, false, rd_mind);
         } else if (t == "BODY") {
