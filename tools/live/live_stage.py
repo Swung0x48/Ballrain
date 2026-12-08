@@ -665,6 +665,33 @@ class LivePanelRenderer:
         d.text((GAME_W // 2, H - 270), footer, font=self.f[19], fill=CYAN, anchor="mm")
         return pygame.image.frombuffer(im.tobytes(), (GAME_W, H), "RGB")
 
+    def render_game_watermark(self, text: str = "Ballrain 训练回放") -> pygame.Surface:
+        font = self.fb[22]
+        dummy = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+        dd = ImageDraw.Draw(dummy)
+        bbox = dd.textbbox((0, 0), text, font=font)
+        tw = int(math.ceil(bbox[2] - bbox[0]))
+        th = int(math.ceil(bbox[3] - bbox[1]))
+        pad_x, pad_y, gap, r_dot = 14, 9, 10, 4
+        w = pad_x * 2 + r_dot * 2 + gap + tw
+        h = max(36, pad_y * 2 + th)
+        im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        d.rounded_rectangle(
+            [0, 0, w - 1, h - 1],
+            radius=10,
+            fill=(11, 13, 20, 155),
+            outline=(245, 179, 66, 95),
+            width=1,
+        )
+        cx = pad_x + r_dot
+        cy = h // 2
+        d.ellipse([cx - r_dot, cy - r_dot, cx + r_dot, cy + r_dot], fill=(245, 179, 66, 220))
+        tx = pad_x + r_dot * 2 + gap
+        d.text((tx + 1, cy + 1), text, font=font, fill=(0, 0, 0, 165), anchor="lm")
+        d.text((tx, cy), text, font=font, fill=(238, 234, 222, 230), anchor="lm")
+        return pygame.image.frombuffer(im.tobytes(), (w, h), "RGBA").convert_alpha()
+
 
 def _load_json(path: Path, default):
     if path.is_file():
@@ -814,6 +841,8 @@ def main() -> int:
     screen = pygame.display.set_mode((W, H))
     clock = pygame.time.Clock()
     panel_r = LivePanelRenderer()
+    game_watermark = panel_r.render_game_watermark("Ballrain 训练回放")
+    wm_pos = (20, H - game_watermark.get_height() - 20)
 
     def pump_events() -> bool:
         for ev in pygame.event.get():
@@ -949,6 +978,8 @@ def main() -> int:
                         last_panel_t = now
 
                 screen.blit(last_game_surf, (0, 0))
+                if last_seq >= 0:
+                    screen.blit(game_watermark, wm_pos)
                 if last_seq < 0:
                     _draw_spinner(screen, GAME_W // 2, H - 355, radius=26)
                 screen.blit(pan_surf, (GAME_W, 0))
