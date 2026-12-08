@@ -274,7 +274,7 @@ class LivePanelRenderer:
         if not Path(font_mono_bold).is_file():
             font_mono_bold = font_bold
         self.f = {s: ImageFont.truetype(font_reg, s) for s in (11, 12, 13, 15, 17, 19, 22)}
-        self.fb = {s: ImageFont.truetype(font_bold, s) for s in (12, 13, 14, 15, 17, 19, 20, 22, 24, 30, 36, 38)}
+        self.fb = {s: ImageFont.truetype(font_bold, s) for s in (12, 13, 14, 15, 17, 19, 20, 22, 24, 30, 36, 38, 52)}
         self.fm = {s: ImageFont.truetype(font_mono, s) for s in (12, 13, 14)}
         self.fmb = {s: ImageFont.truetype(font_mono_bold, s) for s in (13, 14, 15)}
 
@@ -666,31 +666,47 @@ class LivePanelRenderer:
         return pygame.image.frombuffer(im.tobytes(), (GAME_W, H), "RGB")
 
     def render_game_watermark(self, text: str = "Ballrain 训练回放") -> pygame.Surface:
-        font = self.fb[22]
-        dummy = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
-        dd = ImageDraw.Draw(dummy)
-        bbox = dd.textbbox((0, 0), text, font=font)
-        tw = int(math.ceil(bbox[2] - bbox[0]))
-        th = int(math.ceil(bbox[3] - bbox[1]))
-        pad_x, pad_y, gap, r_dot = 14, 9, 10, 4
-        w = pad_x * 2 + r_dot * 2 + gap + tw
-        h = max(36, pad_y * 2 + th)
-        im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(im)
+        canvas = Image.new("RGBA", (GAME_W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(canvas)
+
+        # 1. Large top-center badge (between score/lives HUD and timer)
+        font_badge = self.fb[38]
+        bbox = d.textbbox((0, 0), text, font=font_badge)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        pad_x, pad_y, gap, r_dot = 22, 12, 12, 7
+        bw = int(math.ceil(pad_x * 2 + r_dot * 2 + gap + tw))
+        bh = max(56, int(math.ceil(pad_y * 2 + th)))
+        bx = (GAME_W - bw) // 2
+        by = 18
         d.rounded_rectangle(
-            [0, 0, w - 1, h - 1],
-            radius=10,
-            fill=(11, 13, 20, 155),
-            outline=(245, 179, 66, 95),
-            width=1,
+            [bx, by, bx + bw - 1, by + bh - 1],
+            radius=14,
+            fill=(11, 13, 20, 170),
+            outline=(245, 179, 66, 120),
+            width=2,
         )
-        cx = pad_x + r_dot
-        cy = h // 2
-        d.ellipse([cx - r_dot, cy - r_dot, cx + r_dot, cy + r_dot], fill=(245, 179, 66, 220))
-        tx = pad_x + r_dot * 2 + gap
-        d.text((tx + 1, cy + 1), text, font=font, fill=(0, 0, 0, 165), anchor="lm")
-        d.text((tx, cy), text, font=font, fill=(238, 234, 222, 230), anchor="lm")
-        return pygame.image.frombuffer(im.tobytes(), (w, h), "RGBA").convert_alpha()
+        cx = bx + pad_x + r_dot
+        cy = by + bh // 2
+        d.ellipse([cx - r_dot, cy - r_dot, cx + r_dot, cy + r_dot], fill=(245, 179, 66, 230))
+        tx = bx + pad_x + r_dot * 2 + gap
+        d.text((tx + 1, cy + 1), text, font=font_badge, fill=(0, 0, 0, 180), anchor="lm")
+        d.text((tx, cy), text, font=font_badge, fill=(238, 234, 222, 240), anchor="lm")
+
+        # 2. Three large diagonal anti-crop translucent stamps across the playfield
+        font_stamp = self.fb[52]
+        sb = d.textbbox((0, 0), text, font=font_stamp)
+        sw = int(math.ceil(sb[2] - sb[0])) + 40
+        sh = int(math.ceil(sb[3] - sb[1])) + 28
+        stamp = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(stamp)
+        sd.text((sw // 2 + 2, sh // 2 + 2), text, font=font_stamp, fill=(0, 0, 0, 62), anchor="mm")
+        sd.text((sw // 2, sh // 2), text, font=font_stamp, fill=(255, 255, 255, 62), anchor="mm")
+        rot = stamp.rotate(18, resample=Image.Resampling.BICUBIC, expand=True)
+        rw, rh = rot.size
+        for px, py in ((360, 340), (1080, 740), (720, 960)):
+            canvas.alpha_composite(rot, (px - rw // 2, py - rh // 2))
+
+        return pygame.image.frombuffer(canvas.tobytes(), (GAME_W, H), "RGBA").convert_alpha()
 
 
 def _load_json(path: Path, default):
@@ -842,7 +858,7 @@ def main() -> int:
     clock = pygame.time.Clock()
     panel_r = LivePanelRenderer()
     game_watermark = panel_r.render_game_watermark("Ballrain 训练回放")
-    wm_pos = (20, H - game_watermark.get_height() - 20)
+    wm_pos = (0, 0)
 
     def pump_events() -> bool:
         for ev in pygame.event.get():
