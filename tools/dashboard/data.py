@@ -194,10 +194,19 @@ class Run:
 
     @property
     def num(self):
-        return int(re.match(r"r(\d+)", self.name).group(1))
+        m = re.match(r"r(\d+)", self.name)
+        return int(m.group(1)) if m else 999999
 
     def files(self, pattern):
         return sorted(glob.glob(str(self.path / pattern)))
+
+
+MAX_LOCAL_PLAY_RUNS = 8
+_PLAY_SKIP_RE = re.compile(r"(?:^|-)(?:spec|handoff|smoke|test)(?:-|$)")
+
+
+def _has_run_data(p: Path) -> bool:
+    return (p / "config.json").is_file() or (p / "train.log").is_file() or bool(glob.glob(str(p / "updates*.csv")))
 
 
 def discover_runs() -> list[Run]:
@@ -208,9 +217,32 @@ def discover_runs() -> list[Run]:
         for p in base.iterdir():
             # training runs: r<N>, and on the Mac also r<N>-<tag> (r10-hs); on this PC r<N>-<tag> are mirror links
             # (r9-mac), evaluations (r7-sim2real) and A/B dirs, not runs
-            if p.is_dir() and re.fullmatch(r"r\d+(?:-[a-z0-9]+)?" if remote else r"r\d+", p.name):
+            if p.is_dir() and re.fullmatch(r"r\d+(?:-[a-z0-9]+)?" if remote else r"r\d+", p.name) and _has_run_data(p):
                 runs[p.name] = Run(p.name, p, remote)  # a Mac run wins over a same-named PC dir
-    return sorted(runs.values(), key=lambda r: r.num)
+    play_by_slug: dict[str, tuple[float, Run]] = {}
+    if PC_DIR.is_dir():
+        for p in PC_DIR.iterdir():
+            if not p.is_dir():
+                continue
+            m = re.match(r"^(play\d+[a-z0-9]*)(?:-|$)", p.name)
+            if not m or _PLAY_SKIP_RE.search(p.name):
+                continue
+            if not ((p / "config.json").is_file() and (p / "train.log").is_file()):
+                continue
+            ufiles = [Path(f) for f in glob.glob(str(p / "updates*.csv"))]
+            if not ufiles:
+                continue
+            cand = Run(m.group(1), p, True)
+            total_u_bytes = sum(f.stat().st_size for f in ufiles if f.is_file())
+            if not (is_active(cand) or total_u_bytes >= 10_000):
+                continue
+            max_mtime = max((f.stat().st_mtime for f in ufiles if f.is_file()), default=0.0)
+            prev = play_by_slug.get(cand.name)
+            if prev is None or max_mtime > prev[0]:
+                play_by_slug[cand.name] = (max_mtime, cand)
+    r_runs = sorted(runs.values(), key=lambda r: (r.num, r.name))
+    play_runs = [r for _, r in sorted(play_by_slug.values(), key=lambda item: (item[0], item[1].name))[-MAX_LOCAL_PLAY_RUNS:]]
+    return r_runs + play_runs
 
 
 def mac_runs(runs):

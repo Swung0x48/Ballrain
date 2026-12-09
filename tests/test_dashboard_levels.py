@@ -152,3 +152,65 @@ def test_highlight_uses_the_runs_level(tmp_path):
     pub = H.public_meta(r8, {"update": 7, "start_frame": 22100, "copy": "hl-01"}, {"started_at": 1794890000.0},
                         {"sr_ms": 95000}, {"matched": True}, 100.0, {})
     assert pub["level"] == 2 and pub["tas_ms"] == 88977
+
+
+@need
+def test_discover_local_play_runs_and_skip_stub(tmp_path, monkeypatch):
+    import os
+    import time
+    import report
+
+    monkeypatch.setattr(D, "MAC_DIR", tmp_path / "mac")
+    monkeypatch.setattr(D, "PC_DIR", tmp_path / "pc")
+    # Dead leftover stub in MAC_DIR: no config.json, train.log, or updates*.csv
+    stub = tmp_path / "mac" / "r10"
+    stub.mkdir(parents=True)
+    (stub / "episodes.1.csv").write_text("update,end\n1,BallOff\n", encoding="utf-8")
+
+    def make_play(dirname: str, *, updates_bytes: int, mtime: float, active: bool = False):
+        d = tmp_path / "pc" / dirname
+        d.mkdir(parents=True)
+        (d / "config.json").write_text(json.dumps({"level": 1, "record": "HS01_4740_1_30_344"}), encoding="utf-8")
+        (d / "train.log").write_text(f"{time.time():.3f} u100 steps 1638400 sps 10000 frontier 936 band 0.8/10\n",
+                                     encoding="utf-8")
+        lines = ["update,steps,frontier,band_success,band_finish,finish_tas,u_entropy,steps_per_s"]
+        u = 100
+        while sum(len(x) + 1 for x in lines) < updates_bytes:
+            lines.append(f"{u},{u * 16384},936,0.8,0.8,0.8,0.15,20000")
+            u += 5
+        up = d / "updates.csv"
+        up.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.utime(up, (mtime, mtime))
+        if not active:
+            old = time.time() - 7200
+            os.utime(d / "train.log", (old, old))
+        ep_rows = []
+        for i in range(12):
+            ep_rows.append({"update": 100 + i, "end": "LevelFinish", "start_frame": 1000 + i * 10,
+                            "points_end": 3200, "lives_end": 7, "r_pickup_followers_finish": 0.0})
+        _csv(d / "episodes.csv", ep_rows)
+        return d
+
+    t0 = time.time() - 1000
+    make_play("play56a-512relu-silfix", updates_bytes=12000, mtime=t0 + 10)
+    make_play("play56b-tiny-crash", updates_bytes=300, mtime=t0 + 20)
+    make_play("play55r-s1-c1c2-spec", updates_bytes=12000, mtime=t0 + 30)
+    make_play("play55u-s1c2-handoff", updates_bytes=12000, mtime=t0 + 40)
+    make_play("play57f-512relu-active", updates_bytes=12000, mtime=t0 + 50, active=True)
+
+    runs = D.discover_runs()
+    names = [r.name for r in runs]
+    assert "r10" not in names
+    assert "play55r" not in names
+    assert "play55u" not in names
+    assert "play56b" not in names
+    assert names == ["play56a", "play57f"]
+    assert D.default_run(runs) == "play57f"
+
+    C = D.curves_payload(runs, {"train": "PC", "eval": "PC"})
+    assert set(C) == {"play56a", "play57f"}
+    hs = D.hs_estimate(runs, "play57f")
+    assert hs["mode"] == "hs" and hs["n"] >= 12 and not hs.get("error")
+    for payload in (C, hs):
+        assert not report.check(json.dumps(payload, ensure_ascii=False))
+

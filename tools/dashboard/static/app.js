@@ -5,6 +5,7 @@
 
 const POLL_S = 60;
 const RUN_COLORS = { r1: "#9aa0a6", r2: "#6fbf73", r3: "#5aa9e6", r4: "#b58cf0", r5: "#ffb347", r6: "#ef6f6c", r7: "#4fd1c5", r8: "#f6e05e" };
+const RUN_PALETTE = ["#5aa9e6", "#7ed69a", "#ffb347", "#b58cf0", "#ef6f6c", "#4fd1c5", "#f6e05e", "#ff8fab"];
 const OUT = { finish: { c: "#7ed69a", n: "通关" }, gameover: { c: "#ff6b5e", n: "命用完" }, stopped: { c: "#8f9bff", n: "提前结束（卡住 / 超时）" } };
 const INK = "#ebe3cf", MUTED = "#a9a089", BRASS = "#b8893a", AMBER = "#ffcf5a";
 const coarse = matchMedia("(pointer: coarse)").matches;
@@ -27,7 +28,12 @@ const TZ = (() => {
   return `UTC${m >= 0 ? "+" : "-"}${h}${mm ? ":" + pad2(mm) : ""}`;
 })();
 const sec = (ms) => (ms == null ? "—" : (ms / 1000).toFixed(3) + " s");
-const runColor = (r) => RUN_COLORS[r] || "#ddd";
+const runColor = (r) => {
+  if (RUN_COLORS[r]) return RUN_COLORS[r];
+  let h = 0;
+  for (let i = 0; i < r.length; i++) h = (h * 31 + r.charCodeAt(i)) >>> 0;
+  return RUN_PALETTE[h % RUN_PALETTE.length];
+};
 // the level of a run (from its config on the server; runs before r8 are level 1): it picks the maps, the TAS line,
 // the checkpoints and the SR thresholds shown
 const levelOf = (r) => (((S && S.status) || {})[r] || {}).level || 1;

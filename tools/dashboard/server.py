@@ -754,7 +754,7 @@ class Dashboard:
         return res
 
 
-DATA_RE = re.compile(r"^/api/data/([a-z0-9_]+)\.json$")
+DATA_RE = re.compile(r"^/api/data/([a-z0-9_-]+)\.json$")
 GZ_MEMO: dict = {}  # static .js / .css path -> ((size, mtime), gzip bytes)
 FONT_RE = re.compile(r"^/font/serif-(700|900)\.woff$")
 FILE_RE = re.compile(r"^/(static|assets)/([a-z0-9_]+\.(?:js|css|png|jpg|json))$")
