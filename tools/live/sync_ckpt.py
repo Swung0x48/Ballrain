@@ -43,11 +43,24 @@ def _compute_train_rate(runs_root: Path, state_path: Path) -> dict | None:
     total_sps = 0.0
     total_epm = 0.0
     total_upm = 0.0
-    for log_p in root.glob("*/launch.log"):
+    for run_dir in root.iterdir():
+        if not run_dir.is_dir():
+            continue
+        best_log: tuple[float, Path] | None = None
+        for fname in ("train.log", "launch.log"):
+            cand = run_dir / fname
+            try:
+                st = cand.stat()
+                if now - st.st_mtime <= 180.0 and st.st_size > 0:
+                    if best_log is None or st.st_mtime > best_log[0]:
+                        best_log = (st.st_mtime, cand)
+            except OSError:
+                continue
+        if best_log is None:
+            continue
+        log_p = best_log[1]
         try:
             st = log_p.stat()
-            if now - st.st_mtime > 180.0 or st.st_size <= 0:
-                continue
             with log_p.open("rb") as f:
                 if st.st_size > 32768:
                     off = (st.st_size - 32768) & ~1
