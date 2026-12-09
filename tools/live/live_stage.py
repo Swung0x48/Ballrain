@@ -838,10 +838,15 @@ def main() -> int:
     def _effective_pb(hl: dict | None) -> dict:
         base = _load_json(pb_path, {"hs": 4724, "sr_ms": 98356})
         if isinstance(hl, dict) and hl.get("hs"):
-            base = dict(base)
-            base["hs"] = hl["hs"]
-            if hl.get("sr_ms"):
-                base["sr_ms"] = hl["sr_ms"]
+            b_hs = int(base.get("hs") or 0)
+            b_sr = float(base.get("sr_ms") or 1e12)
+            h_hs = int(hl["hs"])
+            h_sr = float(hl.get("sr_ms") or 1e12)
+            if (h_hs, -h_sr) > (b_hs, -b_sr):
+                base = dict(base)
+                base["hs"] = h_hs
+                if hl.get("sr_ms"):
+                    base["sr_ms"] = hl["sr_ms"]
         return base
 
     os.environ["SDL_VIDEO_WINDOW_POS"] = "0,0"

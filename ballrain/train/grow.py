@@ -68,6 +68,56 @@ def _seed_columns(v: torch.Tensor, n_new: int) -> torch.Tensor:
     return torch.cat([v, row.expand(v.shape[0], n_new - n_old).to(device=v.device, dtype=v.dtype)], 1)
 
 
+def _group_model_indices(groups: list[dict], model) -> list[int]:
+    """Map checkpoint param_groups back to indices in list(model.parameters()) for 1-group Adam and 2-group AdamW."""
+    plist = list(model.parameters())
+    n_total = len(plist)
+    if len(groups) == 1 and len(groups[0]["params"]) == n_total:
+        return list(range(n_total))
+    if len(groups) == 2:
+        decay = [i for i, p in enumerate(plist) if p.ndim >= 2]
+        nodecay = [i for i, p in enumerate(plist) if p.ndim < 2]
+        if len(groups[0]["params"]) == len(decay) and len(groups[1]["params"]) == len(nodecay):
+            return decay + nodecay
+    raise GrowError(f"unsupported optimiser param_groups layout ({[len(g['params']) for g in groups]} vs {n_total} params)")
+
+
+def remap_optimizer_state(opt_sd: dict, opt, model) -> dict:
+    """Remap optimizer state across 1-group Adam and 2-group AdamW (weight decay on weights, 0 on biases/norms)."""
+    plist = list(model.parameters())
+    src_groups = opt_sd["param_groups"]
+    src_model_idx = _group_model_indices(src_groups, model)
+    src_ids = [pid for g in src_groups for pid in g["params"]]
+    by_model_idx = {}
+    for pid, midx in zip(src_ids, src_model_idx):
+        if pid in opt_sd["state"]:
+            by_model_idx[midx] = copy.deepcopy(opt_sd["state"][pid])
+
+    tgt_sd = opt.state_dict()
+    tgt_groups = copy.deepcopy(tgt_sd["param_groups"])
+    if len(tgt_groups) == 1 and len(tgt_groups[0]["params"]) == len(plist):
+        tgt_model_idx = list(range(len(plist)))
+    elif len(tgt_groups) == 2:
+        decay = [i for i, p in enumerate(plist) if p.ndim >= 2]
+        nodecay = [i for i, p in enumerate(plist) if p.ndim < 2]
+        if len(tgt_groups[0]["params"]) != len(decay) or len(tgt_groups[1]["params"]) != len(nodecay):
+            raise GrowError("target 2-group optimiser does not match model ndim>=2 / ndim<2 split")
+        tgt_model_idx = decay + nodecay
+    else:
+        raise GrowError(f"unsupported target optimiser param_groups ({[len(g['params']) for g in tgt_groups]})")
+
+    tgt_ids = [pid for g in tgt_groups for pid in g["params"]]
+    new_state = {}
+    for pid, midx in zip(tgt_ids, tgt_model_idx):
+        if midx in by_model_idx:
+            s = by_model_idx[midx]
+            ea = s.get("exp_avg")
+            if torch.is_tensor(ea) and tuple(ea.shape) != tuple(plist[midx].shape):
+                raise GrowError(f"optimiser moment shape {tuple(ea.shape)} != param {tuple(plist[midx].shape)}")
+            new_state[pid] = s
+    return {"state": new_state, "param_groups": tgt_groups}
+
+
 def grow_optimizer_state(opt_sd: dict, model, n_old: int, n_new: int) -> dict:
     """Adam (or any per-parameter state) of a checkpoint for the grown model: tensors of the first layers' weights
     with n_old columns get columns appended: zero for exp_avg (and any other state), the row mean of the old columns
@@ -79,8 +129,9 @@ def grow_optimizer_state(opt_sd: dict, model, n_old: int, n_new: int) -> dict:
     n_params = sum(len(g["params"]) for g in groups)
     if n_params != len(names):
         raise GrowError(f"optimiser state has {n_params} parameters, the model {len(names)}")
+    model_indices = _group_model_indices(groups, model)
     order = [p for g in groups for p in g["params"]]
-    pos = {pid: i for i, pid in enumerate(order)}
+    pos = {pid: midx for pid, midx in zip(order, model_indices)}
     state = {}
     for pid, s in opt_sd["state"].items():
         s = dict(s)
@@ -136,13 +187,13 @@ def load_grown(model, opt, rms, src: dict, n_obs: int, new_features: dict | None
         model.load_state_dict(sd)
         rms.load_state_dict(st)
         if load_opt:
-            opt.load_state_dict(opt_sd)
+            opt.load_state_dict(remap_optimizer_state(opt_sd, opt, model))
         return split
     check_prefix(old_features, new_features, n_old, n_obs)
     model.load_state_dict(grow_model_state(sd, n_old, n_obs))
     rms.load_state_dict(grow_rms_state(st, n_old, n_obs))
     if load_opt:
-        opt.load_state_dict(grow_optimizer_state(opt_sd, model, n_old, n_obs))
+        opt.load_state_dict(remap_optimizer_state(grow_optimizer_state(opt_sd, model, n_old, n_obs), opt, model))
     if log is not None:
         log(f"policy grown from {n_old} to {n_obs} observation entries (zero input weights; Adam for the new columns: "
             f"zero first moments, second moments seeded with the row mean of the old columns; observation statistics "

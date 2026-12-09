@@ -270,11 +270,15 @@ def unpack_vecenv_batch(m: dict) -> list[dict]:
     be = m.get("backend", "shm")
     ver = int(m.get("version", 0))
     ep_reason_map = {}
+    ep_dict_map = {}
     for e in m.get("episodes") or ():
-        if "env" in e and "step" in e and ("end" in e or "end_code" in e):
-            ep_reason_map[(int(e["env"]), int(e["step"]))] = e.get("end") or _NATIVE_END_MAP.get(
-                int(e.get("end_code", 0)), "truncated"
-            )
+        if "env" in e and "step" in e:
+            key_es = (int(e["env"]), int(e["step"]))
+            ep_dict_map[key_es] = e
+            if "end" in e or "end_code" in e:
+                ep_reason_map[key_es] = e.get("end") or _NATIVE_END_MAP.get(
+                    int(e.get("end_code", 0)), "truncated"
+                )
 
     out = []
     off = 0
@@ -298,6 +302,13 @@ def unpack_vecenv_batch(m: dict) -> list[dict]:
                     end_reasons_i[t_loc] = "BallOff"
                 else:
                     end_reasons_i[t_loc] = "truncated"
+        end_episodes_i = meta.get("end_episodes")
+        if end_episodes_i is None:
+            end_episodes_i = {
+                t_loc: ep_dict_map[(idx, t_loc)]
+                for t_loc in np.flatnonzero(t_slice | tr_slice).tolist()
+                if (idx, t_loc) in ep_dict_map
+            }
         c_i = {
             "obs": None,
             "raw": raw_np[off:end],
@@ -317,6 +328,7 @@ def unpack_vecenv_batch(m: dict) -> list[dict]:
             "chunk_seq": meta.get("chunk_seq") if meta.get("chunk_seq") is not None else cseq,
             "episode_id": ep_ids_i,
             "end_reasons": end_reasons_i,
+            "end_episodes": end_episodes_i,
         }
         if meta.get("start_tags") is not None:
             c_i["start_tags"] = meta["start_tags"]
@@ -700,7 +712,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hidden", default="256,256")
     p.add_argument("--actor-heads", choices=("single", "ball_type"), default=None,
                    help="actor routing (default: checkpoint layout on resume, otherwise single)")
-    p.add_argument("--activation", default="tanh")
+    p.add_argument("--activation", default="tanh", help="hidden activation: tanh, relu, silu, leaky_relu")
+    p.add_argument("--layer-norm", action="store_true",
+                   help="insert LayerNorm before hidden activations in ActorCritic (new networks / re-distill)")
+    p.add_argument("--weight-decay", type=float, default=0.0,
+                   help="AdamW decoupled weight decay on Linear weights only (0 = legacy Adam)")
+    p.add_argument("--health-every", type=int, default=50,
+                   help="log actor health metrics (dead_relu/sat99, w_norm, logit_l2, margin_med) to TensorBoard every N updates (0 = off)")
     p.add_argument("--torch-threads", type=int, default=4)
     p.add_argument("--device", default="cpu")
     p.add_argument("--action-repeat", type=int, default=4)
@@ -852,12 +870,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sil-capacity", type=int, default=65536)
     p.add_argument("--sil-adv-min", type=float, default=2.0, help="advantage (batch std) a row needs to enter the buffer")
     p.add_argument("--sil-keep-min", type=float, default=0.1, help="(R - V) / adv_std a buffer row needs to stay")
-    p.add_argument("--sil-confirm", choices=("checkpoint", "horizon"), default="checkpoint",
+    p.add_argument("--sil-confirm", choices=("checkpoint", "horizon", "fast-clean-birth"), default="checkpoint",
                    help="when a candidate row enters the buffer: its life reaches the next checkpoint (or finishes the "
-                        "level) / its life goes on --sil-horizon-s without ending; a life that ends first drops it")
+                        "level) / its life goes on --sil-horizon-s without ending / the entire birth run finishes "
+                        "with 0 missed pickups and sr_ms <= --sil-finish-max-ms; a life that fails criteria drops it")
     p.add_argument("--sil-horizon-s", type=float, default=8.0,
                    help="a candidate row enters the buffer only after its life went on this many game seconds without "
                         "ending (or finished the level within them); a death, stall or cut-off first drops it")
+    p.add_argument("--sil-finish-max-ms", type=float, default=None,
+                   help="maximum sr_ms_end for --sil-confirm fast-clean-birth (required > 0 in that mode)")
+    p.add_argument("--sil-lives-min", type=int, default=None,
+                   help="minimum lives_end required when --sil-confirm fast-clean-birth confirms a life")
+    p.add_argument("--sil-score", choices=("adv", "finish-speed", "sector-speed"), default="adv",
+                   help="adv = filter/weight by GAE advantage; finish-speed = admit full fast clean birth runs "
+                        "weighted by (finish_max_ms - sr_ms) / --sil-speed-scale-ms; "
+                        "sector-speed = admit clean birth runs scored independently per sector by --sil-sector-max-s")
+    p.add_argument("--sil-sector-max-s", default="",
+                   help='JSON map {sector_id: max_seconds} for --sil-score sector-speed')
+    p.add_argument("--sil-speed-scale-ms", type=float, default=500.0,
+                   help="ms denominator for --sil-score finish-speed weights")
     p.add_argument("--sil-batch", type=int, default=256)
     p.add_argument("--sil-vcoef", type=float, default=0.01)
     p.add_argument("--sil-wmax", type=float, default=5.0)
@@ -1149,8 +1180,8 @@ def main(argv=None) -> int:
     from ballrain import instances
     from ballrain.curriculum import CurriculumConfig, ReverseCurriculum, TasStarts
     from ballrain.train.nonfinite import NonFiniteError, NonFiniteGuard, nonfinite_keys
-    from ballrain.train.ppo import (ActorCritic, RunningMeanStd, explained_variance, gae, gae_batch_gpu, normalize,
-                                    normalize_tensor, ppo_update, rms_stats_tensors, vtrace)
+    from ballrain.train.ppo import (ActorCritic, RunningMeanStd, actor_health_metrics, explained_variance, gae,
+                                    gae_batch_gpu, normalize, normalize_tensor, ppo_update, rms_stats_tensors, vtrace)
     from ballrain.train.worker import WorkerSpec, worker_main
 
     run_dir = instances.runtime_dir() / "m2-train" / a.run
@@ -1164,7 +1195,7 @@ def main(argv=None) -> int:
             raise SystemExit(f"no {ckpt_path}")
         ck = torch.load(ckpt_path, weights_only=False)
         saved = ck["args"]
-        for k in ("hidden", "activation", "action_repeat", "hs_block", "world_actions"):  # architecture / observation: keep
+        for k in ("hidden", "activation", "layer_norm", "action_repeat", "hs_block", "world_actions"):  # architecture / observation: keep
             setattr(a, k, saved.get(k, getattr(a, k)))
         a.reach = bool(a.reach or saved.get("reach"))  # on stays on (the observation never shrinks); off -> on grows it
         a.contacts = bool(a.contacts or saved.get("contacts"))  # likewise for the f8 contact blocks
@@ -1254,23 +1285,32 @@ def main(argv=None) -> int:
     if a.fused_ppo:
         from ballrain.train.fused_ppo_cuda import fused_ppo_update
         update_fn = fused_ppo_update
-    model = ActorCritic(n_obs, n_act, hidden, a.activation, a.actor_heads).to(dev)
+    model = ActorCritic(n_obs, n_act, hidden, a.activation, a.actor_heads, layer_norm=a.layer_norm).to(dev)
+    if a.weight_decay > 0.0:
+        decay_p = [p for p in model.parameters() if p.ndim >= 2]
+        nodecay_p = [p for p in model.parameters() if p.ndim < 2]
+        opt_params = [{"params": decay_p, "weight_decay": a.weight_decay}, {"params": nodecay_p, "weight_decay": 0.0}]
+        opt_cls = torch.optim.AdamW
+    else:
+        opt_params = model.parameters()
+        opt_cls = torch.optim.Adam
     opt_fused_ok = False
     if is_cuda:
         try:
-            opt = torch.optim.Adam(model.parameters(), lr=a.lr, eps=1e-5, fused=True, capturable=True)
+            opt = opt_cls(opt_params, lr=a.lr, eps=1e-5, fused=True, capturable=True)
             opt_fused_ok = True
         except (TypeError, RuntimeError):
-            opt = torch.optim.Adam(model.parameters(), lr=a.lr, eps=1e-5)
+            opt = opt_cls(opt_params, lr=a.lr, eps=1e-5)
     else:
-        opt = torch.optim.Adam(model.parameters(), lr=a.lr, eps=1e-5)
+        opt = opt_cls(opt_params, lr=a.lr, eps=1e-5)
 
     def sync_opt_mode():
-        """Keep Adam fused/capturable flags and step-tensor device aligned with a.device after checkpoint loads."""
+        """Keep Adam/AdamW fused/capturable flags, weight_decay and step-tensor device aligned after checkpoint loads."""
         if hasattr(opt, "_ppo_cuda_graphs"):
             opt._ppo_cuda_graphs.clear()
-        for g in opt.param_groups:
+        for gi, g in enumerate(opt.param_groups):
             g["lr"] = a.lr
+            g["weight_decay"] = (a.weight_decay if gi == 0 else 0.0) if a.weight_decay > 0.0 else 0.0
             if "fused" in g:
                 g["fused"] = opt_fused_ok
             if "capturable" in g:
@@ -1406,6 +1446,7 @@ def main(argv=None) -> int:
                           respawn_level_starts=a.respawn_level_starts,
                           counter_rand=json.loads(a.counter_rand) if a.counter_rand else {},
                           launcher_factory=FakeLauncher if a.fake else None,
+                          **({"layer_norm": True} if a.layer_norm else {}),
                           **({"start_tags": True} if a.anchor_mastered else {}))
 
     hub = None
@@ -1512,6 +1553,8 @@ def main(argv=None) -> int:
             template["worker"]["slow_fail"] = json.loads(a.slow_fail)
         if a.window_death:  # (only then: the template, and its id, stay as before with it off)
             template["worker"]["window_death"] = json.loads(a.window_death)
+        if a.layer_norm:  # (only then: the template, and its id, stay as before with it off)
+            template["worker"]["layer_norm"] = True
         if a.anchor_mastered:  # (only then: the template, and its id, stay as before with the anchor off)
             template["worker"]["start_tags"] = True
         if getattr(env_cfg, "branch_assets", None):
@@ -1852,7 +1895,15 @@ def main(argv=None) -> int:
         from ballrain.train.sil import SILBuffer, value_fn as sil_value_fn
         sil_h = int(round(a.sil_horizon_s * 1000.0 / (env_cfg.delta_ms * a.action_repeat)))
         sil_col = None
-        if a.sil_confirm == "checkpoint":
+        if a.sil_confirm == "fast-clean-birth":
+            if a.sil_finish_max_ms is None or not a.sil_finish_max_ms > 0:
+                raise SystemExit("--sil-confirm fast-clean-birth requires --sil-finish-max-ms > 0")
+            confirm_desc = (
+                f"the birth life finishes (start_frame==0, pickups_missed==0, 0 < sr_ms <= {a.sil_finish_max_ms:.0f}"
+                + (f", lives >= {a.sil_lives_min}" if a.sil_lives_min is not None else "")
+                + ")"
+            )
+        elif a.sil_confirm == "checkpoint":
             from ballrain.features import make_layout
             o = 0
             for name, size in make_layout(env_cfg.features):
@@ -1862,12 +1913,44 @@ def main(argv=None) -> int:
                 o += size
             if sil_col is None:
                 raise SystemExit("--sil-confirm checkpoint: the observation has no sector entry")
-        sil = SILBuffer(a.sil_capacity, a.sil_adv_min, a.sil_keep_min, horizon=sil_h, sector_col=sil_col)
-        log.msg(f"self-imitation: coef {a.sil_coef}, buffer {a.sil_capacity} rows (advantage > {a.sil_adv_min} std in, "
-                f"kept while (R - V) / std > {a.sil_keep_min}; confirmed when "
-                + (f"the same life reaches the next checkpoint or finishes (sector column {sil_col})" if sil_col is not None
-                   else f"the same life goes on {a.sil_horizon_s} s = {sil_h} steps without a death / stall / cut-off")
-                + f"), {a.sil_batch} rows per minibatch, w <= {a.sil_wmax}")
+            confirm_desc = f"the same life reaches the next checkpoint or finishes (sector column {sil_col})"
+        else:
+            confirm_desc = f"the same life goes on {a.sil_horizon_s} s = {sil_h} steps without a death / stall / cut-off"
+        sil_sector_max = None
+        if a.sil_score in ("finish-speed", "sector-speed"):
+            if a.sil_confirm != "fast-clean-birth":
+                raise SystemExit(f"--sil-score {a.sil_score} requires --sil-confirm fast-clean-birth")
+            if not a.sil_speed_scale_ms > 0:
+                raise SystemExit(f"--sil-score {a.sil_score} requires --sil-speed-scale-ms > 0")
+        if a.sil_score == "sector-speed":
+            if not a.sil_sector_max_s:
+                raise SystemExit("--sil-score sector-speed requires --sil-sector-max-s")
+            raw_sm = json.loads(a.sil_sector_max_s)
+            if not isinstance(raw_sm, dict) or not raw_sm:
+                raise SystemExit("--sil-sector-max-s must be a non-empty JSON object")
+            sil_sector_max = {int(k): float(v) for k, v in raw_sm.items()}
+            from ballrain.features import make_layout
+            o = 0
+            for name, size in make_layout(env_cfg.features):
+                if name == "sector":
+                    sil_col = o
+                    break
+                o += size
+            if sil_col is None:
+                raise SystemExit("--sil-score sector-speed: the observation has no sector entry")
+        sil = SILBuffer(
+            a.sil_capacity, a.sil_adv_min, a.sil_keep_min, horizon=sil_h, sector_col=sil_col,
+            confirm_mode=a.sil_confirm, finish_max_ms=a.sil_finish_max_ms, finish_lives_min=a.sil_lives_min,
+            score_mode=a.sil_score, speed_scale_ms=a.sil_speed_scale_ms, sector_max_s=sil_sector_max,
+        )
+        if a.sil_score == "sector-speed":
+            score_desc = f"sector-speed max={sil_sector_max} scale={a.sil_speed_scale_ms:g}ms (sector col {sil_col})"
+        elif a.sil_score == "finish-speed":
+            score_desc = f"finish-speed (scale {a.sil_speed_scale_ms:g} ms)"
+        else:
+            score_desc = f"advantage > {a.sil_adv_min} std in, kept while (R - V) / std > {a.sil_keep_min}"
+        log.msg(f"self-imitation: coef {a.sil_coef}, buffer {a.sil_capacity} rows ({score_desc}; "
+                f"confirmed when {confirm_desc}), {a.sil_batch} rows per minibatch, w <= {a.sil_wmax}")
 
     def demo_coef_now() -> float:
         if not a.demo_decay_updates:
@@ -1891,7 +1974,7 @@ def main(argv=None) -> int:
             raise SystemExit(f"--teacher {a.teacher}: {err}")
         ta = tck["args"]
         tmodel = ActorCritic(t_obs, n_act, tuple(int(x) for x in ta["hidden"].split(",")), ta["activation"],
-                             ta.get("actor_heads", "single")).to(a.device)
+                             ta.get("actor_heads", "single"), layer_norm=bool(ta.get("layer_norm", False))).to(a.device)
         tmodel.load_state_dict(tck["model"])
         tmodel.eval()
         sl = obs_layout(env_cfg.features)[1]["path_progress"]
@@ -1922,7 +2005,7 @@ def main(argv=None) -> int:
                 raise SystemExit(f"--teacher-extra {e['ckpt']}: s window {lo}-{hi} not within the line ({length:.1f})")
             ea = eck["args"]
             emodel = ActorCritic(e_obs, n_act, tuple(int(x) for x in ea["hidden"].split(",")), ea["activation"],
-                                 ea.get("actor_heads", "single")).to(a.device)
+                                 ea.get("actor_heads", "single"), layer_norm=bool(ea.get("layer_norm", False))).to(a.device)
             emodel.load_state_dict(eck["model"])
             emodel.eval()
             if e.get("camera", "tas") not in ("tas", "own"):
@@ -2395,6 +2478,7 @@ def main(argv=None) -> int:
             counters["steps"] += n
             tu = time.perf_counter()
             ustats, astats = {}, {}
+            health_obs = None
             if skipped:
                 if sil is not None:
                     for c in chunks:
@@ -2412,6 +2496,7 @@ def main(argv=None) -> int:
                     obs_n_t = None
                     obs_n = normalize(raw, rms_sd)
                     pool_terms = pool_correction(chunks, obs_n) if (chunks and a.pool_correction == "vtrace") else {}
+                health_obs = obs_n_t[:2048] if is_cuda else obs_n[:2048]
 
                 act_t = logp_t = adv_t = ret_t = vals_t = None
                 act_np = logp_np = adv_np = ret_np = vals_np = None
@@ -2515,24 +2600,26 @@ def main(argv=None) -> int:
                         sstats["sil_dropped"] = sil.refresh(sil_value_fn(model, a.device), sil_obs_t, adv_std)
                         sstats["sil_added"] = sil.offer(chunks, raw, act_np, ret_np, adv_np, adv_std)
                         sstats["sil_confirmed"], sstats["sil_discarded"] = sil.confirmed, sil.discarded
-                        sstats["sil_pending"] = sum(len(v["rows"]) for v in sil.pending.values())
+                        sstats["sil_pending"] = sil.pending_count()
                         if len(sil):
                             if sil._rev != rev_before or sil_obs_t is None:
                                 sync_sil_gpu()
                                 sil_obs_t = normalize_tensor(sil_gpu["raw_t"], rms_sd, stats=rms_gpu)
                             skw = {"sil_obs": sil_obs_t, "sil_act": sil_gpu["act_t"], "sil_ret": sil_gpu["ret_t"],
                                    "sil_coef": a.sil_coef, "sil_scale": adv_std, "sil_batch": a.sil_batch,
-                                   "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax}
+                                   "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax,
+                                   "sil_fixed_weight": (a.sil_score in ("finish-speed", "sector-speed"))}
                     else:
                         sstats["sil_dropped"] = sil.refresh(sil_value_fn(model, a.device),
                                                             normalize(sil.raw, rms_sd) if len(sil) else None, adv_std)
                         sstats["sil_added"] = sil.offer(chunks, raw, act_np, ret_np, adv_np, adv_std)
                         sstats["sil_confirmed"], sstats["sil_discarded"] = sil.confirmed, sil.discarded
-                        sstats["sil_pending"] = sum(len(v["rows"]) for v in sil.pending.values())
+                        sstats["sil_pending"] = sil.pending_count()
                         if len(sil):
                             skw = {"sil_obs": normalize(sil.raw, rms_sd), "sil_act": sil.act, "sil_ret": sil.ret,
                                    "sil_coef": a.sil_coef, "sil_scale": adv_std, "sil_batch": a.sil_batch,
-                                   "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax}
+                                   "sil_vcoef": a.sil_vcoef, "sil_wmax": a.sil_wmax,
+                                   "sil_fixed_weight": (a.sil_score in ("finish-speed", "sector-speed"))}
                     sstats["sil_size"] = len(sil)
                 wstats = watch_entropy(obs_n, raw, obs_n_t=obs_n_t, raw_t=raw_t) if watch is not None else {}
                 model.train()
@@ -2665,6 +2752,9 @@ def main(argv=None) -> int:
             u = counters["update"]
             for k, v in ustats.items():
                 log.tb.add_scalar(f"loss/{k}", v, counters["steps"])
+            if a.health_every > 0 and u % a.health_every == 0 and health_obs is not None and not skipped and ustats:
+                for hk, hv in actor_health_metrics(model, health_obs).items():
+                    log.tb.add_scalar(f"health/{hk}", hv, counters["steps"])
             if anchor is not None and astats:
                 for k, v in astats.items():
                     if isinstance(v, (int, float)) and np.isfinite(v):

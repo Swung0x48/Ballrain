@@ -125,6 +125,7 @@ class WorkerSpec:
     chunk: int = 128
     hidden: tuple = (256, 256)
     activation: str = "tanh"
+    layer_norm: bool = False
     cap_mult: float = 2.5
     cap_extra_s: float = 10.0
     stall_s: float = 10.0
@@ -522,7 +523,7 @@ class Worker:
         self.pending_runs: list = []
         self._make_env()
         self.model = ActorCritic(self.env.observation_space.shape[0], self.env.action_space.n, spec.hidden,
-                                 spec.activation, spec.actor_heads)
+                                 spec.activation, spec.actor_heads, layer_norm=getattr(spec, "layer_norm", False))
         self.model.eval()
         # the per-step policy in numpy (ppo.NumpyPolicy; BALLRAIN_TORCH_POLICY=1 keeps torch), refreshed with weights
         from .ppo import NumpyPolicy
@@ -1377,7 +1378,8 @@ class NativeRolloutWorker:
         device = spec.extra.get("policy_device") or os.environ.get("BALLRAIN_POLICY_DEVICE")
         n_obs = self.venv.obs_size
         n_act = int(getattr(getattr(self.venv, "single_action_space", None), "n", 9))
-        model = ActorCritic(n_obs, n_act, spec.hidden, spec.activation, spec.actor_heads)
+        model = ActorCritic(n_obs, n_act, spec.hidden, spec.activation, spec.actor_heads,
+                            layer_norm=getattr(spec, "layer_norm", False))
         if spec.extra.get("model") is not None:
             model.load_state_dict({k: torch.as_tensor(v) for k, v in spec.extra["model"].items()})
         self.policy = BatchedCudaPolicy(

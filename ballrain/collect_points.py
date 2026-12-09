@@ -34,7 +34,7 @@ def points(starts, path, margin: float = 5.0, finish_margin: float | None = 10.0
     for f in pause_frames(starts):
         if f < int(starts.control_frame):
             continue
-        i = min(int(np.searchsorted(fd, f)), len(fd) - 1)
+        i = max(0, min(int(np.searchsorted(fd, f, side="right")) - 1, len(fd) - 1))
         sec = int(starts.sector[i])
         p = np.asarray(starts.pos[i], np.float64)
         m = np.asarray(path.point_sector) == sec

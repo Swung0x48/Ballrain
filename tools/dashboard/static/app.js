@@ -897,6 +897,7 @@ const MODEL_GROUPS = {
   game: ["游戏状态", "生命、分数、小节、计时"],
   contacts: ["多接触点", "按方向分的 4 个接触点（右、下、左、其他）；左右两侧最近的轨；支撑法向与轨道接触数"],
   pickups: ["分数球与生命球", "本小节最近两颗还没吃的分数球 / 生命球的方向和距离；本小节和全关还剩几颗"],
+  pressure: ["接触压力", "压力最大的两处摩擦接触（大小、法向、是否轨道）及总压力与合力方向"],
   other: ["其他", ""],
 };
 const MODEL_NOTE = {
@@ -904,7 +905,21 @@ const MODEL_NOTE = {
   f7: "在基础输入后加了可达性：8 个方向各能走多远、腾空能落在哪。",
   f8: "在可达性后加了多接触点（49 列）：骑双轨时左右两根轨都能看到。从上一个 run 的模型扩容而来，新列权重从零开始。",
   pickups: "HS 训练：在多接触点后加了分数球与生命球（14 列），模型能看到本小节还没吃的球在哪。从第 1 关 SR 里程碑 r7 的模型逐步扩容而来（先加可达性与多接触点，再加这一块），新列权重都从零开始。",
+  pressure: "HS 训练：在多接触点后补齐了分数球与生命球（14 列）和摩擦接触压力（19 列），能看到最近未吃球与各摩擦接触点法向力。从第 1 关 SR 里程碑 r7 逐步扩容而来，新列权重均从零开始。",
 };
+function modelNote(m, hid) {
+  const rebuilt = m.activation !== "tanh" || m.hidden.some((h) => h !== 256);
+  if (rebuilt) {
+    const parts = [];
+    if (m.pickups) parts.push("分数球与生命球（14 列）");
+    if (m.pressure) parts.push("接触压力（19 列）");
+    const extra = parts.length ? `保留了${parts.join("和")}输入。` : "";
+    return `主线已通过策略蒸馏并重建为 ${hid} ${m.activation} 网络，以恢复网络可塑性并继续 PPO 训练。${extra}`;
+  }
+  if (m.pickups && m.pressure) return MODEL_NOTE.pressure;
+  if (m.pickups) return MODEL_NOTE.pickups;
+  return MODEL_NOTE[m.features] || "";
+}
 function renderModel() {
   const m = (S.status[sel] || {}).model;
   $("s-model").hidden = !m;
@@ -929,7 +944,7 @@ function renderModel() {
       <div class="mcol"><div class="marr">▼</div><div class="mnode val"><b>价值网络（独立）</b><span>${m.n_obs} → ${hid}，${esc(act)}</span></div>
         <div class="marr">▼</div><div class="mnode val"><b>状态价值</b><span>1 个数，只在训练时用</span></div></div>
     </div>
-    <p class="note">PPO 训练，约 ${(m.params / 1e4).toFixed(1)} 万个参数。${esc(m.pickups ? MODEL_NOTE.pickups : (MODEL_NOTE[m.features] || ""))}</p>`;
+    <p class="note">PPO 训练，约 ${(m.params / 1e4).toFixed(1)} 万个参数。${esc(modelNote(m, hid))}</p>`;
 }
 
 load();

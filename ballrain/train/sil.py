@@ -26,19 +26,64 @@ import torch
 
 class SILBuffer:
     def __init__(self, capacity: int = 65536, adv_min: float = 2.0, keep_min: float = 0.1, horizon: int = 0,
-                 max_pending: int = 20000, sector_col: int | None = None):
+                 max_pending: int = 20000, sector_col: int | None = None,
+                 confirm_mode: str | None = None, finish_max_ms: float | None = None,
+                 finish_lives_min: int | None = None,
+                 score_mode: str = "adv", speed_scale_ms: float = 500.0,
+                 min_speed_weight: float = 0.25, sector_max_s: dict[int, float] | None = None):
         self.capacity, self.adv_min, self.keep_min = int(capacity), float(adv_min), float(keep_min)
         self.horizon, self.max_pending = int(horizon), int(max_pending)
-        # sector_col: column of the raw observation that holds the sector (FeatureConfig layout "sector"). When set, a
-        # candidate is confirmed only when a later row of its life shows a higher sector (the life reached the next
-        # checkpoint) or the life finishes the level; `horizon` is then not used (user, 2026-11-25)
-        self.sector_col = None if sector_col is None else int(sector_col)
+        mode = confirm_mode or ("checkpoint" if sector_col is not None else "horizon")
+        if mode not in ("checkpoint", "horizon", "fast-clean-birth"):
+            raise ValueError(f"unknown sil confirm_mode: {mode!r}")
+        if score_mode not in ("adv", "finish-speed", "sector-speed"):
+            raise ValueError(f"unknown sil score_mode: {score_mode!r}")
+        if score_mode in ("finish-speed", "sector-speed"):
+            if mode != "fast-clean-birth":
+                raise ValueError(f"{score_mode} score_mode requires confirm_mode='fast-clean-birth'")
+            if not float(speed_scale_ms) > 0:
+                raise ValueError(f"{score_mode} score_mode requires speed_scale_ms > 0")
+            if float(min_speed_weight) < 0:
+                raise ValueError(f"{score_mode} score_mode requires min_speed_weight >= 0")
+        self.confirm_mode = mode
+        self.score_mode = score_mode
+        self.speed_scale_ms = float(speed_scale_ms)
+        self.min_speed_weight = float(min_speed_weight)
+        self.sector_max_s: dict[int, float] = {}
+        self.n_sectors = 0
+        if mode == "fast-clean-birth":
+            if finish_max_ms is None or not float(finish_max_ms) > 0:
+                raise ValueError("fast-clean-birth requires finish_max_ms > 0")
+            self.finish_max_ms = float(finish_max_ms)
+            self.finish_lives_min = None if finish_lives_min is None else int(finish_lives_min)
+            if score_mode == "sector-speed":
+                if sector_col is None:
+                    raise ValueError("sector-speed score_mode requires sector_col")
+                if not isinstance(sector_max_s, dict) or not sector_max_s:
+                    raise ValueError("sector-speed score_mode requires non-empty sector_max_s dict")
+                parsed_sec = {int(k): float(v) for k, v in sector_max_s.items()}
+                if any(k < 1 or not v > 0 for k, v in parsed_sec.items()):
+                    raise ValueError("sector_max_s requires sector >= 1 and max_s > 0")
+                self.sector_max_s = parsed_sec
+                self.n_sectors = max(parsed_sec)
+                self.sector_col = int(sector_col)
+            else:
+                # Only admit candidates at the end of a full clean fast birth run, never at sector boundaries.
+                self.sector_col = None
+        else:
+            self.finish_max_ms = None if finish_max_ms is None else float(finish_max_ms)
+            self.finish_lives_min = None if finish_lives_min is None else int(finish_lives_min)
+            # sector_col: column of the raw observation that holds the sector (FeatureConfig layout "sector"). When set, a
+            # candidate is confirmed only when a later row of its life shows a higher sector (the life reached the next
+            # checkpoint) or the life finishes the level; `horizon` is then not used (user, 2026-11-25)
+            self.sector_col = None if sector_col is None else int(sector_col)
         self.pending: dict = {}  # worker key -> {"n": rows seen, "rows": [[due, raw, act, ret, score], ...]}
         self.confirmed = self.discarded = 0  # candidates that survived their horizon / died with their life
         self.raw = None  # (n, n_obs) float32
         self.act = np.zeros(0, np.int64)
         self.ret = np.zeros(0, np.float32)
         self.score = np.zeros(0, np.float32)  # (R - V) / adv_std at the last refresh
+        self.sec = np.zeros(0, np.int32)
         self.added = 0  # rows taken in since the start (statistics)
         self._rev = 0  # bumped whenever buffer rows change (for GPU-resident mirrors)
 
@@ -57,17 +102,20 @@ class SILBuffer:
         self.act = np.concatenate([self.act, np.asarray(act[sel], np.int64)])
         self.ret = np.concatenate([self.ret, np.asarray(ret[sel], np.float32)])
         self.score = np.concatenate([self.score, (np.asarray(adv[sel], np.float32) / adv_std)])
+        self.sec = np.concatenate([self.sec, np.zeros(len(sel), np.int32)])
         self.added += len(sel)
         self._rev += 1
         self._trim()
         return len(sel)
 
-    def _append(self, raw, act, ret, score):
+    def _append(self, raw, act, ret, score, sec=None):
         raw = np.asarray(raw, np.float32).reshape(len(act), -1)
         self.raw = raw if self.raw is None or len(self) == 0 else np.concatenate([self.raw, raw])
         self.act = np.concatenate([self.act, np.asarray(act, np.int64)])
         self.ret = np.concatenate([self.ret, np.asarray(ret, np.float32)])
         self.score = np.concatenate([self.score, np.asarray(score, np.float32)])
+        sec_arr = np.zeros(len(act), np.int32) if sec is None else np.asarray(sec, np.int32)
+        self.sec = np.concatenate([self.sec, sec_arr])
         self.added += len(act)
         self._rev += 1
         self._trim()
@@ -75,9 +123,38 @@ class SILBuffer:
     def _discard_rows(self, st: dict) -> None:
         rows = st["rows"]
         if rows:
-            self.discarded += len(rows)
+            if self.score_mode in ("finish-speed", "sector-speed"):
+                self.discarded += int(st.get("count", 0))
+                st["count"] = 0
+            else:
+                self.discarded += len(rows)
             rows.clear()
         st["ep_id"] = None
+
+    def pending_count(self) -> int:
+        if self.score_mode in ("finish-speed", "sector-speed"):
+            return sum(int(v.get("count", 0)) for v in self.pending.values())
+        return sum(len(v["rows"]) for v in self.pending.values())
+
+    def _episode_qualifies(self, ep: dict | None, end_reason: str | None) -> bool:
+        if self.confirm_mode != "fast-clean-birth":
+            return end_reason == "LevelFinish"
+        if not isinstance(ep, dict) or ep.get("end") != "LevelFinish":
+            return False
+        sf = ep.get("start_frame")
+        if sf is None or isinstance(sf, bool) or int(sf) != 0:
+            return False
+        pm = ep.get("pickups_missed")
+        if pm is None or isinstance(pm, bool) or int(pm) != 0:
+            return False
+        sr = ep.get("sr_ms_end")
+        if sr is None or isinstance(sr, bool) or not (0.0 < float(sr) <= self.finish_max_ms):
+            return False
+        if self.finish_lives_min is not None:
+            lv = ep.get("lives_end")
+            if lv is None or isinstance(lv, bool) or int(lv) < self.finish_lives_min:
+                return False
+        return True
 
     def drop_worker(self, wid, copy=None) -> int:
         """Discard any pending rows belonging to (wid, copy) (or all copies for wid when copy is None)."""
@@ -85,11 +162,202 @@ class SILBuffer:
         for key in list(self.pending):
             if key[0] == wid and (copy is None or key[1] == copy):
                 st = self.pending.pop(key)
-                n = len(st["rows"])
+                n = int(st.get("count", 0)) if self.score_mode in ("finish-speed", "sector-speed") else len(st["rows"])
                 if n:
                     self.discarded += n
                     dropped += n
         return dropped
+
+    def _offer_finish_speed(self, chunks: list, raw: np.ndarray, act: np.ndarray) -> int:
+        before = self.added
+        committed_raw, committed_act, committed_w, committed_sec = [], [], [], []
+        off = 0
+        pending = self.pending
+        for c in chunks:
+            T = len(c["actions"]) if "actions" in c else int(c["len"])
+            end_off = off + T
+            if T <= 0:
+                off = end_off
+                continue
+            key = (c.get("wid"), c.get("copy"))
+            st = pending.get(key)
+            if st is None:
+                st = {"n": 0, "rows": [], "count": 0, "worker_uid": None, "chunk_seq": None, "ep_id": None}
+                pending[key] = st
+            wuid = c.get("worker_uid")
+            cseq = c.get("chunk_seq")
+            rows = st["rows"]
+            if rows:
+                if wuid != st.get("worker_uid"):
+                    self._discard_rows(st)
+                elif cseq is not None or st.get("chunk_seq") is not None:
+                    prev_seq = st.get("chunk_seq")
+                    if cseq is None or prev_seq is None or int(cseq) != int(prev_seq) + 1:
+                        self._discard_rows(st)
+            st["worker_uid"] = wuid
+            st["chunk_seq"] = None if cseq is None else int(cseq)
+
+            raw_ep_id = c.get("episode_id")
+            if raw_ep_id is None:
+                ep_arr = None
+                ep_scalar = None
+                if rows and st.get("ep_id") is not None:
+                    self._discard_rows(st)
+            else:
+                if rows and st.get("ep_id") is None:
+                    self._discard_rows(st)
+                if np.ndim(raw_ep_id) == 0:
+                    ep_scalar = raw_ep_id.item() if isinstance(raw_ep_id, np.generic) else raw_ep_id
+                    ep_arr = None
+                else:
+                    tmp_ep = np.asarray(raw_ep_id)
+                    if len(tmp_ep) != T:
+                        self._discard_rows(st)
+                        ep_arr = None
+                        ep_scalar = None
+                    else:
+                        ep_arr = tmp_ep
+                        ep_scalar = None
+
+            term_c = c.get("terminated")
+            trunc_c = c.get("truncated")
+            has_term = term_c is not None and bool(np.any(term_c))
+            has_trunc = trunc_c is not None and bool(np.any(trunc_c))
+            if not has_term and not has_trunc:
+                end_list = []
+            elif has_term and not has_trunc:
+                end_list = np.nonzero(np.asarray(term_c, dtype=bool))[0].tolist()
+            elif has_trunc and not has_term:
+                end_list = np.nonzero(np.asarray(trunc_c, dtype=bool))[0].tolist()
+            else:
+                end_list = np.nonzero(np.asarray(term_c, dtype=bool) | np.asarray(trunc_c, dtype=bool))[0].tolist()
+            n_end = len(end_list)
+            if n_end:
+                eps = c.get("episodes") or []
+                if "end_reasons" in c and c["end_reasons"] is not None:
+                    er = c["end_reasons"]
+                    end_reasons = [er.get(idx) for idx in end_list]
+                else:
+                    end_reasons = [e.get("end") for e in eps] if len(eps) == n_end else [None] * n_end
+                if "end_episodes" in c and c["end_episodes"] is not None:
+                    ee = c["end_episodes"]
+                    end_episodes = [ee.get(idx) for idx in end_list]
+                else:
+                    end_episodes = list(eps) if len(eps) == n_end else [None] * n_end
+            else:
+                end_reasons = []
+                end_episodes = []
+
+            if ep_arr is not None and T > 1:
+                ep_diff = ep_arr[1:] != ep_arr[:-1]
+                ep_ch = (np.nonzero(ep_diff)[0] + 1) if bool(np.any(ep_diff)) else ()
+            else:
+                ep_ch = ()
+            if len(ep_ch) == 0 and n_end == 0:
+                pts = (0, T)
+            else:
+                pts_set = {0, T}
+                for x in ep_ch:
+                    pts_set.add(int(x))
+                for x in end_list:
+                    pts_set.add(x + 1)
+                pts = sorted(pts_set)
+
+            e_ptr = 0
+            for s_idx in range(len(pts) - 1):
+                a, b = pts[s_idx], pts[s_idx + 1]
+                if ep_arr is not None:
+                    v_ep = ep_arr[a]
+                    ep_seg = v_ep.item() if isinstance(v_ep, np.generic) else v_ep
+                else:
+                    ep_seg = ep_scalar
+                if rows and ep_seg is not None and st.get("ep_id") is not None and ep_seg != st["ep_id"]:
+                    self._discard_rows(st)
+
+                is_end = (e_ptr < n_end and b - 1 == end_list[e_ptr])
+                seg_raw = np.asarray(raw[off + a : off + b], dtype=np.float32)
+                seg_act = np.asarray(act[off + a : off + b], dtype=np.int64)
+                if is_end:
+                    ep_dict = end_episodes[e_ptr]
+                    ep_reason = end_reasons[e_ptr]
+                    if self._episode_qualifies(ep_dict, ep_reason):
+                        if rows:
+                            ep_raw = np.concatenate([r[0] for r in rows] + [seg_raw], axis=0)
+                            ep_act = np.concatenate([r[1] for r in rows] + [seg_act], axis=0)
+                        else:
+                            ep_raw = np.array(seg_raw, dtype=np.float32, copy=True)
+                            ep_act = np.array(seg_act, dtype=np.int64, copy=True)
+                        k = len(ep_act)
+                        if self.score_mode == "sector-speed":
+                            row_sec = np.rint(ep_raw[:, self.sector_col] * self.n_sectors).astype(np.int32)
+                            kept_k = 0
+                            for sp in (ep_dict.get("splits") or ()):
+                                nxt = int(sp[0])
+                                sec_k = self.n_sectors if nxt == 99 else (nxt - 1)
+                                if sec_k not in self.sector_max_s:
+                                    continue
+                                dt_s = float(sp[1])
+                                if 0.0 < dt_s <= self.sector_max_s[sec_k]:
+                                    mask = (row_sec == sec_k)
+                                    mk = int(mask.sum())
+                                    if mk > 0:
+                                        w = max(self.min_speed_weight,
+                                                (self.sector_max_s[sec_k] - dt_s) * 1000.0 / self.speed_scale_ms)
+                                        committed_raw.append(ep_raw[mask])
+                                        committed_act.append(ep_act[mask])
+                                        committed_w.append(np.full(mk, w, dtype=np.float32))
+                                        committed_sec.append(np.full(mk, sec_k, dtype=np.int32))
+                                        kept_k += mk
+                            self.confirmed += kept_k
+                            self.discarded += (k - kept_k)
+                        elif k:
+                            sr_ms = float(ep_dict["sr_ms_end"])
+                            w = max(self.min_speed_weight, (self.finish_max_ms - sr_ms) / self.speed_scale_ms)
+                            self.confirmed += k
+                            committed_raw.append(ep_raw)
+                            committed_act.append(ep_act)
+                            committed_w.append(np.full(k, w, dtype=np.float32))
+                            committed_sec.append(np.zeros(k, dtype=np.int32))
+                        rows.clear()
+                        st["count"] = 0
+                    else:
+                        self.discarded += int(st.get("count", 0)) + (b - a)
+                        rows.clear()
+                        st["count"] = 0
+                    st["ep_id"] = None
+                    e_ptr += 1
+                else:
+                    seg_len = b - a
+                    if seg_len > 0:
+                        rows.append((np.array(seg_raw, dtype=np.float32, copy=True),
+                                     np.array(seg_act, dtype=np.int64, copy=True)))
+                        st["count"] = int(st.get("count", 0)) + seg_len
+                        if ep_seg is not None:
+                            st["ep_id"] = ep_seg
+                        while st["count"] > self.max_pending and rows:
+                            excess = st["count"] - self.max_pending
+                            head_raw, head_act = rows[0]
+                            hlen = len(head_act)
+                            if hlen <= excess:
+                                rows.pop(0)
+                                st["count"] -= hlen
+                                self.discarded += hlen
+                            else:
+                                rows[0] = (head_raw[excess:], head_act[excess:])
+                                st["count"] -= excess
+                                self.discarded += excess
+
+            if not rows:
+                pending.pop(key, None)
+            off = end_off
+
+        if committed_act:
+            all_raw = np.concatenate(committed_raw, axis=0)
+            all_act = np.concatenate(committed_act, axis=0)
+            all_w = np.concatenate(committed_w, axis=0)
+            all_sec = np.concatenate(committed_sec, axis=0)
+            self._append(all_raw, all_act, all_w, all_w, sec=all_sec)
+        return self.added - before
 
     def offer(self, chunks: list, raw: np.ndarray, act: np.ndarray, ret: np.ndarray, adv: np.ndarray,
               adv_std: float) -> int:
@@ -99,6 +367,8 @@ class SILBuffer:
         any other way first (death, stall, cap, error). Chunks of one worker must come in order; worker restarts
         (`worker_uid`), chunk gaps (`chunk_seq`), or life changes (`episode_id`) discard any prior pending rows for
         that worker key. Returns the rows confirmed by this call."""
+        if self.score_mode in ("finish-speed", "sector-speed"):
+            return self._offer_finish_speed(chunks, raw, act)
         thr = self.adv_min * adv_std if adv_std > 0 else np.inf
         before = self.added
         committed = []
@@ -179,14 +449,20 @@ class SILBuffer:
                 end_list = np.nonzero(np.asarray(term_c, dtype=bool) | np.asarray(trunc_c, dtype=bool))[0].tolist()
             n_end = len(end_list)
             if n_end:
+                eps = c.get("episodes") or []
                 if "end_reasons" in c and c["end_reasons"] is not None:
                     er = c["end_reasons"]
                     end_reasons = [er.get(idx) for idx in end_list]
                 else:
-                    eps = c.get("episodes") or []
                     end_reasons = [e.get("end") for e in eps] if len(eps) == n_end else [None] * n_end
+                if "end_episodes" in c and c["end_episodes"] is not None:
+                    ee = c["end_episodes"]
+                    end_episodes = [ee.get(idx) for idx in end_list]
+                else:
+                    end_episodes = list(eps) if len(eps) == n_end else [None] * n_end
             else:
                 end_reasons = []
+                end_episodes = []
 
             if T > 0:
                 sec_c = sec_col_arr[off:end_off] if sec_col_arr is not None else None
@@ -222,7 +498,15 @@ class SILBuffer:
 
                     if non_end_hi > a:
                         n_pre = non_end_hi - a
-                        if sec_c is not None:
+                        if self.confirm_mode == "fast-clean-birth":
+                            while c_ptr < all_c_ptr and cand_all[c_ptr] - off < non_end_hi:
+                                i = cand_all[c_ptr]
+                                c_ptr += 1
+                                rows.append([0, i, int(act[i]), float(ret[i]), float(adv[i] / adv_std)])
+                                if ep_seg is not None:
+                                    st["ep_id"] = ep_seg
+                            st["n"] += n_pre
+                        elif sec_c is not None:
                             seg_max = float(sec_c[a:non_end_hi].max()) if (rows or c_ptr < all_c_ptr) else -np.inf
                             prev_t = a
                             while c_ptr < all_c_ptr and cand_all[c_ptr] - off < non_end_hi:
@@ -325,12 +609,17 @@ class SILBuffer:
                         if c_ptr < all_c_ptr and cand_all[c_ptr] - off == t_end:
                             i = cand_all[c_ptr]
                             c_ptr += 1
-                            key_t = float(sec_c[t_end]) if sec_c is not None else st["n"] + horizon
+                            if self.confirm_mode == "fast-clean-birth":
+                                key_t = 0
+                            elif sec_c is not None:
+                                key_t = float(sec_c[t_end])
+                            else:
+                                key_t = st["n"] + horizon
                             rows.append([key_t, i, int(act[i]), float(ret[i]), float(adv[i] / adv_std)])
                             if ep_seg is not None:
                                 st["ep_id"] = ep_seg
                         if rows:
-                            if end_reasons[e_ptr] == "LevelFinish":
+                            if self._episode_qualifies(end_episodes[e_ptr], end_reasons[e_ptr]):
                                 self.confirmed += len(rows)
                                 committed.extend(rows)
                             else:
@@ -367,17 +656,37 @@ class SILBuffer:
         self._append(np.stack([r[1] for r in rows]), [r[2] for r in rows], [r[3] for r in rows], [r[4] for r in rows])
 
     def _trim(self):
+        if self.score_mode == "sector-speed" and self.sector_max_s:
+            per_sec = max(1, self.capacity // len(self.sector_max_s))
+            parts = []
+            trimmed = False
+            for s in sorted(self.sector_max_s):
+                idx_s = np.flatnonzero(self.sec == s)
+                if len(idx_s) > per_sec:
+                    top = np.argpartition(-self.score[idx_s], per_sec - 1)[:per_sec]
+                    parts.append(idx_s[top])
+                    trimmed = True
+                elif len(idx_s):
+                    parts.append(idx_s)
+            if trimmed:
+                keep = np.sort(np.concatenate(parts)) if parts else np.zeros(0, np.intp)
+                self._take(keep)
+            return
         if len(self) > self.capacity:
             keep = np.sort(np.argpartition(-self.score, self.capacity - 1)[:self.capacity])
             self._take(keep)
 
     def _take(self, idx):
-        self.raw, self.act, self.ret, self.score = self.raw[idx], self.act[idx], self.ret[idx], self.score[idx]
+        self.raw, self.act, self.ret, self.score, self.sec = (
+            self.raw[idx], self.act[idx], self.ret[idx], self.score[idx], self.sec[idx],
+        )
         self._rev += 1
 
     def refresh(self, value_fn, obs_n: np.ndarray, adv_std: float, chunk: int = 16384) -> int:
         """Re-score with the current value head (value_fn: normalised obs -> values) and drop the rows that no longer
         beat it by keep_min; returns how many were dropped."""
+        if self.score_mode in ("finish-speed", "sector-speed"):
+            return 0
         if len(self) == 0 or not adv_std > 0:
             return 0
         v = np.concatenate([value_fn(obs_n[i:i + chunk]) for i in range(0, len(obs_n), chunk)])

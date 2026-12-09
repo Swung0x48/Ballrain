@@ -285,12 +285,22 @@ class ProcessSnapshot:
                         _check(k32.VirtualProtectEx(self.hproc, ctypes.c_void_p(gbase), gsize, gprot, ctypes.byref(old)), f"guard {gbase:#x}")
                     stats["guards"] = stats.get("guards", 0) + 1
                 for base, size, prot, typ, ab, data in img.regions:
-                    mbi = MBI()
-                    k32.VirtualQueryEx(self.hproc, ctypes.c_void_p(base), ctypes.byref(mbi), ctypes.sizeof(mbi))
-                    if int(mbi.State) != MEM_COMMIT or int(mbi.RegionSize) < size:
-                        flags = MEM_COMMIT | (MEM_RESERVE if int(mbi.State) == MEM_FREE else 0)
-                        _check(k32.VirtualAllocEx(self.hproc, ctypes.c_void_p(base), size, flags, prot), f"recommit {base:#x}")
-                        stats["recommitted"] += 1
+                    pos, end = base, base + size
+                    while pos < end:
+                        mbi = MBI()
+                        _check(k32.VirtualQueryEx(self.hproc, ctypes.c_void_p(pos), ctypes.byref(mbi), ctypes.sizeof(mbi)),
+                               f"query {pos:#x}")
+                        step = min(end - pos, int(mbi.BaseAddress) + int(mbi.RegionSize) - pos)
+                        if step <= 0:
+                            raise SnapshotError(f"query stuck at {pos:#x}")
+                        if int(mbi.State) != MEM_COMMIT:
+                            if typ == MEM_IMAGE:
+                                raise SnapshotError(f"image region {pos:#x} not committed (state={int(mbi.State):#x})")
+                            flags = MEM_COMMIT | (MEM_RESERVE if int(mbi.State) == MEM_FREE else 0)
+                            _check(k32.VirtualAllocEx(self.hproc, ctypes.c_void_p(pos), step, flags, prot),
+                                   f"recommit {pos:#x}")
+                            stats["recommitted"] += 1
+                        pos += step
                     self._write(base, data)
                     stats["written"] += size
             finally:

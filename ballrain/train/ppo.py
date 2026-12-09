@@ -162,13 +162,24 @@ def normalize_tensor(x: torch.Tensor, rms: dict, clip: float = 10.0, stats=None)
     return out
 
 
-def _mlp(n_in, hidden, n_out, act, out_gain):
+_ACTIVATIONS = {
+    "tanh": nn.Tanh,
+    "relu": nn.ReLU,
+    "silu": nn.SiLU,
+    "leaky_relu": nn.LeakyReLU,
+}
+
+
+def _mlp(n_in, hidden, n_out, act, out_gain, layer_norm: bool = False):
     layers, d = [], n_in
     for h in hidden:
         lin = nn.Linear(d, h)
         nn.init.orthogonal_(lin.weight, np.sqrt(2))
         nn.init.zeros_(lin.bias)
-        layers += [lin, act()]
+        layers.append(lin)
+        if layer_norm:
+            layers.append(nn.LayerNorm(h))
+        layers.append(act())
         d = h
     out = nn.Linear(d, n_out)
     nn.init.orthogonal_(out.weight, out_gain)
@@ -177,11 +188,23 @@ def _mlp(n_in, hidden, n_out, act, out_gain):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, n_obs: int, n_act: int, hidden=(256, 256), act: str = "tanh", actor_heads: str = "single"):
+    def __init__(
+        self,
+        n_obs: int,
+        n_act: int,
+        hidden=(256, 256),
+        act: str = "tanh",
+        actor_heads: str = "single",
+        layer_norm: bool = False,
+    ):
         super().__init__()
-        a = {"tanh": nn.Tanh, "relu": nn.ReLU}[act]
-        self.pi = _mlp(n_obs, hidden, n_act, a, 0.01)
-        self.v = _mlp(n_obs, hidden, 1, a, 1.0)
+        if act not in _ACTIVATIONS:
+            raise ValueError(f"unsupported activation {act!r}; expected one of {tuple(_ACTIVATIONS)}")
+        a = _ACTIVATIONS[act]
+        self.act_name = act
+        self.layer_norm = bool(layer_norm)
+        self.pi = _mlp(n_obs, hidden, n_act, a, 0.01, layer_norm=self.layer_norm)
+        self.v = _mlp(n_obs, hidden, 1, a, 1.0, layer_norm=self.layer_norm)
 
         if actor_heads not in ("single", "ball_type"):
             raise ValueError(f"unsupported actor_heads {actor_heads!r}")
@@ -285,23 +308,61 @@ class NumpyPolicy:
         self.heads_mode = model.actor_heads
         self.refresh(model)
 
+    @staticmethod
+    def _extract_layers(seq):
+        mods = list(seq)
+        layers = []
+        for i, m in enumerate(mods):
+            if isinstance(m, nn.Linear):
+                w = m.weight.detach().cpu().numpy().astype(np.float32).T.copy()
+                b = m.bias.detach().cpu().numpy().astype(np.float32)
+                ln_w = ln_b = None
+                ln_eps = 1e-5
+                if i + 1 < len(mods) and isinstance(mods[i + 1], nn.LayerNorm):
+                    ln = mods[i + 1]
+                    ln_w = ln.weight.detach().cpu().numpy().astype(np.float32) if ln.weight is not None else None
+                    ln_b = ln.bias.detach().cpu().numpy().astype(np.float32) if ln.bias is not None else None
+                    ln_eps = float(ln.eps)
+                layers.append((w, b, ln_w, ln_b, ln_eps))
+        return layers
+
     def refresh(self, model: ActorCritic):
         def lin(m):
             return (m.weight.detach().cpu().numpy().astype(np.float32).T.copy(),
                     m.bias.detach().cpu().numpy().astype(np.float32))
-        self.tanh = isinstance(model.pi[1], nn.Tanh)
-        self.pi_hidden = [lin(m) for m in model.pi[:-1] if isinstance(m, nn.Linear)]
+
+        act_mod = next((m for m in model.pi[:-1] if isinstance(m, (nn.Tanh, nn.ReLU, nn.SiLU, nn.LeakyReLU))), None)
+        if isinstance(act_mod, nn.Tanh):
+            self.act_name = "tanh"
+        elif isinstance(act_mod, nn.SiLU):
+            self.act_name = "silu"
+        elif isinstance(act_mod, nn.LeakyReLU):
+            self.act_name = "leaky_relu"
+        else:
+            self.act_name = "relu"
+        self.tanh = self.act_name == "tanh"
+        self.pi_hidden = self._extract_layers(model.pi[:-1])
         self.pi_heads = [lin(model.pi[-1])] + ([lin(h) for h in model.extra_heads] if self.heads_mode == "ball_type" else [])
-        self.v_hidden = [lin(m) for m in model.v[:-1] if isinstance(m, nn.Linear)]
+        self.v_hidden = self._extract_layers(model.v[:-1])
         self.v_out = lin(model.v[-1])
 
     def _hidden(self, x, layers):
-        for W, b in layers:
-            x = x @ W + b
-            if self.tanh:
+        for w, b, ln_w, ln_b, ln_eps in layers:
+            x = x @ w + b
+            if ln_w is not None:
+                mean = x.mean(axis=-1, keepdims=True)
+                var = ((x - mean) ** 2).mean(axis=-1, keepdims=True)
+                x = (x - mean) / np.sqrt(var + np.float32(ln_eps)) * ln_w
+                if ln_b is not None:
+                    x = x + ln_b
+            if self.act_name == "tanh":
                 np.tanh(x, out=x)
-            else:
+            elif self.act_name == "relu":
                 np.maximum(x, 0, out=x)
+            elif self.act_name == "silu":
+                x = x / (np.float32(1.0) + np.exp(-np.clip(x, -80.0, 80.0)))
+            elif self.act_name == "leaky_relu":
+                x = np.where(x > 0, x, np.float32(0.01) * x)
         return x
 
     def logits(self, x: np.ndarray) -> np.ndarray:
@@ -329,6 +390,68 @@ class NumpyPolicy:
         a = int(np.searchsorted(np.cumsum(p), rng.random() * p.sum(), side="right"))
         a = min(a, len(p) - 1)
         return a, np.float32(logp_all[a]), np.float32(self.value(x32))
+
+
+@torch.no_grad()
+def actor_health_metrics(model: ActorCritic, obs_norm, max_rows: int = 2048) -> dict[str, float]:
+    """Compute actor saturation / dead-unit, weight-norm, logit-L2 and action-margin diagnostics."""
+    was_training = model.training
+    model.eval()
+    try:
+        dev = next(model.parameters()).device
+        if torch.is_tensor(obs_norm):
+            x = obs_norm[:max_rows].to(device=dev, dtype=torch.float32)
+        else:
+            x = torch.as_tensor(np.asarray(obs_norm[:max_rows], dtype=np.float32), dtype=torch.float32, device=dev)
+        if x.numel() == 0:
+            return {}
+        out: dict[str, float] = {}
+        h = x
+        lin_idx = 0
+        act_idx = 0
+        sat_vals: list[float] = []
+        dead_vals: list[float] = []
+        sq_sum = 0.0
+        for m in model.pi[:-1]:
+            if isinstance(m, nn.Linear):
+                w = m.weight.detach()
+                w2 = float((w * w).sum().item())
+                out[f"actor_w_norm_l{lin_idx}"] = float(w2 ** 0.5)
+                sq_sum += w2
+                lin_idx += 1
+            h = m(h)
+            if isinstance(m, nn.Tanh):
+                v = float((h.abs() > 0.99).float().mean().item())
+                out[f"sat99_l{act_idx}"] = v
+                sat_vals.append(v)
+                act_idx += 1
+            elif isinstance(m, (nn.ReLU, nn.SiLU, nn.LeakyReLU)):
+                v = float((h.max(dim=0).values <= 0.0).float().mean().item())
+                out[f"dead_relu_l{act_idx}"] = v
+                dead_vals.append(v)
+                act_idx += 1
+        heads = [model.pi[-1]] + (list(model.extra_heads) if model.actor_heads == "ball_type" else [])
+        head_norms = []
+        for hd in heads:
+            w = hd.weight.detach()
+            w2 = float((w * w).sum().item())
+            head_norms.append(float(w2 ** 0.5))
+            sq_sum += w2
+        out["actor_w_norm_out"] = float(np.mean(head_norms))
+        out["actor_w_norm"] = float(sq_sum ** 0.5)
+        if sat_vals:
+            out["sat99"] = float(np.mean(sat_vals))
+        if dead_vals:
+            out["dead_relu"] = float(np.mean(dead_vals))
+        logits = model.actor_logits(x)
+        centered = logits - logits.mean(dim=-1, keepdim=True)
+        out["logit_l2"] = float(centered.norm(dim=-1).median().item())
+        if logits.shape[-1] >= 2:
+            top2 = logits.topk(2, dim=-1).values
+            out["margin_med"] = float((top2[:, 0] - top2[:, 1]).median().item())
+        return out
+    finally:
+        model.train(was_training)
 
 
 _GAE_CUDA_GRAPHS: dict = {}
@@ -652,7 +775,7 @@ def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], 
                            b_sobs, b_sact, b_sret, b_smask, c_scoef, c_sscale,
                            b_alp, b_aw, c_acoef, c_ascale,
                            clip: float, vf_coef: float, ent_coef: float, max_grad_norm: float,
-                           sil_vcoef: float, sil_wmax: float,
+                           sil_vcoef: float, sil_wmax: float, sil_fixed_weight: bool,
                            use_teacher: bool, has_tw: bool, use_demo: bool, use_sil: bool, use_anchor: bool,
                            value_only: bool, active_heads: tuple[int, ...] | None,
                            out_s: torch.Tensor, do_step: bool = True) -> None:
@@ -685,7 +808,7 @@ def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], 
         else:
             logits = model.actor_logits(b_obs, active=active_heads)
             dl = sl = None
-        if use_sil:
+        if use_sil and not sil_fixed_weight:
             v_all = model.v(torch.cat([b_obs, b_sobs], dim=0)).squeeze(-1)
             v, sv = v_all.split([M, b_sobs.shape[0]], dim=0)
         else:
@@ -724,14 +847,19 @@ def _ppo_minibatch_compute(model: ActorCritic, opt, params: list[torch.Tensor], 
 
     s_pg = s_w = s_pos = zero
     if use_sil:
-        gap = b_sret - sv
-        w = (gap.detach() / c_sscale).clamp(0.0, sil_wmax)
-        smf = b_smask.to(w.dtype)
+        smf = b_smask.to(logits.dtype)
         s_cnt = smf.sum().clamp(min=1.0)
         s_logp = torch.log_softmax(sl, -1).gather(-1, b_sact[:, None]).squeeze(-1)
-        s_pg = -(w * s_logp * smf).sum() / s_cnt
-        s_vl = 0.5 * ((gap.clamp(min=0.0) ** 2) * smf).sum() / s_cnt / (c_sscale * c_sscale)
-        loss = loss + c_scoef * (s_pg + sil_vcoef * s_vl)
+        if sil_fixed_weight:
+            w = b_sret.clamp(0.0, sil_wmax)
+            s_pg = -(w * s_logp * smf).sum() / s_cnt
+            loss = loss + c_scoef * s_pg
+        else:
+            gap = b_sret - sv
+            w = (gap.detach() / c_sscale).clamp(0.0, sil_wmax)
+            s_pg = -(w * s_logp * smf).sum() / s_cnt
+            s_vl = 0.5 * ((gap.clamp(min=0.0) ** 2) * smf).sum() / s_cnt / (c_sscale * c_sscale)
+            loss = loss + c_scoef * (s_pg + sil_vcoef * s_vl)
         s_w = (w * smf).sum() / s_cnt
         s_pos = ((w > 0).to(w.dtype) * smf).sum() / s_cnt
 
@@ -811,7 +939,7 @@ def _get_or_capture_epoch_graph(
     dev: torch.device, key: tuple, n: int, n_obs: int, n_act: int, mb_sizes: tuple[int, ...],
     D_cap: int, dm_cap: int, S_cap: int, sm_cap: int,
     clip: float, vf_coef: float, ent_coef: float, max_grad_norm: float,
-    sil_vcoef: float, sil_wmax: float,
+    sil_vcoef: float, sil_wmax: float, sil_fixed_weight: bool,
     use_teacher: bool, has_tw: bool, use_demo: bool, use_sil: bool, use_anchor: bool,
     value_only: bool, active_heads: tuple[int, ...] | None, use_gpu_rng: bool,
     init_tensors: dict,
@@ -968,7 +1096,7 @@ def _get_or_capture_epoch_graph(
                 p_alp[mb] if p_alp is not None else None,
                 p_aw[mb] if p_aw is not None else None,
                 bufs["c_acoef"], bufs["c_ascale"][mb],
-                clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
+                clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax, sil_fixed_weight,
                 use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, active_heads,
                 bufs["ep_out"][mb], do_step=True,
             )
@@ -1010,7 +1138,8 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                anchor_logp=None, anchor_weight=None, anchor_coef: float = 0.0, value_only: bool = False,
                demo_obs=None, demo_act=None, demo_coef: float = 0.0, demo_batch: int = 256,
                sil_obs=None, sil_act=None, sil_ret=None, sil_coef: float = 0.0, sil_scale: float = 1.0,
-               sil_batch: int = 256, sil_vcoef: float = 0.01, sil_wmax: float = 5.0) -> dict:
+               sil_batch: int = 256, sil_vcoef: float = 0.01, sil_wmax: float = 5.0,
+               sil_fixed_weight: bool = False) -> dict:
     """teacher_logp (n, n_act) log-probabilities of a frozen teacher policy on the batch states, teacher_mask (n,) bool:
     the loss gets + teacher_coef * KL(teacher || policy) averaged over the masked states of each minibatch (e.g. keep the
     back half of a level near a faster earlier policy while the front changes); stats teacher_kl / teacher_n.
@@ -1060,7 +1189,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
     # self-imitation (ballrain.train.sil, train_m2 --sil-coef): the policy's own better-than-expected actions, weighted
     # by clamp((R - V(s)) / sil_scale, 0, sil_wmax) with V(s) detached, plus a one-sided value term
     use_sil = (sil_obs is not None and sil_act is not None and sil_ret is not None and sil_coef > 0 and not value_only
-               and len(sil_act) > 0 and sil_scale > 0 and sil_batch > 0)
+               and len(sil_act) > 0 and (sil_fixed_weight or sil_scale > 0) and sil_batch > 0)
     if use_sil:
         s_obs = torch.as_tensor(sil_obs, dtype=torch.float32, device=dev)
         s_act = torch.as_tensor(sil_act, dtype=torch.long, device=dev)
@@ -1112,13 +1241,20 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                     stats["demo_acc"].append(float((dl.argmax(-1) == d_act[di]).float().mean()))
                 if use_sil:
                     si = torch.randint(0, len(s_act), (min(sil_batch, len(s_act)),), generator=gen)
-                    sl, sv = model(s_obs[si])
-                    gap = s_ret[si] - sv
-                    w = (gap.detach() / sil_scale).clamp(0.0, sil_wmax)
-                    s_logp = torch.log_softmax(sl, -1).gather(-1, s_act[si, None]).squeeze(-1)
-                    s_pg = -(w * s_logp).mean()
-                    s_vl = 0.5 * (gap.clamp(min=0.0) ** 2).mean() / (sil_scale ** 2)
-                    loss = loss + sil_coef * (s_pg + sil_vcoef * s_vl)
+                    if sil_fixed_weight:
+                        sl = model.actor_logits(s_obs[si])
+                        w = s_ret[si].clamp(0.0, sil_wmax)
+                        s_logp = torch.log_softmax(sl, -1).gather(-1, s_act[si, None]).squeeze(-1)
+                        s_pg = -(w * s_logp).mean()
+                        loss = loss + sil_coef * s_pg
+                    else:
+                        sl, sv = model(s_obs[si])
+                        gap = s_ret[si] - sv
+                        w = (gap.detach() / sil_scale).clamp(0.0, sil_wmax)
+                        s_logp = torch.log_softmax(sl, -1).gather(-1, s_act[si, None]).squeeze(-1)
+                        s_pg = -(w * s_logp).mean()
+                        s_vl = 0.5 * (gap.clamp(min=0.0) ** 2).mean() / (sil_scale ** 2)
+                        loss = loss + sil_coef * (s_pg + sil_vcoef * s_vl)
                     stats["sil_pg"].append(s_pg.item())
                     stats["sil_w"].append(w.mean().item())
                     stats["sil_pos"].append(float((w > 0).float().mean()))
@@ -1197,8 +1333,11 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
         else:
             batch_active_heads = None
 
-        is_std_adam = (isinstance(opt, torch.optim.Adam) and type(opt).step is torch.optim.Adam.step
-                       and "step" not in opt.__dict__)
+        is_std_adam = (
+            ((type(opt) is torch.optim.Adam and type(opt).step is torch.optim.Adam.step)
+             or (type(opt) is torch.optim.AdamW and type(opt).step is torch.optim.AdamW.step))
+            and "step" not in opt.__dict__
+        )
         can_cuda_graph = (dev.type == "cuda" and is_std_adam
                           and bool(opt.param_groups) and all(g.get("capturable", False) for g in opt.param_groups))
         # Check target_kl per epoch on accelerator (4 syncs/upd instead of 64) so CUDAGraph stays active
@@ -1221,6 +1360,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
         c_tcoef_t, c_dcoef_t, c_scoef_t, c_sscale_t, c_acoef_t = c_vec.unbind(0)
         param_ptrs = tuple(p.data_ptr() for p in params) if can_cuda_graph else ()
         lr_tuple = tuple(float(g["lr"]) for g in opt.param_groups) if can_cuda_graph else ()
+        wd_tuple = tuple(float(g.get("weight_decay", 0.0)) for g in opt.param_groups) if can_cuda_graph else ()
         n_mb = len(bounds)
         mb_sizes = tuple(j - i for i, j in bounds)
         ep_buf = torch.empty((n_mb, 16), dtype=torch.float32, device=dev)
@@ -1238,8 +1378,9 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                 S_cap = max(1024, 1 << (len(s_act) - 1).bit_length()) if use_sil else 0
                 g_key = ("epoch", id(model), n, n_obs, n_act, mb_sizes, D_cap, dm_cap, S_cap, sm_cap,
                          batch_active_heads, use_teacher, has_tw, use_anchor, use_demo, use_sil,
-                         value_only, use_gpu_rng, float(clip), float(vf_coef), float(ent_coef),
-                         float(max_grad_norm), float(sil_vcoef), float(sil_wmax), lr_tuple, param_ptrs, st_ptrs)
+                         bool(sil_fixed_weight), value_only, use_gpu_rng, float(clip), float(vf_coef), float(ent_coef),
+                         float(max_grad_norm), float(sil_vcoef), float(sil_wmax),
+                         type(opt).__name__, lr_tuple, wd_tuple, param_ptrs, st_ptrs)
                 cache = getattr(opt, "_ppo_cuda_graphs", None)
                 if cache is None or g_key not in cache:
                     init_t = {
@@ -1267,7 +1408,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                     epoch_graph, epoch_bufs = _get_or_capture_epoch_graph(
                         model, opt, params, act_p, dev, g_key, n, n_obs, n_act, mb_sizes,
                         D_cap, dm_cap, S_cap, sm_cap,
-                        clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
+                        clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax, bool(sil_fixed_weight),
                         use_teacher, has_tw, use_demo, use_sil, use_anchor,
                         value_only, batch_active_heads, use_gpu_rng, init_t,
                     )
@@ -1421,7 +1562,7 @@ def ppo_update(model: ActorCritic, opt, batch: dict, epochs: int, minibatch: int
                     a_w[idx] if (use_anchor and not value_only) else None,
                     c_acoef_t,
                     torch.tensor(ascale, dtype=torch.float32, device=dev),
-                    clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax,
+                    clip, vf_coef, ent_coef, max_grad_norm, sil_vcoef, sil_wmax, bool(sil_fixed_weight),
                     use_teacher, has_tw, use_demo, use_sil, use_anchor, value_only, batch_active_heads,
                     eager_out, do_step=not sync_per_mb,
                 )

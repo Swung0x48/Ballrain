@@ -19,10 +19,35 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+def _kill_tree(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
+    """Terminate a bridge process and its child process tree cross-platform."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        return
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for sig in (signal.SIGTERM, sigkill):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        if sig == signal.SIGTERM:
+            try:
+                proc.wait(timeout=grace_s)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -61,9 +86,13 @@ def main(argv=None) -> int:
         (out / "STOP").unlink(missing_ok=True)
         (out / "heartbeat.json").unlink(missing_ok=True)
         cmd = [sys.executable, str(REPO / "scripts" / "remote_worker_m2.py"), "--tag", a.tag] + rest
-        so = open(out / "bridge_stdout.txt", "ab")
-        proc = subprocess.Popen(cmd, cwd=str(REPO), stdout=so, stderr=subprocess.STDOUT,
-                                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        popen_kw = dict(cwd=str(REPO), stderr=subprocess.STDOUT)
+        if os.name == "nt":
+            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kw["start_new_session"] = True
+        with open(out / "bridge_stdout.txt", "ab") as so:
+            proc = subprocess.Popen(cmd, stdout=so, **popen_kw)
         log(f"bridge started (pid {proc.pid})")
         return proc
 
@@ -74,7 +103,7 @@ def main(argv=None) -> int:
             proc.wait(timeout=150)  # the bridge waits up to 120 s for its workers
         except subprocess.TimeoutExpired:
             log(f"bridge pid {proc.pid} did not stop: killing its process tree")
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+            _kill_tree(proc)
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:

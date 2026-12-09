@@ -618,6 +618,7 @@ _MODEL_GROUPS = (
               "follower_sources", "follower_near", "paused", "since_checkpoint")),
     ("contacts", ("contacts", "contact_agg", "rails_lr")),
     ("pickups", ("pickups", "pickups_left")),
+    ("pressure", ("pressure", "pressure_agg")),
 )
 _MODEL_MEMO: dict = {}
 _CK_MEMO: dict = {}  # run name -> (checkpoint key, slim checkpoint)
@@ -682,7 +683,8 @@ def model_info(run: Run) -> dict | None:
             "hidden": [int(x) for x in str(a.get("hidden", "256,256")).split(",") if x.strip()],
             "activation": str(a.get("activation", "tanh")), "heads": str(a.get("actor_heads") or "single"),
             "action_repeat": int(a.get("action_repeat") or 1), "features": str(f.get("version") or ""),
-            "groups": groups, "params": params, "init_from": bool(a.get("init_from")), "pickups": bool(f.get("pickups"))}
+            "groups": groups, "params": params, "init_from": bool(a.get("init_from")), "pickups": bool(f.get("pickups")),
+            "pressure": bool(f.get("pressure"))}
     _MODEL_MEMO[run.name] = (key, info)
     return info
 
