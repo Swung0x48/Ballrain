@@ -186,7 +186,7 @@ def highlight_public() -> dict | None:
         v = j.get(k)
         return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
-    out = {"run": s("run", 8), "update": i("update"), "episode_at": s("episode_at", 16), "recorded_at": s("recorded_at", 16),
+    out = {"run": s("run", 24), "update": i("update"), "episode_at": s("episode_at", 16), "recorded_at": s("recorded_at", 16),
            "tz": s("tz", 10), "sr_ms": i("sr_ms"), "k": i("k"), "tas_ms": i("tas_ms"), "backend": s("backend", 32),
            "matched": j.get("matched") is True,
            "duration_s": j.get("duration_s") if isinstance(j.get("duration_s"), (int, float)) else None,
@@ -195,7 +195,7 @@ def highlight_public() -> dict | None:
            "episode_ts": D.ts_from_label(j.get("episode_at"), j.get("tz")),
            # file names of this recording's set, as its json lists them (never a leftover file)
            "video": video, "overlay": overlay}
-    if out["run"] is None or not re.fullmatch(r"r\d+", out["run"]) or out["sr_ms"] is None or out["k"] is None:
+    if out["run"] is None or not re.fullmatch(r"[a-z][a-z0-9-]*", out["run"]) or out["sr_ms"] is None or out["k"] is None:
         return None
     if R.check(json.dumps(out, ensure_ascii=False)):
         return None
