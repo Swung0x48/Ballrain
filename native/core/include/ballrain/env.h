@@ -164,6 +164,8 @@ struct StepInfo {
     double wall_push = 0.0;
     double camera_off_quarter_pen = 0.0;
     std::string zone_terminal_name;
+    std::optional<int> points;
+    std::optional<int> lives;
 };
 
 class BallanceEnv {

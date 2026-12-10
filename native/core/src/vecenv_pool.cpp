@@ -576,13 +576,12 @@ static Json build_episode_json(int slot_idx, const WorkerRolloutCfg &wc, const W
         d.set("end_z", Json());
     }
     const Session *sess = const_cast<BallanceEnv &>(env).session();
-    if (sess) {
-        d.set("points_end", Json::integer(sess->tracker().points()));
-        d.set("lives_end", Json::integer(sess->tracker().lives()));
-    } else {
-        d.set("points_end", Json());
-        d.set("lives_end", Json());
-    }
+    std::optional<int> pts = info.points;
+    std::optional<int> lvs = info.lives;
+    if (!pts && sess) pts = sess->tracker().points();
+    if (!lvs && sess) lvs = sess->tracker().lives();
+    d.set("points_end", pts ? Json::integer(*pts) : Json());
+    d.set("lives_end", lvs ? Json::integer(*lvs) : Json());
     Json act_arr = Json::array();
     for (int k = 0; k < 9; ++k) act_arr.push(Json::integer(ep.actions[k]));
     d.set("actions", std::move(act_arr));

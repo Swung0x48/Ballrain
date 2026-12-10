@@ -868,6 +868,8 @@ bool BallanceEnv::reset_into(float *obs_out, bool relaunch, StepInfo *info, bool
         info->frames_done = sess_->frames_done();
         info->sr_ms = sess_->tracker().sr_ms();
         info->sector = sess_->tracker().sector();
+        info->points = sess_->tracker().points();
+        info->lives = sess_->tracker().lives();
     }
     return true;
 }
@@ -1171,6 +1173,8 @@ void BallanceEnv::step_into(int action, float *obs_out, bool &terminated, bool &
     info.frames_done = s->frames_done();
     info.sr_ms = t.sr_ms();
     info.sector = t.sector();
+    info.points = t.points();
+    info.lives = t.lives();
     info.camera_off_quarter = cam_bad;
     if (terminated || truncated) {
         info.episode_end = cam_bad ? "camera_off_quarter"
