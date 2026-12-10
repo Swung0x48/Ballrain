@@ -748,7 +748,7 @@ void BallanceEnv::features_into(float *obs_out, StepInfo *info) {
     } else {
         fx_.compute_into(sess_->tracker(), obs_out, &fi);
     }
-    if (cfg_.own_camera) fx_.apply_own_camera(obs_out, cfg_.own_cam_quarter);
+    if (cfg_.own_camera && cfg_.own_cam_quarter >= 0) fx_.apply_own_camera(obs_out, cfg_.own_cam_quarter);
     if (cfg_.collect_invisible) fx_.apply_collect_invisible(obs_out, sess_->tracker().followers());
     if (rec_) rec_->put(K_FEAT, obs_out, size_t(fx_.size()) * sizeof(float));
     if (info) {

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from ballrain import features as FX
-from ballrain.env import EnvConfig
+from ballrain.env import BallanceEnv, EnvConfig
 from ballrain.train.sil import SILBuffer
 from ballrain.vecenv import NativeVecEnv, native_available
 
@@ -107,3 +107,56 @@ def test_native_vecenv_episode_keeps_lives_and_points_end_when_process_ends(tmp_
         assert len(sil) == 4
     finally:
         venv.close()
+
+
+def test_native_vecenv_own_camera_no_record_skips_overwrite(tmp_path):
+    """When own_camera=True without start_record, NativeVecEnv must match Python and preserve spawn camera (quarter 1)."""
+    if not native_available():
+        pytest.skip("ballrain_vecenv shared library not built")
+    hl_bin, hl_root = _hl_paths()
+    if not hl_bin:
+        pytest.skip("BALLRAIN_HL_BIN / BALLRAIN_HL_ROOT not set")
+
+    fcfg = FX.FeatureConfig(version="f8", camera="world", path_source="checkpoints", hs_block=False, score_counters=False)
+    ecfg_py = EnvConfig(
+        level=1, backend="headless", action_repeat=2, world_actions=True,
+        own_camera=True, start_record=None, per_life=False, max_episode_frames=40,
+        out_root=str(tmp_path / "py_ep"),
+        headless={"binary": hl_bin, "root": hl_root, "ball_order": "ckid"},
+        features=fcfg,
+    )
+    ecfg_cpp = EnvConfig(
+        level=1, backend="headless", action_repeat=2, world_actions=True,
+        own_camera=True, start_record=None, per_life=False, max_episode_frames=40,
+        features=fcfg,
+    )
+    affinity = int(os.environ.get("BALLRAIN_AFFINITY_MASK", "0x0FFFFF00"), 0)
+    penv = BallanceEnv(ecfg_py)
+    venv = NativeVecEnv(
+        ecfg_cpp, n=1, use_shm=False, run_root=str(tmp_path / "cpp_owncam"),
+        hl_binary=hl_bin, hl_root=hl_root, ball_order="ckid",
+        own_cam_quarter=-1, affinity_mask=affinity, seed=474500,
+    )
+    try:
+        py_obs, _ = penv.reset()
+        cpp_obs, _ = venv.reset()
+        slices = FX.layout_slices(fcfg)
+        for name in ("cam_yaw_ref", "cam_yaw", "cam_rotating"):
+            sl = slices[name]
+            assert np.allclose(cpp_obs[0, sl], py_obs[sl], atol=1e-4), (
+                f"{name} mismatch: cpp={cpp_obs[0, sl]} py={py_obs[sl]}"
+            )
+        # Level 1 spawn camera is quarter 1 = (cos=0, sin=+1), never -1 mod 4 = quarter 3 (0, -1).
+        assert float(cpp_obs[0, slices["cam_yaw_ref"].start + 1]) > 0.9
+        assert float(cpp_obs[0, slices["cam_yaw"].start + 1]) > 0.9
+
+        po, _, _, _, _ = penv.step(1)
+        co, _, _, _, _ = venv.step(np.array([1], dtype=np.int32))
+        for name in ("cam_yaw_ref", "cam_yaw", "cam_rotating"):
+            sl = slices[name]
+            assert np.allclose(co[0, sl], po[sl], atol=1e-4), (
+                f"step {name} mismatch: cpp={co[0, sl]} py={po[sl]}"
+            )
+    finally:
+        venv.close()
+        penv.close()
