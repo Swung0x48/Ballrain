@@ -744,6 +744,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the contact-pressure block (FeatureConfig.pressure: the friction contacts' normal force and "
                         "normal from the engine, 19 entries, after every other entry; a checkpoint without it is grown "
                         "with zero input weights). Needs a headless build that sends the FRCP section; sticky like --spin")
+    p.add_argument("--no-score-counters", action="store_true",
+                   help="omit lives, points, and sr_s from the counters observation block (FeatureConfig.score_counters=False); "
+                        "sticky on resume, and prunes a 349-dim checkpoint/teacher/demo to 346 dims")
     p.add_argument("--pickups-success", action="store_true",
                    help="for the failure-weighted starts a finish that left a score / life ball behind is a failure")
     p.add_argument("--auto-collect", action="store_true",
@@ -1100,7 +1103,8 @@ def make_env_config(a, out_root: Path, ck=None, init=None):
                        branch_sha256=pin, path_sha256=main_sha, reach=bool(getattr(a, "reach", False)),
                        version=CONTACT_FEATURE_VERSION if getattr(a, "contacts", False) else FEATURE_VERSION,
                        pickups=bool(getattr(a, "pickups", False)), spin=bool(getattr(a, "spin", False)), orient=bool(getattr(a, "orient", False)),
-                       pressure=bool(getattr(a, "pressure", False)))
+                       pressure=bool(getattr(a, "pressure", False)),
+                       score_counters=not bool(getattr(a, "no_score_counters", False)))
     from ballrain.reach_features import is_mechanism_version, reach_version
     old_reach = old.get("reach_version")
     saved_mechanisms = is_mechanism_version(old_reach)
@@ -1207,6 +1211,7 @@ def main(argv=None) -> int:
         a.own_camera = bool(a.own_camera or saved.get("own_camera"))  # the camera inputs never go back to the TAS camera
         a.collect_hold_arrows = bool(a.collect_hold_arrows or saved.get("collect_hold_arrows"))
         a.collect_invisible = bool(a.collect_invisible or saved.get("collect_invisible"))
+        a.no_score_counters = bool(a.no_score_counters or saved.get("no_score_counters"))
         if a.collect_at is None:
             a.collect_at = saved.get("collect_at") or "each"  # an explicit --collect-at wins
         from ballrain.reach_features import is_mechanism_version
@@ -1866,19 +1871,29 @@ def main(argv=None) -> int:
     demo = None
     if a.demo:
         z = np.load(a.demo)
-        if z["obs"].shape[1] != n_obs:
-            raise SystemExit(f"--demo {a.demo}: {z['obs'].shape[1]} observation entries, the run has {n_obs}")
+        raw_demo = z["obs"]
         from ballrain.features import make_layout
         dfc = json.loads(str(z["features"]))
         from dataclasses import fields as dc_fields
         known = {f.name for f in dc_fields(type(env_cfg.features))}
-        if make_layout(type(env_cfg.features)(**{k: v for k, v in dfc.items() if k in known})) != make_layout(env_cfg.features):
+        dfc_cfg = type(env_cfg.features)(**{k: v for k, v in dfc.items() if k in known})
+        if raw_demo.shape[1] > n_obs:
+            from ballrain.train.grow import GrowError, prune_keep_indices
+            try:
+                keep_idx, dropped = prune_keep_indices(asdict(dfc_cfg), asdict(env_cfg)["features"], raw_demo.shape[1], n_obs)
+            except GrowError as exc:
+                raise SystemExit(f"--demo {a.demo}: {exc}") from None
+            raw_demo = raw_demo[:, keep_idx]
+            log.msg(f"--demo {a.demo}: pruned {z['obs'].shape[1]} -> {n_obs} observation entries (dropped {', '.join(dropped)})")
+        elif raw_demo.shape[1] != n_obs:
+            raise SystemExit(f"--demo {a.demo}: {raw_demo.shape[1]} observation entries, the run has {n_obs}")
+        elif make_layout(dfc_cfg) != make_layout(env_cfg.features):
             raise SystemExit(f"--demo {a.demo}: built with another observation layout")
         # a demo built at another frame rate labels the states with actions that do something else here
         d_ms = float(z["delta_ms"]) if "delta_ms" in z.files else float(np.float32(1000 / 132))
         if abs(d_ms - env_cfg.delta_ms) > 1e-4:
             raise SystemExit(f"--demo {a.demo}: built at delta_ms {d_ms:.4f}, the run steps {env_cfg.delta_ms:.4f}")
-        demo = {"raw": z["obs"].astype(np.float32), "act": z["act"].astype(np.int64)}
+        demo = {"raw": raw_demo.astype(np.float32), "act": z["act"].astype(np.int64)}
         if env_cfg.own_camera:  # the demonstrated states as the agent sees them: its own camera
             from ballrain import own_camera as OC
             from ballrain.curriculum import TasStarts
@@ -1958,6 +1973,19 @@ def main(argv=None) -> int:
         f = min(1.0, updates_this_process / a.demo_decay_updates)
         return a.demo_coef + (a.demo_coef_floor - a.demo_coef) * f
 
+    def prune_teacher_ckpt(tck, what):
+        t_obs = int(tck["n_obs"])
+        t_sd = tck["model"]
+        t_rms = tck["rms"]
+        if t_obs > n_obs:
+            from ballrain.train.grow import prune_keep_indices, prune_model_state, prune_rms_state
+            keep_idx, dropped = prune_keep_indices(tck["env_config"]["features"], asdict(env_cfg)["features"], t_obs, n_obs)
+            t_sd = prune_model_state(t_sd, t_obs, keep_idx)
+            t_rms = prune_rms_state(t_rms, keep_idx)
+            log.msg(f"{what}: pruned teacher {t_obs} -> {n_obs} observation entries (dropped {', '.join(dropped)})")
+            t_obs = n_obs
+        return t_obs, t_sd, t_rms
+
     teacher = None
     if a.teacher:
         from ballrain.path import ReferencePath, asset_path, resolve_path_dir
@@ -1972,19 +2000,20 @@ def main(argv=None) -> int:
                                    int(tck["n_act"]), n_act, t_ignore)
         if err:
             raise SystemExit(f"--teacher {a.teacher}: {err}")
+        t_obs, t_sd, t_rms = prune_teacher_ckpt(tck, f"--teacher {a.teacher}")
         ta = tck["args"]
         tmodel = ActorCritic(t_obs, n_act, tuple(int(x) for x in ta["hidden"].split(",")), ta["activation"],
                              ta.get("actor_heads", "single"), layer_norm=bool(ta.get("layer_norm", False))).to(a.device)
-        tmodel.load_state_dict(tck["model"])
+        tmodel.load_state_dict(t_sd)
         tmodel.eval()
         sl = obs_layout(env_cfg.features)[1]["path_progress"]
         length = ReferencePath.load(asset_path(env_cfg.level, resolve_path_dir(env_cfg.features.path_dir))).length
         if a.teacher_s_max is not None and not a.teacher_s_min < a.teacher_s_max <= length:
             raise SystemExit(f"--teacher-s-max {a.teacher_s_max}: must be above --teacher-s-min and within the line ({length:.1f})")
-        teacher = {"model": tmodel, "rms": tck["rms"], "col": sl.start, "lo": a.teacher_s_min / length,
+        teacher = {"model": tmodel, "rms": t_rms, "col": sl.start, "lo": a.teacher_s_min / length,
                    "hi": None if a.teacher_s_max is None else a.teacher_s_max / length,
                    "u0": counters["update"], "n_obs": t_obs,
-                   "rms_gpu": rms_stats_tensors(tck["rms"], dev) if is_cuda else None}
+                   "rms_gpu": rms_stats_tensors(t_rms, dev) if is_cuda else None}
         log.msg(f"teacher {a.teacher} (update {tck['counters']['update']}): KL coef {a.teacher_coef}"
                 + (f" -> {a.teacher_coef_floor} over {a.teacher_decay_updates} updates" if a.teacher_decay_updates else "")
                 + f" on route s >= {a.teacher_s_min:g}"
@@ -2000,22 +2029,23 @@ def main(argv=None) -> int:
                                        int(eck["n_act"]), n_act, branch_append_ignore(eck, "--teacher-extra"))
             if err:
                 raise SystemExit(f"--teacher-extra {e['ckpt']}: {err}")
+            e_obs, e_sd, e_rms = prune_teacher_ckpt(eck, f"--teacher-extra {e['ckpt']}")
             lo, hi = float(e["s_min"]), float(e["s_max"])
             if not 0 <= lo < hi <= length:
                 raise SystemExit(f"--teacher-extra {e['ckpt']}: s window {lo}-{hi} not within the line ({length:.1f})")
             ea = eck["args"]
             emodel = ActorCritic(e_obs, n_act, tuple(int(x) for x in ea["hidden"].split(",")), ea["activation"],
                                  ea.get("actor_heads", "single"), layer_norm=bool(ea.get("layer_norm", False))).to(a.device)
-            emodel.load_state_dict(eck["model"])
+            emodel.load_state_dict(e_sd)
             emodel.eval()
             if e.get("camera", "tas") not in ("tas", "own"):
                 raise SystemExit(f"--teacher-extra {e['ckpt']}: camera {e.get('camera')!r} is not tas / own")
             ew = float(e.get("weight", 1.0))
             if not ew >= 0:
                 raise SystemExit(f"--teacher-extra {e['ckpt']}: weight {e.get('weight')!r} is not >= 0")
-            teacher["extra"].append({"model": emodel, "rms": eck["rms"], "lo": lo / length, "hi": hi / length,
+            teacher["extra"].append({"model": emodel, "rms": e_rms, "lo": lo / length, "hi": hi / length,
                                      "n_obs": e_obs, "camera": e.get("camera", "tas"), "weight": ew,
-                                     "rms_gpu": rms_stats_tensors(eck["rms"], dev) if is_cuda else None})
+                                     "rms_gpu": rms_stats_tensors(e_rms, dev) if is_cuda else None})
             log.msg(f"teacher-extra {e['ckpt']} (update {eck.get('counters', {}).get('update')}): "
                     + ("same KL coef" if ew == 1.0 else f"KL coef x {ew:g}") + f" on route s {lo:g}-{hi:g}")
 
@@ -2060,8 +2090,9 @@ def main(argv=None) -> int:
             if err:
                 raise SystemExit(f"--anchor-teacher {a.anchor_teacher}: {err}")
             ta = tck["args"]
+            at_obs, at_sd, at_rms = prune_teacher_ckpt(tck, f"--anchor-teacher {a.anchor_teacher}")
             anchor_teachers["explicit"] = AN.build_teacher(
-                {"actor": tck["model"], "rms": tck["rms"], "n_obs": int(tck["n_obs"]),
+                {"actor": at_sd, "rms": at_rms, "n_obs": at_obs,
                  "arch": {"hidden": ta["hidden"], "activation": ta["activation"],
                           "actor_heads": ta.get("actor_heads", "single")}}, n_act, a.device)
         if ck is not None and ck.get("anchor"):

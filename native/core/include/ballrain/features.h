@@ -54,7 +54,7 @@ struct FeatureConfig {
     std::vector<double> far_waypoints, ref_speed_at;
     int bodies = 4;
     double body_radius = 60;
-    bool dynamic_geometry = true, counters = true, hs_block = true;
+    bool dynamic_geometry = true, counters = true, score_counters = true, hs_block = true;
     int follower_sources = 4;
     double checkpoint_frames_scale = 10000, clip = 10;
     // f7 (features.FeatureConfig.reach): the fastreach reach block appended after every other entry (core/reach_block)

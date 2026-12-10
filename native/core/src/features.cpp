@@ -97,6 +97,7 @@ FeatureConfig FeatureConfig::from_json(const Json &j) {
         else if (k == "body_radius") c.body_radius = v.as_double();
         else if (k == "dynamic_geometry") c.dynamic_geometry = v.as_bool();
         else if (k == "counters") c.counters = v.as_bool();
+        else if (k == "score_counters") c.score_counters = v.as_bool();
         else if (k == "hs_block") c.hs_block = v.as_bool();
         else if (k == "follower_sources") c.follower_sources = int(v.as_int());
         else if (k == "checkpoint_frames_scale") c.checkpoint_frames_scale = v.as_double();
@@ -289,8 +290,11 @@ FeatureExtractor::FeatureExtractor(FeatureConfig c) : cfg_(std::move(c)) {
         L.push_back(p);
     L.push_back({"waypoints", 3 * cfg_.waypoints});
     if (cfg_.bodies) L.push_back({"bodies", 7 * cfg_.bodies});
-    if (cfg_.counters)
-        for (auto *n : {"lives", "points", "sr_s", "sector", "transforming", "ball_nav", "depth_margin"}) L.push_back({n, 1});
+    if (cfg_.counters) {
+        if (cfg_.score_counters)
+            for (auto *n : {"lives", "points", "sr_s"}) L.push_back({n, 1});
+        for (auto *n : {"sector", "transforming", "ball_nav", "depth_margin"}) L.push_back({n, 1});
+    }
     if (cfg_.hs_block) {
         L.push_back({"followers", 1});
         L.push_back({"follower_sources", cfg_.follower_sources});
@@ -717,10 +721,12 @@ void FeatureExtractor::compute_into(const GameTracker &t, float *out, FeatureInf
         pickup_block(t, F_, info, have_ball ? &pos : nullptr);
     }
     if (c.counters) {
-        Fp[off_lives_] = t.lives() / 10.0;
-        Fp[off_points_] = t.points() / 1000.0;
-        auto sr = t.sr_ms();
-        Fp[off_sr_s_] = (sr ? *sr : 0.0) / 100000.0;
+        if (c.score_counters) {
+            Fp[off_lives_] = t.lives() / 10.0;
+            Fp[off_points_] = t.points() / 1000.0;
+            auto sr = t.sr_ms();
+            Fp[off_sr_s_] = (sr ? *sr : 0.0) / 100000.0;
+        }
         int npath = active ? active->n_sectors : 1;
         Fp[off_sector_] = double(t.sector()) / std::max(npath, 1);
         Fp[off_transforming_] = t.transforming() ? 1.0 : 0.0;

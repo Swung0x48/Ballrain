@@ -294,10 +294,12 @@ def _serialize_feature_config(cfg) -> dict:
         "path_source", "path_dir", "path_sha256", "branch_dir", "branch_sha256",
         "path_lateral_scale", "path_back", "path_ahead", "path_margin", "path_reacquire",
         "waypoints", "waypoint_spacing", "far_waypoints", "ref_speed_at", "bodies", "body_radius",
-        "dynamic_geometry", "counters", "hs_block", "follower_sources", "checkpoint_frames_scale",
+        "dynamic_geometry", "counters", "score_counters", "hs_block", "follower_sources", "checkpoint_frames_scale",
         "clip", "reach", "reach_version", "reach_dir", "reach_mech_dir", "pickups", "pickup_scale",
         "placements_dir", "spin", "spin_vel_fade", "orient", "pressure", "pressure_scale",
     }
+    if d.get("score_counters", True) is True:
+        d.pop("score_counters", None)
     return {k: v for k, v in d.items() if k in allowed}
 
 

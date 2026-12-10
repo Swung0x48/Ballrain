@@ -393,14 +393,25 @@ def teacher_layout_error(mine: dict, theirs: dict, t_obs: int, n_obs: int, t_act
     dflt = {f.name: f.default for f in fields(FeatureConfig) if f.default is not MISSING}
     mine_n = {k: mine.get(k, dflt.get(k)) for k in set(mine) | set(theirs)}
     theirs_n = {k: theirs.get(k, dflt.get(k)) for k in set(mine) | set(theirs)}
+    pruned = (
+        {"score_counters"}
+        if (not appended and mine_n.get("score_counters", True) is False and theirs_n.get("score_counters", True) is True)
+        else set()
+    )
     # ignore: keys the caller has validated itself (an append-only branch repin: --teacher-allow-context-append)
-    diff = sorted(k for k in mine_n if mine_n[k] != theirs_n[k] and k not in appended | set(ignore))
-    if (t_obs != n_obs and not appended) or int(t_act) != n_act or diff:
+    diff = sorted(k for k in mine_n if mine_n[k] != theirs_n[k] and k not in appended | pruned | set(ignore))
+    if (t_obs != n_obs and not appended and not pruned) or int(t_act) != n_act or diff:
         return f"observations differ (n_obs {t_obs} vs {n_obs}, features {diff})"
     if appended:
         from ballrain.train.grow import GrowError, check_prefix
         try:
             check_prefix(theirs, mine, t_obs, n_obs)
+        except GrowError as e:
+            return str(e)
+    elif pruned:
+        from ballrain.train.grow import GrowError, prune_keep_indices
+        try:
+            prune_keep_indices(theirs, mine, t_obs, n_obs)
         except GrowError as e:
             return str(e)
     return None

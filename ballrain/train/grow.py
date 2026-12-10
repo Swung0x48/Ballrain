@@ -24,6 +24,14 @@ class GrowError(ValueError):
     pass
 
 
+def _features_layout(features: dict) -> list[tuple[str, int]]:
+    from dataclasses import fields
+
+    from ballrain.features import FeatureConfig, make_layout
+    known = {f.name for f in fields(FeatureConfig)}
+    return make_layout(FeatureConfig(**{k: v for k, v in features.items() if k in known}))
+
+
 def check_prefix(old_features: dict | None, new_features: dict | None, n_old: int, n_new: int) -> None:
     """GrowError unless the checkpoint's layout (its env_config features) is the start of the new one. Without a
     feature config in the checkpoint (old checkpoints) only the sizes are checked."""
@@ -31,17 +39,60 @@ def check_prefix(old_features: dict | None, new_features: dict | None, n_old: in
         raise GrowError(f"checkpoint has {n_old} observation entries, this config {n_new}: a shrink is not supported")
     if old_features is None or new_features is None:
         return
-    from dataclasses import fields
-
-    from ballrain.features import FeatureConfig, make_layout
-    known = {f.name for f in fields(FeatureConfig)}
-    lo = make_layout(FeatureConfig(**{k: v for k, v in old_features.items() if k in known}))
-    ln = make_layout(FeatureConfig(**{k: v for k, v in new_features.items() if k in known}))
+    lo = _features_layout(old_features)
+    ln = _features_layout(new_features)
     if sum(k for _, k in lo) != n_old:
         raise GrowError(f"checkpoint n_obs {n_old} does not match its own feature config ({sum(k for _, k in lo)})")
     if [tuple(x) for x in ln[:len(lo)]] != [tuple(x) for x in lo]:
         raise GrowError(f"the checkpoint's observation layout is not a prefix of this config's: "
                         f"{[n for n, _ in lo]} vs {[n for n, _ in ln]}")
+
+
+def prune_keep_indices(old_features: dict | None, new_features: dict | None, n_old: int, n_new: int) -> tuple[np.ndarray, list[str]]:
+    """Return (kept column indices, dropped block names) when new_features's layout is an ordered subset of
+    old_features's layout; otherwise raise GrowError."""
+    if old_features is None or new_features is None:
+        raise GrowError(f"checkpoint has {n_old} observation entries, this config {n_new}: a shrink is not supported")
+    lo = _features_layout(old_features)
+    ln = _features_layout(new_features)
+    if sum(k for _, k in lo) != n_old:
+        raise GrowError(f"checkpoint n_obs {n_old} does not match its own feature config ({sum(k for _, k in lo)})")
+    if sum(k for _, k in ln) != n_new:
+        raise GrowError(f"target n_obs {n_new} does not match target feature config ({sum(k for _, k in ln)})")
+    keep: list[int] = []
+    dropped: list[str] = []
+    j, offset = 0, 0
+    for name, size in lo:
+        if j < len(ln) and tuple(ln[j]) == (name, size):
+            keep.extend(range(offset, offset + size))
+            j += 1
+        else:
+            dropped.append(name)
+        offset += size
+    if j != len(ln) or len(keep) != n_new:
+        raise GrowError(f"checkpoint has {n_old} observation entries, this config {n_new}: "
+                        f"shrink is not a named-block subset")
+    return np.asarray(keep, dtype=np.int64), dropped
+
+
+def prune_model_state(sd: dict, n_old: int, keep_idx) -> dict:
+    """Slice first-layer input columns to `keep_idx`."""
+    sd = dict(sd)
+    idx_cpu = torch.as_tensor(keep_idx, dtype=torch.long)
+    for k in FIRST_LAYERS:
+        w = sd[k]
+        if w.shape[1] != n_old:
+            raise GrowError(f"{k} has {w.shape[1]} inputs, the checkpoint says n_obs {n_old}")
+        sd[k] = w.index_select(1, idx_cpu.to(w.device)).clone()
+    return sd
+
+
+def prune_rms_state(st: dict, keep_idx) -> dict:
+    """Slice RunningMeanStd mean/var to `keep_idx`, keeping count."""
+    idx = np.asarray(keep_idx, dtype=np.int64)
+    return {"mean": np.asarray(st["mean"], np.float64)[idx].copy(),
+            "var": np.asarray(st["var"], np.float64)[idx].copy(),
+            "count": st["count"]}
 
 
 def grow_model_state(sd: dict, n_old: int, n_new: int) -> dict:
@@ -118,11 +169,7 @@ def remap_optimizer_state(opt_sd: dict, opt, model) -> dict:
     return {"state": new_state, "param_groups": tgt_groups}
 
 
-def grow_optimizer_state(opt_sd: dict, model, n_old: int, n_new: int) -> dict:
-    """Adam (or any per-parameter state) of a checkpoint for the grown model: tensors of the first layers' weights
-    with n_old columns get columns appended: zero for exp_avg (and any other state), the row mean of the old columns
-    for exp_avg_sq / max_exp_avg_sq (module docstring; the step count is per tensor and stays). The optimiser's
-    parameter order is model.parameters() (torch indexes the state by position)."""
+def _first_layer_param_positions(opt_sd: dict, model) -> tuple[list[dict], set[int], dict]:
     names = [n for n, _ in model.named_parameters()]
     idx = {names.index(k) for k in FIRST_LAYERS}
     groups = opt_sd["param_groups"]
@@ -131,7 +178,15 @@ def grow_optimizer_state(opt_sd: dict, model, n_old: int, n_new: int) -> dict:
         raise GrowError(f"optimiser state has {n_params} parameters, the model {len(names)}")
     model_indices = _group_model_indices(groups, model)
     order = [p for g in groups for p in g["params"]]
-    pos = {pid: midx for pid, midx in zip(order, model_indices)}
+    return groups, idx, {pid: midx for pid, midx in zip(order, model_indices)}
+
+
+def grow_optimizer_state(opt_sd: dict, model, n_old: int, n_new: int) -> dict:
+    """Adam (or any per-parameter state) of a checkpoint for the grown model: tensors of the first layers' weights
+    with n_old columns get columns appended: zero for exp_avg (and any other state), the row mean of the old columns
+    for exp_avg_sq / max_exp_avg_sq (module docstring; the step count is per tensor and stays). The optimiser's
+    parameter order is model.parameters() (torch indexes the state by position)."""
+    groups, idx, pos = _first_layer_param_positions(opt_sd, model)
     state = {}
     for pid, s in opt_sd["state"].items():
         s = dict(s)
@@ -142,6 +197,21 @@ def grow_optimizer_state(opt_sd: dict, model, n_old: int, n_new: int) -> dict:
                         s[k] = _seed_columns(v, n_new)
                     else:
                         s[k] = torch.cat([v, torch.zeros(v.shape[0], n_new - n_old, dtype=v.dtype, device=v.device)], 1)
+        state[pid] = s
+    return {"state": state, "param_groups": groups}
+
+
+def prune_optimizer_state(opt_sd: dict, model, n_old: int, keep_idx) -> dict:
+    """Slice first-layer 2D optimiser moment tensors to `keep_idx`."""
+    groups, idx, pos = _first_layer_param_positions(opt_sd, model)
+    idx_cpu = torch.as_tensor(keep_idx, dtype=torch.long)
+    state = {}
+    for pid, s in opt_sd["state"].items():
+        s = dict(s)
+        if pos[pid] in idx:
+            for k, v in list(s.items()):
+                if torch.is_tensor(v) and v.dim() == 2 and v.shape[1] == n_old:
+                    s[k] = v.index_select(1, idx_cpu.to(v.device)).clone()
         state[pid] = s
     return {"state": state, "param_groups": groups}
 
@@ -189,6 +259,15 @@ def load_grown(model, opt, rms, src: dict, n_obs: int, new_features: dict | None
         if load_opt:
             opt.load_state_dict(remap_optimizer_state(opt_sd, opt, model))
         return split
+    if n_old > n_obs:
+        keep_idx, dropped = prune_keep_indices(old_features, new_features, n_old, n_obs)
+        model.load_state_dict(prune_model_state(sd, n_old, keep_idx))
+        rms.load_state_dict(prune_rms_state(st, keep_idx))
+        if load_opt:
+            opt.load_state_dict(remap_optimizer_state(prune_optimizer_state(opt_sd, model, n_old, keep_idx), opt, model))
+        if log is not None:
+            log(f"policy pruned from {n_old} to {n_obs} observation entries (dropped {', '.join(dropped)})")
+        return True
     check_prefix(old_features, new_features, n_old, n_obs)
     model.load_state_dict(grow_model_state(sd, n_old, n_obs))
     rms.load_state_dict(grow_rms_state(st, n_old, n_obs))

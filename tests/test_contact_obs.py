@@ -29,7 +29,7 @@ FIELDS = ["version", "camera", "pos_scale", "vel_scale", "angvel_scale", "absolu
           "waypoint_spacing", "far_waypoints", "ref_speed_at", "bodies", "body_radius", "dynamic_geometry", "counters",
           "hs_block", "follower_sources", "checkpoint_frames_scale", "clip", "reach", "reach_version", "branch_sha256", "pickups", "pickup_scale"]
 # opt-in blocks added later: to_dict leaves them out while off, so the serialized configuration above is unchanged
-OPT_IN = ["spin", "spin_vel_fade", "orient", "pressure", "pressure_scale"]
+OPT_IN = ["spin", "spin_vel_fade", "orient", "pressure", "pressure_scale", "score_counters"]
 N_F8 = FX.CONTACT_SLOTS * len(FX.CONTACT_SLOT_FIELDS) + len(FX.CONTACT_AGG_FIELDS) + 2 * len(FX.RAIL_SIDE_FIELDS)
 
 

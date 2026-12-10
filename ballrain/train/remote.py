@@ -330,6 +330,9 @@ class RemoteHub:
                 # f8 contact blocks: a bridge (or the pool's learner link) on older code would compute the f7 layout
                 conn.send({"type": "error", "error": "f8 contact features require features_f8 (update the worker code)"})
                 return
+            if getattr(feats, "score_counters", True) is False and hello.get("score_counters_v1") is not True:
+                conn.send({"type": "error", "error": "score_counters=False requires score_counters_v1 (update the worker code)"})
+                return
             from ..reach_features import is_mechanism_version
             from ..reach_mechanisms import CAPABILITY
             version = getattr(getattr(env, "features", None), "reach_version", None)
@@ -542,7 +545,7 @@ class RemoteBridge:
                         cc.send({**capabilities, "type": "hello", "protocol": PROTOCOL, "host": self.host, "session": self.session + 1,
                                  "branch_assets_version": 1, "branch_rules_version": 1, "multi_branch_v2": True,
                                  "actor_ball_type_v1": True, "branch_move_v1": True, "features_f8": True,
-                                 "branch_entry_context_v1": True, "codecs": local_codecs,
+                                 "score_counters_v1": True, "branch_entry_context_v1": True, "codecs": local_codecs,
                                  "backend": self.label, "n_workers": len(self.copies)})
                         if not cc.poll(30):
                             raise ConnectionError("no config within 30 s")

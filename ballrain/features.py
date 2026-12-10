@@ -269,7 +269,10 @@ class FeatureConfig:
         # an f8 configuration unpickles only where this code exists: a worker on older code (which would build the f7
         # layout from the same fields) fails on the learner's template instead of running with the wrong layout
         if self.contacts:
-            return _restore_features_f8, (dict(vars(self)),)
+            fields = dict(vars(self))
+            if self.score_counters:
+                fields.pop("score_counters", None)  # preserve f8 pickle compatibility when score_counters is at default True
+            return _restore_features_f8, (fields,)
         return super().__reduce_ex__(protocol)
 
     branch_sha256: str | None = None  # digest of the complete learner-distributed bundle
@@ -303,6 +306,7 @@ class FeatureConfig:
     # contacts, 37.9 at rest on the start floor.
     pressure: bool = False
     pressure_scale: float = 38.0
+    score_counters: bool = True  # lives, points, sr_s in c.counters; False drops them while keeping sector..depth_margin
 
     def to_dict(self):
         d = asdict(self)
@@ -318,6 +322,8 @@ class FeatureConfig:
             del d["orient"]
         if not self.pressure:
             del d["pressure"], d["pressure_scale"]
+        if self.score_counters:
+            del d["score_counters"]  # preserve serialized configurations at default True
         return d
 
 
@@ -934,8 +940,9 @@ def make_layout(c: FeatureConfig) -> list:
     if c.bodies:
         L += [("bodies", 7 * c.bodies)]
     if c.counters:
-        L += [("lives", 1), ("points", 1), ("sr_s", 1), ("sector", 1), ("transforming", 1), ("ball_nav", 1),
-              ("depth_margin", 1)]
+        if c.score_counters:
+            L += [("lives", 1), ("points", 1), ("sr_s", 1)]
+        L += [("sector", 1), ("transforming", 1), ("ball_nav", 1), ("depth_margin", 1)]
     if c.hs_block:
         L += [("followers", 1), ("follower_sources", c.follower_sources), ("follower_near", 1), ("paused", 1),
               ("since_checkpoint", 1)]
@@ -1239,10 +1246,11 @@ class FeatureExtractor:
         if c.pickups:
             self._pickup_block(tracker, F, info, info.get("pos") if have_ball else None, right, fwd)
         if c.counters:
-            F["lives"][0] = tracker.lives / 10
-            F["points"][0] = tracker.points / 1000
-            sr = tracker.sr_ms
-            F["sr_s"][0] = (sr or 0.0) / 100000.0
+            if c.score_counters:
+                F["lives"][0] = tracker.lives / 10
+                F["points"][0] = tracker.points / 1000
+                sr = tracker.sr_ms
+                F["sr_s"][0] = (sr or 0.0) / 100000.0
             npath = path.n_sectors if path is not None else 1
             F["sector"][0] = tracker.sector / max(npath, 1)
             F["transforming"][0] = 1.0 if tracker.transforming else 0.0
