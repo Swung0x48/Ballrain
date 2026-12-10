@@ -136,7 +136,9 @@ def build(ckpt: str, copy: str, out: str, states: list, seed: int = 0) -> dict:
     feats = json.dumps(ck["env_config"]["features"], sort_keys=True, default=str)
     np.savez_compressed(out, obs=R["obs"], act=R["act"].astype(np.int64), frame=R["frame"].astype(np.int64),
                         sector=R["sector"].astype(np.int64), ball=R["ball"].astype(np.int64), counter=R["counter"],
-                        run=R["run"], features=np.array(feats), runs=np.array(kept))
+                        run=R["run"], features=np.array(feats), runs=np.array(kept),
+                        delta_ms=np.float32(ck["env_config"]["delta_ms"]),
+                        ranges=np.asarray([[int(R["frame"].min()), int(R["frame"].max()) + 1]], np.int64))
     return dict(kept=kept, dropped=dropped, rows=int(len(R["act"])))
 
 
@@ -148,6 +150,9 @@ def merge(out: str, total: int, parts: list) -> dict:
     """One rows file from part files, about `total` rows: per run the same number of true and counter rows, each
     spread evenly over the run's rows (the counter rows on states between the true ones)."""
     Z = [dict(np.load(p, allow_pickle=True)) for p in parts]
+    deltas = [float(z.get("delta_ms", np.float32(1000 / 132))) for z in Z]
+    if any(abs(d - deltas[0]) > 1e-4 for d in deltas):
+        raise ValueError("cannot merge demonstrations with different frame intervals")
     runs = [r for z in Z for r in z["runs"]]
     per = max(1, total // (2 * len(runs)))
     keep = {k: [] for k in ("obs", "act", "frame", "sector", "ball", "counter", "run")}
@@ -159,7 +164,9 @@ def merge(out: str, total: int, parts: list) -> dict:
                 for k in keep:
                     keep[k].append(z[k][pick])
     R = {k: np.concatenate(v) for k, v in keep.items()}
-    np.savez_compressed(out, **{k: R[k] for k in R}, features=Z[0]["features"], runs=np.array(runs))
+    np.savez_compressed(out, **{k: R[k] for k in R}, features=Z[0]["features"], runs=np.array(runs),
+                        delta_ms=np.float32(deltas[0]),
+                        ranges=np.asarray([[int(R["frame"].min()), int(R["frame"].max()) + 1]], np.int64))
     return dict(runs=len(runs), per_run_true=per, rows=int(len(R["act"])))
 
 
