@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
 import torch
 
 from ballrain.features import CONTACT_FEATURE_VERSION, FeatureConfig, layout_size, layout_slices
@@ -13,6 +14,62 @@ from ballrain.train.ppo import ActorCritic, RunningMeanStd, normalize
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import distill_prune  # noqa: E402
 import eval_m2  # noqa: E402
+
+
+@pytest.mark.parametrize("lives,missed,clean", [(7, 0, True), (6, 0, False), (7, 1, False)])
+def test_collect_worker_uses_seeded_ball_order_and_sector_rng(monkeypatch, tmp_path, lives, missed, clean):
+    from types import SimpleNamespace
+    import ballrain.env
+
+    ck, _, _ = _make_teacher_ckpt()
+    ck["env_config"]["start_record"] = "test-reference"
+    checkpoint = tmp_path / "teacher.pt"
+    torch.save(ck, checkpoint)
+    import json
+    meta = tmp_path / "episode.json"
+    meta.write_text(json.dumps(dict(end_reason="LevelFinish", framelog_match=True,
+                                   start_state={"frame": 0}, ball_order="retail:500001",
+                                   lives=[], sr_ms=93000, hs=4735)))
+    seen = []
+
+    class Actor:
+        def act(self, obs, *, temperature, gen):
+            seen.append(gen.initial_seed())
+            return 0, None, None
+
+    class Env:
+        def __init__(self, cfg):
+            assert cfg.headless["ball_order"] == "retail:500001"
+            assert cfg.seed == 500001
+            assert not cfg.start_frame
+            assert cfg.start_record == "test-reference"
+            self.reward = SimpleNamespace(s=0)
+            self.session = SimpleNamespace(tracker=SimpleNamespace(sector=1))
+            self._ep_frames = 0
+            self.finished_runs = [str(meta)]
+            self.pickups = SimpleNamespace(missed=lambda sectors: missed)
+
+        def reset(self):
+            return np.zeros(349, dtype=np.float32), {}
+
+        def step(self, action):
+            self._ep_frames += 1
+            self.session.tracker.sector = 2
+            return (np.zeros(349, dtype=np.float32), 0, self._ep_frames == 2, False,
+                    {"episode_end": "LevelFinish", "lives": lives})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ballrain.env, "BallanceEnv", Env)
+    monkeypatch.setattr(distill_prune, "build_teacher_from_ckpt", lambda *a: Actor())
+    result = distill_prune._collect_worker(dict(
+        teacher_ckpt=str(checkpoint), use_student=False, out_root=str(tmp_path),
+        max_frames=100, headless={"ball_order": "retail"}, copy="test",
+        jobs=[{"seed": 500001}], stall_s=12, temperature=0.45))
+    assert seen == [1500001, 2500001]
+    assert result["obs"].shape == (2, 349)
+    assert result["episodes"][0]["clean"] is clean
 
 MAINLINE_BASE = dict(
     hs_block=False,

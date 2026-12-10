@@ -146,18 +146,23 @@ def _collect_worker(spec: dict) -> dict:
             start_frame=0,
             max_frames=spec["max_frames"],
             backend="headless",
-            headless=spec["headless"],
+            headless=dict(spec["headless"], ball_order=f'retail:{int(job["seed"])}'),
         )
         cfg.per_life = False
         cfg.trace = False
+        # Keep the reference's spawn camera while starting at level load.
+        cfg.start_record = tck["env_config"].get("start_record")
+        cfg.start_frame = 0
         cfg.copy = spec["copy"]
         cfg.seed = int(job["seed"])
 
         env = BallanceEnv(cfg)
-        gen = torch.Generator().manual_seed(int(job["seed"]))
+        gens = {s: torch.Generator().manual_seed(int(job["seed"]) + 1000000 * s)
+                for s in (1, 2, 3, 4)}
         stall_frames = int(1000 * spec["stall_s"] / cfg.delta_ms)
         ep_obs: list[np.ndarray] = []
         end = None
+        lives_end, missed = 0, 0
         t0 = time.time()
         try:
             obs, info = env.reset()
@@ -165,13 +170,16 @@ def _collect_worker(spec: dict) -> dict:
             while True:
                 ep_obs.append(np.asarray(obs, dtype=np.float32))
                 x_in = obs[keep_idx] if keep_idx is not None else obs
-                act, _, _ = actor.act(normalize(x_in, rms), temperature=spec["temperature"], gen=gen)
+                sector = int(env.session.tracker.sector or 1)
+                act, _, _ = actor.act(normalize(x_in, rms), temperature=spec["temperature"], gen=gens[sector])
                 obs, _, term, trunc, info = env.step(int(act))
                 s = env.reward.s
                 if s is not None and (mark_s is None or s > mark_s + 5.0):
                     mark_s, mark_f = s, env._ep_frames
                 if term or trunc:
                     end = info.get("episode_end")
+                    lives_end = int(info.get("lives") or 0)
+                    missed = env.pickups.missed([1, 2, 3, 4])
                     break
                 if env._ep_frames - mark_f >= stall_frames:
                     end = "stall"
@@ -186,9 +194,11 @@ def _collect_worker(spec: dict) -> dict:
         ep_end = m.get("end_reason") or end
         lives_list = m.get("lives") or []
         deaths = sum(1 for lv in lives_list if lv.get("end_reason") == "BallOff")
-        missed = int(m.get("pickups_missed") or 0)
-        clean = (ep_end == "LevelFinish" and not m.get("invalid") and deaths == 0 and missed == 0
-                 and int(m.get("lives_end") or 0) == 7)
+        clean = (ep_end == "LevelFinish" and not m.get("invalid") and m.get("framelog_match")
+                 and (m.get("start_state") or {}).get("frame") == 0
+                 and m.get("ball_order") == f'retail:{int(job["seed"])}'
+                 and deaths == 0 and missed == 0
+                 and lives_end == 7)
         if ep_obs and not (isinstance(end, str) and end.startswith("error:")):
             arr = np.asarray(ep_obs, dtype=np.float32)
             obs_chunks.append(arr)
