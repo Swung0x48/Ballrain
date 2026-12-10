@@ -389,7 +389,7 @@ def beam_state(life: Life, cfg: BeamConfig, label: str, work: Path, log=print, e
             log(f"{life.rid}: gate {gi + 1}/{len(gates)} s {g.s:.0f}: {len(cands)} cross, best {best - g.t_own:+.1f} f vs own, "
                 f"best score {min(c.score for c in nodes):+.1f} "
                 f"(anchor {next((c.t for c in nodes if c.anchor), float('nan')) - g.t_own:+.1f}; {n_roll} rollouts, {time.perf_counter() - t0:.0f} s)")
-        res = dict(run=life.rid, fa=life.fa, own_tb=own["t_b"], own_extra=int(own["extra"][own["i_b"]]),
+        res = dict(run=life.rid, fa=life.fa, sa=cfg.sa, sb=cfg.sb, own_tb=own["t_b"], own_extra=int(own["extra"][own["i_b"]]),
                    own_followers=own["followers"], own_type=own["type"], gates=len(gates), hist=hist, rollouts=n_roll,
                    crashes=crashes,
                    wall=time.perf_counter() - t0, finals=[])

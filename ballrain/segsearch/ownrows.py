@@ -31,7 +31,9 @@ def rows_for(ck, copy: str, st: dict, which: int = 0, work: Path | None = None) 
     from ..env import ARROW_MASK, EPISODE_STOP, BallanceEnv
     from .engine import default_engine
     instances.LAUNCH_RECIPE = instances.launch_direct
-    life = load_life(st["run"], 450.0)
+    life = load_life(st["run"], float(st.get("sa", 450.0)))
+    if "fa" in st and life.fa != int(st["fa"]):
+        raise ValueError("search state frame differs from the replayed life")
     f = st["finals"][which]
     keys = np.asarray(f["keys"], np.uint32)
     meta = json.loads(next((ELITE / life.rid).glob("*.json")).read_text(encoding="utf-8"))
@@ -40,6 +42,11 @@ def rows_for(ck, copy: str, st: dict, which: int = 0, work: Path | None = None) 
     eng = default_engine()
     cfg = eval_m2.build_env_config(ck, str(work or (REPO / "runtime/segsearch/own/rows-env")), k0, 200000, backend="headless",
                                    headless={"binary": str(eng.binary), "root": str(eng.root), "ball_order": meta["ball_order"]})
+    # Keep the checkpoint's spawn-camera convention for level-load demonstrations too.
+    # build_env_config otherwise omits the start record when k0 is zero.
+    if k0 == 0:
+        cfg.start_record = ck["env_config"].get("start_record")
+        cfg.start_frame = 0
     cfg.copy = copy; cfg.trace = False
     env = BallanceEnv(cfg)
     res = {"obs": [], "act": [], "frame": [], "sector": [], "ball": []}
