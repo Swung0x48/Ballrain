@@ -1535,6 +1535,11 @@ class NativeRolloutWorker:
             norm_e = _normalize_native_episode(e, wid_i, c_i, backend, ver, action_repeat)
             norm_e["wid"] = wid_i
             pending_eps.append(norm_e)
+            # Events can be drained by a sibling slot before this slot's terminal
+            # transition is polled. Keep a per-slot FIFO independent of log batches.
+            end_events = getattr(self, "_async_end_events", None)
+            if end_events is not None:
+                end_events[env_i].append(norm_e)
             if ep_tag_cache is not None:
                 tag = e.get("start_tag")
                 eid = e.get("episode_id")
@@ -1569,6 +1574,7 @@ class NativeRolloutWorker:
                 "trunc_values": np.zeros(T, np.float32),
                 "episode_id": np.zeros(T, np.int64),
                 "end_reasons": {},
+                "end_episodes": {},
             }
             if use_start_tags:
                 b["past_cp"] = np.zeros(T, bool)
@@ -1586,6 +1592,8 @@ class NativeRolloutWorker:
         ]
         pending_eps: list = []
         pending_runs: list = []
+        from collections import deque
+        self._async_end_events = [deque() for _ in range(N)]
 
         def _emit_slot_chunk(i: int, last_val: float, still_alive: bool) -> None:
             nonlocal pending_eps, pending_runs
@@ -1717,6 +1725,8 @@ class NativeRolloutWorker:
                     buf["trunc_values"][t] = tval_map[r]
                 if term_r or trunc_r:
                     buf["end_reasons"][t] = _NATIVE_END_NAMES.get(int(ep_end_buf[r]), "truncated")
+                    if self._async_end_events[i]:
+                        buf["end_episodes"][t] = self._async_end_events[i].popleft()
                 if use_start_tags:
                     buf["past_cp"][t] = bool(past_cp_buf[r])
                 slot_frames[i] += int(step_frames_buf[r])

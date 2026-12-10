@@ -575,12 +575,14 @@ def test_native_async_nonblocking_sibling_progress():
             self._stopped = False
             self._steps = [0, 0]
             self._eids = [1, 100]
+            self._events = []
 
         def set_version(self, v):
             pass
 
         def drain_events(self):
-            return [], []
+            events, self._events = self._events, []
+            return events, []
 
         def async_start(self, relaunch=True):
             with self._cv:
@@ -617,7 +619,10 @@ def test_native_async_nonblocking_sibling_progress():
                 if i == 0 and self._steps[0] == 1:
                     # Emit terminal step immediately, then delay slot 0 reset by 0.25s on a background thread.
                     with self._cv:
-                        self._q.append((0, True, False, -1.0, True, False, 1, self._eids[0], self._eids[0], 0.0))
+                        self._events.append(dict(env=0, end="LevelFinish", ret=1.0, terms={},
+                                                 start_frame=0, sr_ms_end=92000.0,
+                                                 lives_end=7, points_end=3234, pickups_missed=0))
+                        self._q.append((0, True, False, -1.0, True, False, 2, self._eids[0], self._eids[0], 0.0))
                         self._cv.notify_all()
 
                     def _slow_reset():
@@ -680,6 +685,18 @@ def test_native_async_nonblocking_sibling_progress():
         # 3 chunks from slot 1 must arrive well before slot 0's 0.25s reset would finish sequentially (e.g. <0.2s).
         assert slot1_chunks >= 3
         assert elapsed < 0.22
+        # A sibling has already emitted the global events for logging. The finish
+        # metadata must still accompany slot 0's own terminal row for SIL.
+        while True:
+            m = data_q.get(timeout=5)
+            if m.get("copy") == "stub-00" and "raw" in m:
+                break
+        assert m["end_episodes"][0]["lives_end"] == 7
+        assert m["end_episodes"][0]["points_end"] == 3234
+        sil = SILBuffer(64, confirm_mode="fast-clean-birth", finish_max_ms=93100,
+                        finish_lives_min=7, score_mode="finish-speed")
+        assert sil.offer([m], m["raw"], m["actions"], np.ones(T), np.ones(T), 1.0) == 1
+        assert len(sil) == 1
     finally:
         cmd_q.put({"cmd": "stop"})
         t.join(timeout=5)
