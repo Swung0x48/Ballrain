@@ -39,7 +39,6 @@ Ballrain 在原版 *Ballance*（零售版 `Player.exe` + 2002 `physics_RT.dll`�
 | 动态起步服务和试玩包 | `skills/rollingstart` |
 | 公网隧道 | `skills/cloudflare-tunnel` |
 | 24×7 直播 | `skills/live-stream` |
-| 离线路线搜索 | `.claude/skills/route-scout` |
 
 ## 开发
 
