@@ -95,7 +95,7 @@ def _headless_launcher():
     return None
 
 
-def replay(tas_path: Path, work: Path, tries: int = 3):
+def replay(tas_path: Path, work: Path, level: int, tries: int = 3):
     """(meta, trajectory, try index) of the first replay whose positions match, or of the last try.
     Tries SimTools headless (2002 physics, ball_order='retail') first for speed (~18 s vs 45-250 s) and
     zero graphics dependency; falls back to retail play-score-00 if headless is unavailable or diverges."""
@@ -104,15 +104,15 @@ def replay(tas_path: Path, work: Path, tries: int = 3):
     from ballrain.dataset import record_trajectory, replay_record
     hl = _headless_launcher()
     if hl is not None:
-        meta = replay_record(tas_path, work, copy="hl-score-00", level=1, name="hl0", trace=False, launcher=hl)
-        tr = record_trajectory(work / "hl0", 1) if meta.get("error") is None else None
+        meta = replay_record(tas_path, work, copy="hl-score-00", level=level, name="hl0", trace=False, launcher=hl)
+        tr = record_trajectory(work / "hl0", level) if meta.get("error") is None else None
         yield (meta, tr, 0)
     instances.LAUNCH_RECIPE = instances.launch_direct
     off = 1 if hl is not None else 0
     for j in range(tries):
-        meta = replay_record(tas_path, work, copy=COPY, level=1, name=f"try{j}", trace=False,
+        meta = replay_record(tas_path, work, copy=COPY, level=level, name=f"try{j}", trace=False,
                              launcher=GameLauncher(COPY, recipe=instances.launch_direct))
-        tr = record_trajectory(work / f"try{j}", 1) if meta.get("error") is None else None
+        tr = record_trajectory(work / f"try{j}", level) if meta.get("error") is None else None
         yield (meta, tr, j + off)
 
 
@@ -246,8 +246,10 @@ def score_one(r: dict, path, tasks: dict) -> dict:
         return {**base, "why": "prefix differs from the hand-over the server gave"}
     if not np.all(frames["delta"] == DELTA):
         return {**base, "why": "frame deltas are not 264 fps"}
+    task = tasks.get(r.get("task"), {})
+    level = int(task.get("level", 1))
     best = None
-    for meta, tr, t_i in replay(tasf, work):
+    for meta, tr, t_i in replay(tasf, work, level):
         if tr is None:
             if best is None:
                 best = (meta, tr, t_i, (0, 1, float("inf")))
@@ -262,7 +264,6 @@ def score_one(r: dict, path, tasks: dict) -> dict:
         raise RuntimeError(f"replay infrastructure error (will retry): {meta.get('error')}")
     verified = (tr is not None and meta.get("error") is None and meta.get("executed_frames") == len(frames)
                 and n == want and dev <= 1e-9)
-    task = tasks.get(r.get("task"), {})
     goal = r.get("goal") or task.get("goal")
     finished = meta.get("levelfinish_frame") is not None
     speed = float(j.get("speed", 1.0))
@@ -296,7 +297,7 @@ def score_one(r: dict, path, tasks: dict) -> dict:
                          "f": [int(x) for x in fd[sel]], "x": [round(float(v), 2) for v in pts[:, 0]],
                          "y": [round(float(v), 2) for v in pts[:, 1]], "z": [round(float(v), 2) for v in pts[:, 2]],
                          "speed": [round(float(v), 2) for v in sp], "handover_index": ki}
-        entry["segments"] = segments(tr, k, path)
+        entry["segments"] = segments(tr, k, path) if level == 1 else []
     keys = frames["keys"][k:]
     entry["keys"] = keys_rle(keys)
     shutil.copyfile(tasf, BOARD / "tas" / f"{rid}.tas")
@@ -432,7 +433,7 @@ def build_index(scored: dict, tasks_t: dict) -> dict:
                 best[e["forum_id"]] = (key, e)
         c["where"] = ""
         c["board"] = [summary(e, f1_by_round) for _, e in sorted(best.values(), key=lambda x: x[0])]
-        c["refs"] = refs.get(g, [])
+        c["refs"] = refs.get(c["id"], refs.get(g, []))
         c["seg_best"] = seg_best_by_cat.get(c["id"], {"overall": {}, "players": {}})
         tasks.append(c)
     history = [summary(e, f1_by_round) for e in sorted(rounds, key=lambda e: e["time"], reverse=True)]

@@ -53,7 +53,7 @@
 `/v1/game/guide` → `/rollingstart/guide`，`/v1/game/download/X` → `/v1/rollingstart/downloads/X`，`/v1/game` → `/rollingstart`；
 `/v1/game/{tasks,stretches,completions,records,me}` 照旧可用，等 0.1.13 及更早的客户端没人用了再删。
 
-## 服务端数据（`runtime/play/`，不进 git：前缀都以 HS01_4740 TAS 的帧开头）
+## 服务端数据（`runtime/play/`，不进 git：前缀来自各任务的 TAS 或模型命）
 
 - `config.toml`：`[play] public_base_url / port / forum_config（论坛应用的 id 和密钥从这个文件的 [forum] 读）/ redirect_uri`。
 - `tasks.json`：任务表，改了立即生效（按修改时间重读）。每个任务必须写 `goal`：`HS`（高分）或 `SR`（竞速），列表里显示成「【HS】名称」，交接和上传记录里也带着它；没写的任务服务端拒绝而不是猜。`lives/<任务>/index.json` + `<sha256>.bin`：每条命。
